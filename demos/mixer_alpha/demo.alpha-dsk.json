@@ -1,0 +1,17 @@
+{
+  "source_count": 6,
+  "scene_count": 6,
+  "seed": 7,
+  "canvas": {"width": 1920, "height": 1080, "fps": 25, "working_format": "nv12", "color": "sdr"},
+  "generation": {"seconds": 2},
+  "inputs": [
+    {"id": "sdr420", "kind": "generated", "color": "sdr", "chroma": "420", "weight": 6}
+  ],
+  "layouts": {"fullscreen": 1},
+  "graphics_pack": {"gallery": true},
+  "clean_feed": true,
+  "renditions": [
+    {"id": "sdr", "target": "janus", "port": 5004, "codec": "h264_nvenc", "profile": "baseline",
+     "bitrate_kbps": 6000, "preset": "p3"}
+  ]
+}

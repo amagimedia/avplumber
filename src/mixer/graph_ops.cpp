@@ -120,7 +120,7 @@ WipeReadyResult waitForWipeOverlayReady(const std::shared_ptr<MixerGraph>& nodes
     return result;
 }
 
-static std::shared_ptr<NodeWrapper> requireNodeWrapper(const std::shared_ptr<MixerGraph>& nodes,
+std::shared_ptr<NodeWrapper> requireNodeWrapper(const std::shared_ptr<MixerGraph>& nodes,
                                                 const std::string& node_name,
                                                 const std::string& context) {
     auto wrapper = nodes->node_if_exists(node_name);

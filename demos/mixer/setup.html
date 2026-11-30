@@ -37,6 +37,7 @@ label.toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; co
 label.toggle input { display: inline-block; width: auto; margin: 0; }
 .toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; margin-top: 12px; }
 .toggles + .toggles { padding-top: 12px; border-top: 1px solid var(--edge-soft); }
+.toggles[hidden], label.toggle[hidden] { display: none; }
 .hint, details p { font-size: 12px; }
 .canvas-row { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--edge); }
 .canvas-row p { font-size: 12px; }
@@ -65,8 +66,12 @@ label.toggle input { display: inline-block; width: auto; margin: 0; }
 .stats span, .summary p { font-size: 12px; color: var(--muted); }
 .summary p { margin-top: 12px; }
 .notice { font-size: 12px; color: var(--muted); margin-top: 12px; }
+#pending-changes { margin: 12px 0; font-size: 13px; }
+#pending-changes ul { margin: 4px 0; padding-left: 18px; }
+#pending-changes details { margin-top: 4px; }
 .error { color: var(--error); }
 .error:empty { display: none; }
+#dsk-rows select[aria-invalid="true"] { outline: 2px solid var(--error); }
 details { margin-top: 14px; font-size: 13px; }
 summary { cursor: pointer; }
 @media (max-width: 880px) { .workspace { grid-template-columns: 1fr; } .right { position: static; } }
@@ -85,11 +90,16 @@ summary { cursor: pointer; }
 <span id="preset-buttons" style="display:contents"></span>
 <p id="preset-memory" class="hint"></p>
 </div>
+<div id="demo-shows" hidden><span id="demo-buttons" style="display:contents"></span></div>
 <div class="fields">
 <span id="canvas-controls" style="display:contents"></span>
 <label>Unique sources<input id="sources" type="number" min="1" step="1" value="16"></label>
 <label>Scenes<input id="scenes" type="number" min="1" max="192" step="1" value="32"></label>
 <label>Scene mix<select id="layout"><option value="balanced">Balanced · grids, fullscreen, PiP, random</option><option value="grids">Grids · up to your source count</option><option value="fullscreen">Fullscreen only</option></select></label>
+<label title="Balanced mix only: scenes of video with sources with alpha keyed over it (upstream keys), which transition with their scene">Keyed scenes<select id="keyed-share"><option value="none">None</option><option value="some" selected>Some</option><option value="many">Many</option></select></label>
+<label title="Each key can be switched on and off live in the mixer's Scene keys card">Keys per keyed scene<select id="keyed-keys"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
+<label>Key placement<select id="keyed-placement"><option value="full">Full canvas</option><option value="corners">Full canvas, then the top corners</option><option value="mixed">Mixed</option></select></label>
+<label>Key sources<select id="keyed-sources"><option value="all">Every source with alpha</option><option value="browser">Browser pages</option><option value="alpha">Alpha clips</option></select></label>
 </div>
 <div class="canvas-row"><div><b id="canvas-label"></b><p id="canvas-format"></p><p id="input-size"></p></div></div>
 <p class="hint" id="source-limit"></p>
@@ -99,24 +109,31 @@ summary { cursor: pointer; }
 <p class="hint">Set each source count within its budget; zero disables that type. Editing Unique sources restores the default balanced proportions.</p>
 <div id="source-controls"></div><div class="allocation" id="allocation" aria-hidden="true"></div>
 <p class="hint" id="allocation-note"></p>
+<p class="notice" id="source-removal" role="status" hidden></p>
 <div id="browser-overlay-controls">
 <div class="fields"><label>Browser overlay<select id="browser-motion"><option value="static">Centered · static</option><option value="dynamic">Moving · dynamic</option><option value="half">Half dynamic · 6 s moving / 6 s still</option></select></label></div>
 <p class="hint">All presets keep the transparent background. Static holds the centered card; dynamic moves continuously; half dynamic alternates six seconds moving and six seconds still.</p>
 </div>
-<details><summary>What gets generated?</summary><p>SDR 4:2:0 uses animated test patterns and colour bars, as H.264/NVDEC or as raw NV12 frames uploaded to the GPU. Raw upload uses no decoder engine but increases disk and CPU-to-GPU traffic. HLG uses HDR bars and moving highlights, with HEVC/NVDEC or raw P010 upload. 4:2:2 inputs use packed v210 clips and GPU unpacking; browser sources use the bundled transparent test page.<span id="mxl-generated" hidden> Each MXL source is written outside the mixer from the source’s own clip, as 10-bit 4:2:2 frames in shared memory.</span><span id="ndi-generated" hidden> Each NDI source is sent on this machine from the source’s own clip, compressed by the NDI SDK on the CPUs, and received by the mixer over the network stack.</span></p><p>Each input is independent, but several inputs may read the same generated file. Increasing the source count does not create that many different movies.</p></details>
+<details><summary>What gets generated?</summary><p>SDR 4:2:0 uses animated test patterns and colour bars, as H.264/NVDEC or as raw NV12 frames uploaded to the GPU. Raw upload uses no decoder engine but increases disk and CPU-to-GPU traffic. HLG uses HDR bars and moving highlights, with HEVC/NVDEC or raw P010 upload. 4:2:2 inputs use packed v210 clips and GPU unpacking; browser sources use the bundled transparent test page.<span id="mxl-generated" hidden> Each MXL source is written outside the mixer from the source’s own clip, as 10-bit 4:2:2 frames in shared memory.</span><span id="ndi-generated" hidden> Each NDI source is sent on this machine from the source’s own clip, compressed by the NDI SDK on the CPUs, and received by the mixer over the network stack.</span> Each alpha clip is a graphic over transparency (a lower third, moving shapes, an alpha ramp) in the chosen format, 1920 × 1080 at 25 fps or one picture; the mixer keeps its alpha, so scenes can lay it over video. The graphics pack’s graphics are drawn at the canvas rate (the slow ones at half of a 50 or 60 fps rate) into a media folder named for the pack’s version, the rate and the loop length, which a later Apply at that rate reuses.</p><p>Each input is independent, but several inputs may read the same generated file. Increasing the source count does not create that many different movies.</p></details>
 </section>
 <section class="card"><div class="card-title"><h2>Downstream keys</h2></div>
-<p class="hint">Alpha browser graphics keyed over the finished program, above transitions and wipes. Each page is one more browser source and counts against the source and browser limits. Keys start off; switch them on the mixer page.</p>
+<p class="hint">Alpha graphics keyed over the finished program, above transitions and wipes. Each page is one more browser source and counts against the source and browser limits. Any browser source or alpha clip of the show can be a key too, at no extra source. The show is checked against the keys' GPU cost when it is applied.</p>
 <div class="toggles" id="dsk-pages">
 <label class="toggle"><input type="checkbox" value="lower_third"> Lower third · animated name plate</label>
 <label class="toggle"><input type="checkbox" value="ticker"> Ticker · second lower-third layer</label>
 <label class="toggle"><input type="checkbox" value="bug_left"> Corner bug · top left</label>
 <label class="toggle"><input type="checkbox" value="bug_right"> Clock bug · top right</label>
 </div>
+<div class="toggles"><label class="toggle"><input type="checkbox" id="dsk-combo"> One graphics combo · the selected pages flattened and keyed as one, each page taken in and out on the mixer page</label></div>
+<div class="toggles" id="pack-toggles"><label class="toggle"><input type="checkbox" id="graphics-pack"> Broadcast graphics pack · lower thirds, corner bugs, a clock, a ticker and a stinger wipe: files with alpha, drawn at the frame rate</label>
+<label class="toggle" id="gallery-toggle" hidden><input type="checkbox" id="pack-gallery"> With format gallery · one card per alpha format, each its own file</label></div>
+<p class="hint" id="pack-note"></p>
+<div id="dsk-rows"></div><button type="button" id="dsk-add">Add key</button>
 <div class="toggles"><label class="toggle"><input type="checkbox" id="clean-feed"> Clean feed · SDR program without keys</label></div>
 </section>
 <section class="card"><div class="card-title title-row"><h2>Outputs</h2><button id="output-defaults">Defaults</button></div>
 <p class="hint">Codec, preset and bitrate per output. Extra AUX share one selection. p1 is the fastest; bitrate does not change NVENC load.</p>
+<div class="toggles"><label class="toggle"><input type="checkbox" id="source-thumbnails"> Source thumbnails · one 8 × 8 grid output per 64 sources</label></div>
 <div class="source output output-head" aria-hidden="true"><span></span><span id="count-head">Count</span><span>Codec</span><span>Preset</span><span>Mbit/s</span></div>
 <div id="encodes"></div><div class="allocation" id="nvenc-bar" aria-hidden="true"></div>
 <p class="hint" id="nvenc-note"></p>
@@ -128,6 +145,10 @@ summary { cursor: pointer; }
 <section class="card">
 <button class="primary" id="apply">Apply setup</button>
 <p class="hint">Prepares assets and restarts this instance’s mixer. Output pauses during the restart.</p>
+<div id="pending-changes" hidden>
+<b id="change-heading"></b><ul id="change-list"></ul>
+<details id="other-changes"><summary></summary><ul></ul></details>
+</div>
 <div id="error" class="notice error" role="alert"></div>
 <div id="feedback" class="notice" role="status">Connecting to instance…</div>
 <p><a href="/" id="open-controls">Open mixer controls</a></p>
@@ -141,7 +162,7 @@ summary { cursor: pointer; }
 const $ = id => document.getElementById(id);
 MixerSetup.canvasControls($('canvas-controls'),{
  orientation:[['portrait','Portrait · 9:16'],['landscape','Landscape · 16:9']],
- fps:[[25,'25'],['30000/1001','29.97'],[30,'30'],[50,'50'],['60000/1001','59.94'],[60,'60']],mode:[['10:422','HDR · 10-bit · 4:2:2'],['10:420','HDR · 10-bit · 4:2:0'],['8:420','SDR · 8-bit · 4:2:0']]
+ fps:[[25,'25'],['30000/1001','29.97'],[30,'30'],[50,'50'],['60000/1001','59.94'],[60,'60']],mode:[['10:422','HDR · 10-bit · 4:2:2'],['10:420','HDR · 10-bit · 4:2:0'],['8:420','SDR · 8-bit · 4:2:0'],['8:422','SDR · 8-bit · 4:2:2']]
 },{fps:60});
 const types = [
  {id:'sdr420',name:'SDR · 4:2:0 · NVDEC',detail:'H.264 patterns · NVDEC',color:'#439a86'},
@@ -152,18 +173,53 @@ const types = [
  {id:'sdr420_raw',name:'SDR · 4:2:0 · HW upload',detail:'8-bit NV12 · CPU → GPU · 1 upload unit',color:'#78aa62'},
  {id:'hlg420_raw',name:'HDR · 4:2:0 · HW upload',detail:'10-bit HLG P010 · CPU → GPU · 2 upload units',color:'#818bcf'},
  {id:'sdr_mxl',name:'MXL',detail:'Uncompressed 10-bit 4:2:2 video from another process on this machine, through shared memory<span id="mxl-max"></span>',color:'#c9b458'},
- {id:'sdr_ndi',name:'NDI®',detail:'Compressed video over the network from senders on this machine · encoded and decoded on the CPUs<span id="ndi-max"></span> · NDI® is a registered trademark of Vizrt NDI AB (<a href="https://ndi.video/">ndi.video</a>)',color:'#5fb3c9'}
+ {id:'sdr_ndi',name:'NDI®',detail:'Compressed video over the network from senders on this machine · encoded and decoded on the CPUs<span id="ndi-max"></span> · NDI® is a registered trademark of Vizrt NDI AB (<a href="https://ndi.video/">ndi.video</a>)',color:'#5fb3c9'},
+ {id:'alpha',name:'Alpha clip',detail:'<select id="alpha-format" aria-label="Alpha clip format"><option value="prores4444">ProRes 4444</option><option value="qtrle">QuickTime Animation</option><option value="png_still">PNG still</option><option value="png_seq">PNG sequence</option><option value="tga_seq">TGA sequence</option><option value="key_fill">Key + fill pair (H.264)</option></select> · its own alpha, for keys and overlays · decoded on the CPUs (a key + fill pair: two GPU decoders), converted and premultiplied on the GPU<span id="alpha-max"></span>',color:'#e0c070'}
 ];
 // Presentation order is independent of the saved recipe's weight indices.
-const sourceGroups=[['NVDEC',[0,1]],['Browser',[4]],['HW upload',[2,3,6,5]],['MXL',[7]],['NDI',[8]]];
+const sourceGroups=[['NVDEC',[0,1]],['Browser',[4]],['HW upload',[2,3,6,5]],['MXL',[7]],['NDI',[8]],['Alpha',[9]]];
 // The default Balanced mix (docs/capacity.md): NVDEC, browser
 // and raw uploads in about equal shares, half of each 4:2:0 path HLG on a 10-bit canvas (an SDR canvas
-// folds HLG into SDR). MXL and NDI sources are added by their own count.
-const BALANCED=[18,18,4,0,36,17,17,0,0];
+// folds HLG into SDR). MXL, NDI and alpha clip sources are added by their own count.
+const BALANCED=[18,18,4,0,36,17,17,0,0,0];
 const dskPages=()=>[...document.querySelectorAll('#dsk-pages input:checked')].map(i=>i.value);
+// Key rows (demo_recipe.validate_dsk): a browser source or alpha clip of the show by its index, placed in a page's place
+// or over the whole canvas; the combo toggle adds the row that keys the selected pages as one, and with it on a row
+// may key that combo again elsewhere (scene:0, the show's one flattened scene: one render, one more blend).
+const DSK_PLACES=[['full','Whole canvas'],['lower_third','Lower third'],['ticker','Ticker'],['bug_left','Top left'],['bug_right','Top right']];
+function dskRefs(){const c=currentSettings?.weights||[];return [...Array.from({length:c[4]||0},(_,i)=>[`browser:${i}`,`Browser ${i+1}`]),...Array.from({length:c[9]||0},(_,i)=>[`alpha:${i}`,`Alpha clip ${i+1}`]),...($('dsk-combo').checked&&dskPages().length?[['scene:0','Graphics combo, again']]:[])];}
+function addDskRow(row={source:'',place:'full',on:false}){
+ const line=document.createElement('div');line.className='fields dsk-row';
+ const select=(options,value,label)=>{const el=document.createElement('select');el.setAttribute('aria-label',label);
+  el.replaceChildren(...options.map(([v,t])=>Object.assign(document.createElement('option'),{value:v,textContent:t})));el.value=value;el.addEventListener('input',update);return el;};
+ const refs=dskRefs();if(row.source&&!refs.some(([v])=>v===row.source))refs.push([row.source,row.source]);   // a saved row before the counts
+ const source=select(refs.length?refs:[['','No browser source or alpha clip']],row.source||refs[0]?.[0]||'','Key source');
+ const on=Object.assign(document.createElement('input'),{type:'checkbox',checked:!!row.on});on.addEventListener('input',update);
+ const label=document.createElement('label');label.className='toggle';label.append(on,' On at start');
+ const remove=Object.assign(document.createElement('button'),{type:'button',textContent:'✕',title:'Remove this key'});remove.onclick=()=>{line.remove();update();};
+ line.append(source,select(DSK_PLACES,row.place||'full','Key place'),label,remove);$('dsk-rows').append(line);
+}
+const dskKeys=()=>[...document.querySelectorAll('#dsk-rows .dsk-row')].map(r=>({source:r.querySelector('select').value,place:r.querySelectorAll('select')[1].value,on:r.querySelector('input').checked}))
+ .filter(r=>r.source).concat($('dsk-combo').checked&&dskPages().length?[{source:'combo:pages',place:'full',on:true}]:[]);
 // The instance's measured limits (instance_profiles.py) arrive with the setup status; the page
 // applies them as setup_runtime.py does and computes nothing before they arrive.
-let desktop=null, profile=null, instanceType='', auxBuses=[], janusApi=false, extraLimit=0;
+let desktop=null, profile=null, instanceType='', auxBuses=[], janusApi=false, extraLimit=0, presetMemory='';
+// Demo presets (status.demos): settings a button loads.
+let demos={};
+// The graphics pack (status.graphics_pack, setup_runtime.pack_status): its cost at each rate and why a canvas refuses it.
+let pack=null;
+const PACK_NAMES={off:'Off',on:'On',gallery:'On, with format gallery'};
+const packChoice=()=>!$('graphics-pack').checked?'off':$('pack-gallery').checked?'gallery':'on';
+const packRefusal=()=>pack?.refused[`${$('orientation').value} ${$('mode').value}`]??null;
+const NO_PACK={sources:0,scenes:0,keys:0,nvdec:0,cpu_units:0};
+const packCost=(r=rate(),choice=packChoice())=>choice==='off'||!pack?NO_PACK:pack.cost[String(r)][choice];
+const packName=(choice=packChoice())=>`The graphics pack${choice==='gallery'?' with its format gallery':''}`;
+// Why *choice* leaves no room for a source of the show beside its graphics at this rate, or null: setup_runtime.recipe_for
+// refuses it with the same reason. Without room even before the pack, the source count says so instead.
+function packCrowds(choice=packChoice()){
+ const n=packCost(rate(),choice).sources,room=sourceLimit()+packCost().sources;
+ return room-n<1&&room>=1?`${packName(choice)} needs room for at least one source at ${rateLabel(rate())} fps: its ${n} graphics take all ${room} this instance has${dskPages().length?' beside the key pages':''}`:null;
+}
 // One {codec, preset, bitrate_kbps} per encoded output, by output id: the last valid one of every output
 // shown or loaded. A new one, or every one after Defaults, takes the profile's default
 // (nvenc.defaults), an aux bus, own or extra, its "aux".
@@ -183,33 +239,38 @@ const rateWeight=v=>Math.round(rateNumber(v));
 // config.aux_fps: half the canvas rate above 30 fps unless the bus runs at the full rate; 59.94 halves to 29.97.
 const auxRate=(v,fullRate)=>rateNumber(v)>30&&!fullRate?(/\//.test(String(v))?`${Number(String(v).split('/')[0])/2}/1001`:v/2):v;
 // setup_runtime.for_mode: the profile with the limits measured apart on the chosen canvas.
-const limits=()=>({...profile,...profile.mode_limits?.[$('mode').value]});
+const limits=(mode=$('mode').value)=>({...profile,...profile.mode_limits?.[mode]});
 const browserLimit=()=>limits().browser_windows_by_fps?.[rateWeight(rate())]??limits().browser_windows;
 const nvdecLimit=fps=>limits().nvdec_decodes[fps], rawUploadUnits=fps=>limits().raw_upload_units[fps];
 // Offered only by an instance whose profile measured it, on an image whose FFmpeg reads MXL (setup_runtime.py).
 const mxlLimit=()=>limits().mxl_sources?.[rateWeight(rate())]??0;
 // NDI likewise, on an image whose FFmpeg receives NDI; its senders and decoders load the CPUs.
 const ndiLimit=()=>limits().ndi_sources?.[rateWeight(rate())]??0;
-const sourceBudgets=()=>[
- [[2,3],[1,1],limits().hlg_v210,'4:2:2 upload'],[[4],[1],browserLimit()-dskPages().length,'Browser'],
- [[0,1],[1,1],nvdecLimit(rateWeight(rate())),'Combined NVDEC'],
- [[7],[1],mxlLimit(),'MXL'],[[5,6,7],[1,2,1],rawUploadUnits(rateWeight(rate())),'Raw 4:2:0 upload units'],[[8],[1],ndiLimit(),'NDI']
+// Alpha clips are decoded on the CPUs: as many as the profile gives the host at the rate, less the graphics pack's share.
+const alphaLimit=()=>(limits().alpha_clips?.[rateWeight(rate())]??0)-packCost().cpu_units;
+// setup_runtime.source_counts's budgets; the graphics pack's decodes come out of NVDEC's and its CPU decoding out of the alpha clips'.
+const sourceBudgets=(l=limits(),fps=rateWeight(rate()),keys=dskPages().length,p=packCost())=>[
+ [[2,3],[1,1],l.hlg_v210,'4:2:2 upload'],[[4],[1],(l.browser_windows_by_fps?.[fps]??l.browser_windows)-keys,'Browser'],
+ [[0,1],[1,1],l.nvdec_decodes[fps]-p.nvdec,'Combined NVDEC'],
+ [[7],[1],l.mxl_sources?.[fps]??0,'MXL'],[[5,6,7],[1,2,1],l.raw_upload_units[fps],'Raw 4:2:0 upload units'],[[8],[1],l.ndi_sources?.[fps]??0,'NDI'],
+ [[9],[1],(l.alpha_clips?.[fps]??0)-p.cpu_units,'Alpha clips']
 ];
 let currentSettings=null, busy=false, online=false, loaded=false, submitting=false, submission=0;
-// setup_runtime.source_limit, less the key pages.
+// setup_runtime.source_limit, less the key pages and the graphics pack's sources.
 const sourceLimit = () => {
  const fps=rateWeight(rate());
- return Math.min(Math.floor(profile.sources[fps]*profile.mode_share[$('mode').value]),nvdecLimit(fps)+browserLimit()+rawUploadUnits(fps)+(outputMode().chroma==='422'?limits().hlg_v210:0))-dskPages().length;
+ return Math.min(Math.floor(profile.sources[fps]*profile.mode_share[$('mode').value]),nvdecLimit(fps)+browserLimit()+rawUploadUnits(fps)+(outputMode().chroma==='422'?limits().hlg_v210:0))-dskPages().length-packCost().sources;
 };
 // The encodes in setup_runtime.extra_aux_limit's order, which it sums alike: the SDR program, the
 // HEVC HLG one on a 10-bit canvas, the SDR clean feed (counted even while off), the instance's own
 // aux buses (config.aux_fps), then one extra aux output. Every canvas here has 1080p's pixels.
+// The thumbnail banks have fixed encodes and no row: only the server counts them.
 // Each output's fps is its capacity weight (setup_runtime.extra_aux_limit), label its exact rate.
 function encodeOutputs(canvasRate,tenBit){
  const output=(id,name,r)=>({id,name,codec:(encodes[id]?.codec??defaultEncode(id).codec)==='hevc_nvenc'?'hevc':'h264',
                              fps:rateWeight(r),label:rateLabel(r)});
  return [output('sdr','Program',canvasRate),...tenBit?[output('hdr','Program HLG',canvasRate)]:[],output('sdr_clean','Clean feed',canvasRate),
-  ...auxBuses.map(b=>output(b.id,b.label,auxRate(canvasRate,b.full_rate))),...janusApi?[output('extra','Extra aux',auxRate(canvasRate,false))]:[]];
+  ...auxBuses.filter(b=>!b.thumbnail).map(b=>output(b.id,b.label,auxRate(canvasRate,b.full_rate))),...janusApi?[output('extra','Extra aux',auxRate(canvasRate,false))]:[]];
 }
 function encodeRow(o){
  if(!encodeRows.has(o.id))encodeRows.set(o.id,MixerSetup.encodeRow({
@@ -253,15 +314,15 @@ function cappedAllocation(total,values,costs,limit){
   if(counts.reduce((n,v,k)=>n+v*costs[k],0)<=limit)return counts;
  }
 }
-function sourceCounts(total,values){
+function sourceCounts(total,values,budgets=sourceBudgets()){
  let counts=allocate(total,values);
- for(const [indices,costs,limit,name] of sourceBudgets()){
+ for(const [indices,costs,limit,name] of budgets){
   if(indices.reduce((n,i,k)=>n+counts[i]*costs[k],0)<=limit)continue;
   const capped=cappedAllocation(indices.reduce((n,i)=>n+counts[i],0),indices.map(i=>values[i]),costs,limit);
   const size=capped.reduce((a,b)=>a+b,0);
   const remaining=values.map((w,i)=>indices.includes(i)?0:w);
   if(!remaining.some(Boolean))throw Error(`${name} is limited to ${limit}; enable another source type.`);
-  counts=sourceCounts(total-size,remaining);indices.forEach((index,i)=>counts[index]=capped[i]);break;
+  counts=sourceCounts(total-size,remaining,budgets);indices.forEach((index,i)=>counts[index]=capped[i]);break;
  }
  return counts;
 }
@@ -269,11 +330,12 @@ function sourceCounts(total,values){
 // existing counts, but never fills a type the operator set to zero.
 function sourceAvailable(i){
  const {bit_depth,chroma}=outputMode(),fps=rateWeight(rate());
- if(i===0||i===1)return nvdecLimit(fps)>0&&(i===0||bit_depth===10);
- if(i===2||i===3)return chroma==='422'&&limits().hlg_v210>0;
+ if(i===0||i===1)return nvdecLimit(fps)>packCost().nvdec&&(i===0||bit_depth===10);
+ if(i===2||i===3)return chroma==='422'&&(i===3||bit_depth===10)&&limits().hlg_v210>0;
  if(i===4)return browserLimit()>dskPages().length;
  if(i===7)return mxlLimit()>0&&rawUploadUnits(fps)>0;
  if(i===8)return ndiLimit()>0;
+ if(i===9)return alphaLimit()>0;
  return rawUploadUnits(fps)>0&&(i===5||bit_depth===10);
 }
 function sourceTypeMax(i,counts){
@@ -302,10 +364,80 @@ function fitManualCounts(values){
 }
 const FIELD_NAMES={sources:'Unique sources',scenes:'Scenes','extra-aux':'Extra aux outputs'};
 function integer(id,min,max){const v=Number($(id).value);if(!Number.isInteger(v)||v<min||v>max)throw Error(`${FIELD_NAMES[id]??id} must be a whole number from ${min} to ${max}.`);return v;}
+// Compare the same values the operator can apply, including capacity-driven changes.
+// showCounts: the running show's sources of each type (setup_runtime.show_counts), which the form loads and the
+// review and removal note compare with; null for a show without them (adopted, or set up by an older backend).
+// showSettings: the running show's settings (status.settings), whose graphics pack the removal note compares with.
+let baseline=null, savedSignature, changes=[], fromDefaults=true, decodeMix='profile', showCounts=null, showSettings=null;
+const validCounts=c=>Array.isArray(c)&&c.length===types.length&&c.every(n=>Number.isInteger(n)&&n>=0)?c:null;
+function mixCounts(s,counts=null){
+ if(counts)return counts;
+ const weights=types.map((_,i)=>s.weights?.[i]??0);
+ if(weights.reduce((a,b)=>a+b,0)===s.source_count)return weights;
+ // Older recipes saved proportions. A profile with different source limits may no longer fit them.
+ try{
+  const budgets=sourceBudgets(limits(`${s.bit_depth}:${s.chroma}`),rateWeight(s.fps),s.dsk?.length??0,packCost(s.fps,s.graphics_pack??'off'));
+  return sourceCounts(s.source_count,weights,budgets);
+ }catch{return [];}
+}
+function reviewFields(s,counts=null){
+ const option=(id,v)=>[...$(id).options].find(o=>o.value===String(v))?.text??String(v);
+ const toggle=v=>v?'On':'Off';
+ const fields={
+  'Canvas':option('mode',`${s.bit_depth}:${s.chroma}`),'Frame rate':rateLabel(s.fps)+' fps',
+  'Orientation':option('orientation',s.orientation),'Extra AUX':s.extra_aux??0,
+  'Unique sources':s.source_count,'Scenes':s.scene_count,'Scene mix':option('layout',s.layout).split(' · ')[0],
+  'Downstream keys':[...document.querySelectorAll('#dsk-pages input')].filter(i=>s.dsk?.includes(i.value))
+    .map(i=>i.parentElement.textContent.trim().split(' · ')[0]).join(', ')||'Off',
+  'Graphics pack':PACK_NAMES[s.graphics_pack??'off'],'Clean feed':toggle(s.clean_feed),'Source thumbnails':toggle(s.source_thumbnails),
+  'Browser overlay':option('browser-motion',s.browser_motion??'static').split(' · ')[0]
+ };
+ for(const [i,count] of mixCounts(s,counts).entries())fields[types[i].name]=count;
+ const outputs=encodeOutputs(s.fps,true);
+ for(const {id,name} of outputs){
+  const e={...defaultEncode(id),...s.encodes?.[id]};
+  const label=outputs.some(o=>o.id!==id&&o.name===name)?`${name} (${id})`:name;
+  fields[label+' encode']=`${e.codec==='hevc_nvenc'?'H.265':'H.264'} · ${e.preset} · ${e.bitrate_kbps/1000} Mbit/s`;
+ }
+ return fields;
+}
+function reviewChanges(){
+ const fields=currentSettings&&baseline?reviewFields(currentSettings):{};
+ const rows=Object.entries(fields).filter(([key,v])=>Object.hasOwn(baseline,key)&&baseline[key]!==v)
+   .map(([key,v])=>`${key}: ${baseline[key]} → ${v}`);
+ $('change-heading').textContent=fromDefaults?'Changes from initial settings':'Changes to apply';
+ $('pending-changes').hidden=!rows.length;
+ if(rows.length===changes.length&&rows.every((row,i)=>row===changes[i]))return;
+ changes=rows;
+ const items=rows.map(text=>Object.assign(document.createElement('li'),{textContent:text}));
+ $('change-list').replaceChildren(...items.slice(0,3));
+ const more=$('other-changes');
+ more.hidden=items.length<=3;
+ more.querySelector('summary').textContent=more.hidden?'':`${items.length-3} more ${items.length===4?'change':'changes'}`;
+ if(more.hidden)more.open=false;
+ more.querySelector('ul').replaceChildren(...items.slice(3));
+}
+// The graphics pack's toggles: off and disabled, with the reason, on a canvas it does not go on; the gallery only with it.
+// Where it leaves no room for a source, off it stays off (disabled, with the reason), on its note says why (update refuses it).
+function updatePack(){
+ const refused=packRefusal(),on=$('graphics-pack').checked,crowded=packCrowds(on?packChoice():'on');
+ $('pack-toggles').hidden=$('pack-note').hidden=!pack;   // a backend without the pack
+ if(refused)$('graphics-pack').checked=false;
+ $('graphics-pack').title=refused??crowded??'';
+ $('gallery-toggle').hidden=!$('graphics-pack').checked;
+ const c=packCost(rate(),$('pack-gallery').checked?'gallery':'on');
+ $('pack-note').textContent=refused?`${refused}.`:crowded?`${crowded}.`:`Adds ${c.sources} graphics as sources (${c.nvdec} NVDEC decodes; the rest decoded on the CPUs, ${c.cpu_units} alpha clip unit${c.cpu_units===1?'':'s'}), ${c.keys} keys and ${c.scenes} scenes, which the mixer page lists under Graphics; counted in the limits here. Its package and ticker keys start on unless key pages are selected, which sit in the same places.`;
+}
 function update(){
  if(!profile)return;   // #clean-feed stays enabled before the first setup status
  try{
- const fps=rateWeight(rate()),label=rateLabel(rate()),limit=sourceLimit(),{bit_depth,chroma}=outputMode(),tenBit=bit_depth===10;
+ updatePack();
+ const fps=rateWeight(rate()),label=rateLabel(rate()),limit=sourceLimit(),{bit_depth,chroma}=outputMode(),tenBit=bit_depth===10,graphics=packCost();
+ // setup_runtime.recipe_for refuses a pack whose decodes or CPU decoding the instance does not have at the rate.
+ for(const [what,need,have] of [['NVDEC decodes',graphics.nvdec,nvdecLimit(fps)],['alpha clip units of CPU decoding',graphics.cpu_units,limits().alpha_clips?.[fps]??0]])
+  if(need>have)throw Error(`${packName()} needs ${need} ${what} at ${label} fps; this instance has ${have}.`);
+ const crowded=packCrowds();
+ if(crowded)throw Error(`${crowded}.`);
  $('sources').max=limit;
  let counts;
  if(manualCounts){
@@ -323,15 +455,32 @@ function update(){
   });
   groups[k].hidden=indices.every(i=>!sourceAvailable(i));
  });
- $('source-total').textContent=counts.reduce((a,b)=>a+b,0)+dskPages().length;
+ $('source-total').textContent=counts.reduce((a,b)=>a+b,0)+dskPages().length+graphics.sources;
+ // Never silently: every source type the running show has more of than these counts (its limit here is lower, or
+ // the operator lowered it), the graphics pack's graphics, keys and scenes it loses (off, or without its gallery),
+ // and every key row on a browser source or alpha clip the counts no longer have.
+ const removed=fromDefaults||!showCounts?[]:types.map((t,i)=>showCounts[i]>counts[i]?`${t.name} ${showCounts[i]} → ${counts[i]}`:'').filter(Boolean);
+ const packBefore=fromDefaults||!showSettings?NO_PACK:packCost(showSettings.fps,showSettings.graphics_pack??'off');
+ const packLost=[['graphics','sources'],['keys','keys'],['scenes','scenes']].filter(([,k])=>packBefore[k]>graphics[k]).map(([what,k])=>`${packBefore[k]} → ${graphics[k]} ${what}`);
+ if(packLost.length)removed.push(`Graphics pack (${packLost.join(', ')})`);
+ $('source-removal').hidden=!removed.length;
+ $('source-removal').textContent=removed.length?`Apply removes sources the running show has: ${removed.join(', ')}.`:'';
+ // demo_recipe.check_key_sources refuses these rows with the same reason.
+ const keyed={browser:[counts[4],'Browser'],alpha:[counts[9],'Alpha clip']},missingKeys=[];
+ document.querySelectorAll('#dsk-rows .dsk-row select[aria-label="Key source"]').forEach(select=>{
+  const [kind,n]=select.value.split(':'),[have,name]=keyed[kind]??[Infinity];
+  const missing=Number(n)>=have;select.setAttribute('aria-invalid',String(missing));
+  if(missing)missingKeys.push(`${name} ${Number(n)+1}`);
+ });
  const basis=profile.reference_profile?`Reference limits from ${profile.reference_profile}. Desktop capacity is unmeasured.`:`Limits measured on ${instanceType}.`;
- $('source-limit').textContent=`Maximum ${limit} unique sources at ${label} fps${tenBit?` on a 10-bit ${chroma==='422'?'4:2:2':'4:2:0'} canvas (estimated)`:''}. ${basis}`;
+ $('source-limit').textContent=`Maximum ${limit} unique sources${graphics.sources?` beside the graphics pack's ${graphics.sources}`:''} at ${label} fps${tenBit||chroma==='422'?` on a ${bit_depth}-bit ${chroma==='422'?'4:2:2':'4:2:0'} canvas (estimated)`:''}. ${basis}`;
  $('browser-max').textContent=` · maximum ${browserLimit()}`;$('mxl-max').textContent=` · maximum ${mxlLimit()}`;
- $('ndi-max').textContent=` · maximum ${ndiLimit()}`;
+ $('ndi-max').textContent=` · maximum ${ndiLimit()}`;$('alpha-max').textContent=` · maximum ${alphaLimit()}`;
  $('mxl-generated').hidden=!mxlLimit();$('ndi-generated').hidden=!ndiLimit();
  $('count-sdr420').parentElement.querySelector('small').textContent=`${profile.generated_decode?.codec==='hevc'?'HEVC':'H.264'} patterns · NVDEC`;
  // Outputs: the clean feed's row only while it is on, its encode counted either way.
- const clean=$('clean-feed').checked&&dskPages().length>0,outputs=encodeOutputs(rate(),tenBit);
+ // The graphics pack has keys of its own.
+ const clean=$('clean-feed').checked&&(graphics.keys>0||dskPages().length>0||dskKeys().length>0),outputs=encodeOutputs(rate(),tenBit);
  outputs.forEach(o=>{encodes[o.id]??=defaultEncode(o.id);encodes[o.id].codec??=defaultEncode(o.id).codec;});
  if(tenBit&&encodes.hdr.codec!=='hevc_nvenc')throw Error('Program HLG requires H.265 (Main10).');
  const shown=outputs.filter(o=>o.id!=='sdr_clean'||clean),rows=shown.map(encodeRow);
@@ -369,36 +518,40 @@ function update(){
  $('nvenc-note').classList.toggle('error',over);
  $('nvenc-note').textContent=over?`Over budget: ${nvenc}. ${lower?`Lower ${lower.name} to ${preset}.`:'Choose faster presets.'}`
    :`${nvenc}${clean?'':' (clean feed counted while off)'} · `+(!extra?'extra aux need webui.py --janus-api':free>0?`${free} more extra aux fit${free===1?'s':''}`:'no more extra aux fit');
- const maxScenes=profile.max_scenes??192;
+ const maxScenes=(profile.max_scenes??192)-graphics.scenes;   // the pack's scenes are scenes of the show too
  $('scenes').max=maxScenes;
  if(Number($('scenes').value)>maxScenes)$('scenes').value=maxScenes;
  const sourceCount=integer('sources',1,limit),sceneCount=integer('scenes',1,maxScenes);
  const [sourceWidth,sourceHeight]=[1920,1080];
+ if(missingKeys.length)throw Error(`A key uses ${missingKeys.join(', ')}, which this setup does not have: add the source or remove the key.`);
  if(counts[1]>(limits().nvdec_hdr_decodes?.[fps]??Infinity))throw Error(`HDR NVDEC inputs are limited to ${limits().nvdec_hdr_decodes[fps]} at ${label} fps to reserve VRAM.`);
  const portrait=$('orientation').value==='portrait',width=portrait?sourceHeight:sourceWidth,height=portrait?sourceWidth:sourceHeight;
  currentSettings={orientation:$('orientation').value,fps:rateSetting(rate()),source_count:sourceCount,scene_count:sceneCount,layout:$('layout').value,
-   bit_depth,chroma,weights:counts,encodes,dsk:dskPages(),clean_feed:clean,extra_aux:extra?integer('extra-aux',0,extraLimit):0,
-   browser_motion:$('browser-motion').value};
+   bit_depth,chroma,weights:counts,encodes,dsk:dskPages(),dsk_keys:dskKeys(),clean_feed:clean,extra_aux:extra?integer('extra-aux',0,extraLimit):0,source_thumbnails:$('source-thumbnails').checked,
+  browser_motion:$('browser-motion').value,decode_mix:decodeMix,alpha_format:$('alpha-format').value,keyed_scenes:keyedScenes(),graphics_pack:packChoice()};
  $('allocation').replaceChildren(...sourceGroups.flatMap(([,indices])=>indices).map(i=>{const span=document.createElement('span');span.style.width=`${100*counts[i]/sourceCount}%`;span.style.background=types[i].color;return span}));
- $('allocation-note').textContent=`${sourceCount} independent inputs. NVDEC: ${counts[0]+counts[1]}/${nvdecLimit(fps)} combined SDR + HDR. Upload: ${counts[5]+2*counts[6]+counts[7]}/${rawUploadUnits(fps)} units (NV12 = 1, P010 = 2${mxlLimit()?', MXL = 1':''}). Capacity depends on codec and content.`;
+ $('allocation-note').textContent=`${sourceCount} independent inputs. NVDEC: ${counts[0]+counts[1]}${graphics.nvdec?` + ${graphics.nvdec} graphics pack`:''}/${nvdecLimit(fps)} combined SDR + HDR. Upload: ${counts[5]+2*counts[6]+counts[7]}/${rawUploadUnits(fps)} units (NV12 = 1, P010 = 2${mxlLimit()?', MXL = 1':''}). Capacity depends on codec and content.`;
  $('canvas-label').textContent=`${width} × ${height} · ${label} fps · ${portrait?'portrait':'landscape'}`;
- $('canvas-format').textContent=tenBit?`HLG, 10-bit ${chroma==='422'?'4:2:2':'4:2:0'} canvas · SDR and HDR outputs`:'BT.709, 8-bit 4:2:0 canvas · SDR output';
+ $('canvas-format').textContent=tenBit?`HLG, 10-bit ${chroma==='422'?'4:2:2':'4:2:0'} canvas · SDR and HDR outputs`:`BT.709, 8-bit ${chroma==='422'?'4:2:2':'4:2:0'} canvas · SDR output`;
  $('input-size').textContent=`Generated inputs: ${sourceWidth} × ${sourceHeight} at ${label} fps`;
  $('summary-title').textContent=`${height>width?'Portrait':'Landscape'} ${sourceHeight}p${label}`;
- $('source-total').textContent=sourceCount+currentSettings.dsk.length;$('scene-total').textContent=sceneCount;$('fps-total').textContent=label;
+ $('source-total').textContent=sourceCount+currentSettings.dsk.length+graphics.sources;$('scene-total').textContent=sceneCount;$('fps-total').textContent=label;
  const keys=currentSettings.dsk.length;
- $('engine-split').textContent=`${counts[0]+counts[1]} NVDEC · ${counts[2]+counts[3]} v210 → CUDA · ${counts[5]} raw NV12 upload · ${counts[6]} raw P010 upload${mxlLimit()?` · ${counts[7]} MXL`:''}${ndiLimit()?` · ${counts[8]} NDI`:''} · ${counts[4]} browser${keys?` + ${keys} key`:''}. ${nvenc}.`;
+ $('engine-split').textContent=`${counts[0]+counts[1]} NVDEC · ${counts[2]+counts[3]} v210 → CUDA · ${counts[5]} raw NV12 upload · ${counts[6]} raw P010 upload${mxlLimit()?` · ${counts[7]} MXL`:''}${ndiLimit()?` · ${counts[8]} NDI`:''}${counts[9]?` · ${counts[9]} alpha clip`:''} · ${counts[4]} browser${keys?` + ${keys} key`:''}${graphics.sources?` + ${graphics.sources} graphics pack (${graphics.nvdec} NVDEC)`:''}. ${nvenc}.`;
+ if(desktop)$('preset-memory').textContent=presetMemory+(graphics.sources?` With the graphics pack, ${graphics.sources} more are its graphics: ${sourceCount} of ${sourceCount+keys+graphics.sources} inputs are the show's own.`:'');
  // The server refuses encodes above the budget with the same reason (setup_runtime.extra_aux_limit).
  if(invalid||over)throw Error(invalid||`The encodes need ${used.toFixed(1)}% of NVENC, above its ${budget}% budget: choose faster presets.`);
  $('error').textContent='';
  }catch(error){
   currentSettings=null;$('error').textContent=error.message;
  }
+ reviewChanges();
  setBusy(busy);
 }
 function setBusy(value){
  busy=value||submitting;
- document.querySelectorAll('.fields input,.fields select,.toggles input,.source input,#encodes select,#encodes input,#desktop-presets button').forEach(el=>el.disabled=busy);
+ document.querySelectorAll('.fields input,.fields select,.toggles input,.source input,#encodes select,#encodes input,#desktop-presets button,#demo-shows button').forEach(el=>el.disabled=busy);
+ if(profile)$('graphics-pack').disabled=busy||!!packRefusal()||!$('graphics-pack').checked&&!!packCrowds('on');
  if($('extra-aux'))$('extra-aux').disabled=busy||!extraLimit;
  encodeRows.get('hdr')?.querySelector('.codec').setAttribute('disabled','');
  $('output-defaults').disabled=busy||atDefaults;
@@ -408,19 +561,56 @@ function showStatus(status){
  $('feedback').textContent=status.message;
  setBusy(['preparing','starting'].includes(status.phase));
 }
-function loadSettings(s){
+// The keyed scenes of the mix (demo_recipe.DEFAULT_KEYED). A list of sources saved from the API, which the page has no
+// control for, is kept as it is, under an option of its own.
+function keyedScenes(){
+ const sources=$('keyed-sources').value;
+ return {share:$('keyed-share').value,keys:Number($('keyed-keys').value),placement:$('keyed-placement').value,
+         sources:sources==='refs'?JSON.parse($('keyed-sources').selectedOptions[0].dataset.refs):sources};
+}
+function loadKeyed(k={}){
+ $('keyed-share').value=k.share??'some';$('keyed-keys').value=String(k.keys??1);$('keyed-placement').value=k.placement??'full';
+ $('keyed-sources').querySelector('[value="refs"]')?.remove();
+ if(Array.isArray(k.sources)){
+  const option=new Option(k.sources.join(', '),'refs');option.dataset.refs=JSON.stringify(k.sources);$('keyed-sources').append(option);
+ }
+ $('keyed-sources').value=Array.isArray(k.sources)?'refs':k.sources??'all';
+}
+// Each preset loads its settings, which stay editable like any others.
+function showDemos(){
+ $('demo-shows').hidden=!Object.keys(demos).length;
+ $('demo-buttons').replaceChildren(...Object.entries(demos).map(([id,demo])=>{
+  const button=document.createElement('button');button.type='button';
+  button.textContent=demo.label;button.onclick=()=>{loadSettings(demo.settings);update();};return button;}));
+}
+// counts: the show's own (showCounts) when s are the running show's settings.
+function loadSettings(s,counts=null){
+ loadKeyed(s.keyed_scenes);
  const depth=s.bit_depth??10;
- $('browser-motion').value=s.browser_motion??'static';
+ // Saved as the former fixed Alpha DSK demo show: the pack with its gallery (setup_runtime.current_settings).
+ const graphics=s.graphics_pack??(s.show==='alpha_dsk'?'gallery':'off');
+ $('graphics-pack').checked=graphics!=='off';$('pack-gallery').checked=graphics==='gallery';
+ $('browser-motion').value=s.browser_motion??'static';$('alpha-format').value=s.alpha_format??'prores4444';
  $('mode').value=`${depth}:${s.chroma??(depth===8?'420':'422')}`;
  for(const [id,key] of Object.entries({orientation:'orientation',fps:'fps',scenes:'scene_count',layout:'layout'}))if(s[key]!==undefined)$(id).value=s[key];
  manualCounts=null;encodes=structuredClone(s.encodes??{});encodeRows.clear();extraAux=s.extra_aux??0;
- document.querySelectorAll('#dsk-pages input').forEach(i=>{i.checked=(s.dsk||[]).includes(i.value);});$('clean-feed').checked=!!s.clean_feed;
- typedSources=s.source_count<sourceLimit()?s.source_count:null;
- const saved=Array.isArray(s.weights)&&[7,8].includes(s.weights.length)?[...s.weights,...Array(9-s.weights.length).fill(0)]:s.weights;   // saved before MXL or NDI
- if(Array.isArray(saved)&&saved.length===types.length&&saved.every(n=>Number.isInteger(n)&&n>=0)&&
-    saved.reduce((a,b)=>a+b,0)===s.source_count){
-  const balanced=sourceCounts(Math.min(s.source_count,sourceLimit()),foldForMode([...BALANCED]));
-  if(saved.some((n,i)=>n!==balanced[i]))manualCounts=[...saved];
+ // The pages and the combo before the key rows: a row may key the combo again (dskRefs).
+ document.querySelectorAll('#dsk-pages input').forEach(i=>{i.checked=(s.dsk||[]).includes(i.value);});
+ $('dsk-combo').checked=(s.dsk_keys||[]).some(r=>r.source==='combo:pages');$('dsk-rows').replaceChildren();(s.dsk_keys||[]).filter(r=>r.source!=='combo:pages').forEach(addDskRow);$('clean-feed').checked=!!s.clean_feed;$('source-thumbnails').checked=!!s.source_thumbnails;
+ const total=counts?counts.reduce((a,b)=>a+b,0):s.source_count;
+ typedSources=total<sourceLimit()?total:null;
+ const saved=Array.isArray(s.weights)&&[7,8,9].includes(s.weights.length)?[...s.weights,...Array(types.length-s.weights.length).fill(0)]:s.weights;   // saved before MXL, NDI or alpha clips
+ // The running show's counts as they are. Without them (a preset, an adopted show), weights that are not
+ // counts are proportions (recipe_for lowered source_count to the canvas's limit): the form starts from
+ // this page's allocation of them, never from the Balanced mix, which has no alpha, MXL or NDI sources.
+ // Folding is a no-op on the weights recipe_for accepts for the canvas.
+ if(!counts&&validCounts(saved)){
+  try{counts=saved.reduce((a,b)=>a+b,0)===s.source_count?saved:sourceCounts(Math.min(s.source_count,sourceLimit()),foldForMode([...saved]));}
+  catch{}
+ }
+ if(counts){
+  const balanced=sourceCounts(Math.min(total,sourceLimit()),foldForMode([...BALANCED]));
+  if(counts.some((n,i)=>n!==balanced[i]))manualCounts=[...counts];
  }
 }
 async function refresh(){
@@ -432,8 +622,9 @@ async function refresh(){
   const status=await response.json();
   if(submitting||requestedSubmission!==submission)return;
   online=true;profile=status.profile;instanceType=status.instance_type;auxBuses=status.aux_buses;janusApi=status.janus_api;
-  if(!loaded&&!['preparing','starting'].includes(status.phase)){
-   desktop=status.desktop;
+  const settled=!['preparing','starting'].includes(status.phase);
+  if(!loaded&&settled){
+   desktop=status.desktop;demos=status.demos??{};pack=status.graphics_pack??null;showDemos();
    if(desktop){
     $('desktop-presets').hidden=false;
     $('preset-buttons').replaceChildren(...Object.entries(desktop.presets).map(([n,preset])=>{
@@ -441,26 +632,40 @@ async function refresh(){
      button.textContent=`${n} inputs`+(n===desktop.suggested?' · suggested':'');
      button.onclick=()=>{loadSettings(preset);update();};return button;}));
     const gpu=desktop.gpu;
-    $('preset-memory').textContent=(gpu?`${gpu.name} · ${gpu.nvdec} NVDEC · ${gpu.nvenc} NVENC · ${(gpu.free_mib/1024).toFixed(1)} GiB free`+
+    presetMemory=(gpu?`${gpu.name} · ${gpu.nvdec} NVDEC · ${gpu.nvenc} NVENC · ${(gpu.free_mib/1024).toFixed(1)} GiB free`+
      (gpu.known?'':' (not in NVIDIA\'s engine table)')+`. Sizes scale the measured ${gpu.reference==='tesla_t4'?'T4':'L4'} to this GPU: estimates.`
-     :'GPU not detected: sizes use the L4 limits.')+(desktop.fits[desktop.suggested]?'':' The smallest show may not fit.')+' Counts include four keys.';
+     :'GPU not detected: sizes use the L4 limits.')+(desktop.fits[desktop.suggested]?'':' The smallest show may not fit.')+' Counts include four keys and the graphics pack.';
+    $('preset-memory').textContent=presetMemory;
    }
    const settings=status.settings??desktop?.presets[desktop.suggested];
-   if(settings)loadSettings(settings);
+   if(settings)loadSettings(settings,status.settings&&validCounts(status.show_counts));
    loaded=true;update();
+   if(!status.settings&&currentSettings)baseline=reviewFields(currentSettings);
   }
+  const signature=JSON.stringify([status.settings,status.show_counts]);
+  if(settled&&status.settings&&signature!==savedSignature){
+   showCounts=validCounts(status.show_counts);showSettings=status.settings;
+   // A successful apply publishes settings after the restart. Keep local edits across polls and failed applies.
+   if(baseline&&!changes.length&&currentSettings){loadSettings(status.settings,showCounts);update();}
+   baseline=reviewFields(status.settings,showCounts);
+   decodeMix=status.settings.decode_mix??'profile';
+   if(currentSettings)currentSettings.decode_mix=decodeMix;
+   fromDefaults=false;savedSignature=signature;
+   update();   // the notes that compare with the running show (source-removal)
+  }
+  reviewChanges();
   showStatus(status);
  }catch(error){
   if(submitting||requestedSubmission!==submission)return;
   online=false;$('feedback').textContent=error.message;$('apply').disabled=true;
  }finally{setTimeout(refresh,1500);}
 }
-// Kinds this canvas cannot carry go to the kind it can: HLG and 4:2:2 to SDR 4:2:0 on an 8-bit
-// canvas, 4:2:2 to its 4:2:0 twin on a 4:2:0 one.
+// Fold HLG into SDR on 8-bit canvases, then fold 4:2:2 into 4:2:0 on a 4:2:0 canvas.
 function foldForMode(values){
  if(outputMode().bit_depth===8){
-  values[0]+=values[1]+values[2]+values[3];values[5]+=values[6];values[1]=values[2]=values[3]=values[6]=0;
- }else if(outputMode().chroma==='420'){
+  values[0]+=values[1];values[3]+=values[2];values[5]+=values[6];values[1]=values[2]=values[6]=0;
+ }
+ if(outputMode().chroma==='420'){
   values[0]+=values[3];values[1]+=values[2];values[2]=values[3]=0;
  }
  return values;
@@ -480,6 +685,8 @@ $('apply').onclick=async()=>{
  finally{submitting=false;setBusy(pending);}
 };
 document.querySelectorAll('.fields input,.fields select,.toggles input').forEach(input=>input.addEventListener('input',update));
+$('alpha-format').addEventListener('input',update);   // in its source row, outside the fields
+$('dsk-add').onclick=()=>{if($('dsk-rows').children.length<16){addDskRow();update();}};
 // Before update(): a total typed below the maximum stays; the maximum or more follows it.
 $('sources').addEventListener('input',()=>{manualCounts=null;const n=Number($('sources').value);typedSources=n<sourceLimit()?n:null;},{capture:true});
 setBusy(true);refresh();

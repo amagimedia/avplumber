@@ -86,13 +86,20 @@ struct FilterSpec {
     double bicubic_above = 1.3;     // auto: bicubic when a layer enlarges by more than this
     double multisample_above = 2.;  // auto: multisample when a layer shrinks by more than this
     double area_above = 4.;         // auto: area (every source pixel counts) when it shrinks by more than this
+    // Packed RGB(A) sources under multisample or area: average in linear light (sRGB transfer), so
+    // thin light strokes on a dark page keep their weight when it shrinks. Other layers ignore it.
+    bool linear_light = false;
 
     bool operator==(const FilterSpec &other) const {
         return mode == other.mode && bicubic_param == other.bicubic_param && samples == other.samples &&
                bicubic_above == other.bicubic_above && multisample_above == other.multisample_above &&
-               area_above == other.area_above;
+               area_above == other.area_above && linear_light == other.linear_light;
     }
 };
+
+/// Whether `filter` (resolved, never `Auto`) averages bilinear taps over a sample's source area:
+/// the filters a packed layer can be averaged in linear light under.
+inline bool averagesTaps(ScaleFilter filter) { return filter == ScaleFilter::Multisample || filter == ScaleFilter::Area; }
 
 /// The filter that draws a layer scaling `sw`x`sh` source pixels to `dw`x`dh`: `spec.mode`, or for
 /// `Auto` the choice by scale, never `Auto` itself. The axis with the larger factor decides.

@@ -224,6 +224,24 @@ Recommended options for displaying live video:
     specified input stream codecs, useful because apparently setting
     `hw_device_ctx` in normally-software libavcodecs triggers frame
     corruption bugs
+-   `pinned_frames` (bool or object, default `false`) - allocate software-decoded video frames in
+    page-locked host memory of the CUDA device `hwaccel` names (whether or not that device
+    decodes the stream), so that `host_to_cuda` hands them to the GPU without copying them.
+    The frames are laid out as libavcodec's own and are ordinary memory to every other
+    consumer; as many stay page-locked as are ever out at once. Hardware and paletted frames,
+    and decoders that take no caller's buffers, keep libavcodec's allocation. An object is
+    `true` with settings: `blocks`, how many frames the decoder will have out at once, made
+    from the stream's parameters when the node is created, before its first frame; `name`, what
+    the log calls the decoder (default the node's name); `budget_mib`, the device's page-locked
+    memory of all decoders and uploaders together (default a quarter of the host's memory): a
+    setting of the device, not of the decoder, so the first decoder that gives one replaces the
+    default and later ones only raise it (0, no limit, the highest). The device's blocks are made
+    and freed by one thread, one at a time with a rest after each (each such driver call stalls
+    every kernel launch of the process for milliseconds), and a closed decoder's are kept for
+    half a minute for the next decoder of that layout (a restart's). A frame that finds no
+    block ready (the first ones while the blocks are made, or past the budget, which the log
+    says by `name` once each time the decoder runs short) is decoded into libavcodec's buffers
+    and copied. Needs a `HAVE_CUDA=1` build.
 -   `options` (dictionary) - optional, options passed to libavcodec. For NVDEC CUarray output
     (`pixel_format` `cuarray` with `hwaccel_flags` `unsafe_output`) the decoded frames are the
     decoder's own fixed pool of surfaces, sized by the codec plus `extra_hw_frames`; the node
@@ -1137,7 +1155,7 @@ Parameters:
     A trailing part of a picture of a file is not shown.
 -   `pixel_format` (string, required) - `nv12` or `p010le`, whose rows carry no padding, or `v210`
 -   `storage` (string, default `p210le`) - what v210 is unpacked into: `p210le` (every sample as it
-    is), `p010le` or `nv12` (4:2:0: a chroma row is the rounded mean of its two rows; NV12 samples
+    is), `nv16` (4:2:2 rounded to 8 bits), `p010le` or `nv12` (4:2:0: a chroma row is the rounded mean of its two rows; NV12 samples
     are rounded to 8 bits)
 -   `field_order` (string, default `progressive`) - `tff` or `bff`: the rows are two woven fields.
     Frames are flagged interlaced with that field order, and 4:2:0 chroma unpacked from v210 is taken
@@ -1197,6 +1215,75 @@ first. Timestamps, metadata and side data pass through. It needs a `HAVE_NVCC=1`
 
 `stats` (`node.object.get`): `frames`, the last picture's `copy_us` and `upload_us`, and the
 `pixel_format` that arrives.
+
+### `host_to_cuda`
+
+Frames with alpha in host memory as the mixer's alpha layer on a CUDA device. A frame goes to the
+device in the layout its decoder made it, and one kernel pass converts and premultiplies it there.
+No CPU converts a sample. A frame decoded into page-locked memory of the device (`dec_video`'s
+`pinned_frames`) is read by the device where it is, and the node's thread only queues that and
+waits; any other frame is first copied once, as it is, into page-locked memory: a block the
+node takes from the device's memory after 50 such frames in a row (the ones before go up through
+the driver's own staging) and gives back after 50 read where they are, so that a pinned decoder's
+first frames, which come while its blocks are made, do not keep a block for good. The layouts
+it reads: packed 8-bit RGB(A) in any byte order (`rgba`, `bgra`, `argb`, `abgr` and their opaque
+twins), planar Y'CbCr with or without alpha (4:2:0, 4:2:2, 4:4:4 at 8 to 16 bits, either byte
+order: ProRes 4444's `yuva444p12le`, libvpx's `yuva420p`...), semiplanar Y'CbCr and packed 8-bit
+4:2:2. A frame in any other layout stops the node with an error naming its pixel format, at
+creation when the node upstream knows the format by then: this node never converts on the CPU.
+Timestamps, metadata and side data pass through; the frames leave tagged premultiplied. It needs a
+`HAVE_NVCC=1` build. `packed_to_cuda` is the node for sources shown as video, without alpha.
+
+-   `src`, `dst` (string) - mandatory, video frame edges
+-   `hwaccel` (string, name of instance-shared object) - mandatory, a CUDA device
+-   `storage` (string) - what the frames are:
+    -   `bgra` (default): 8-bit premultiplied BGRA. Frames without alpha become opaque; alpha 0
+        stores zeros, whatever colour the file keeps there.
+    -   `yuva`: `canvas_format` with its Y and CbCr premultiplied over video black and an alpha and
+        a chroma alpha plane in `data[2]` and `data[3]` (`src/nodes/hwaccel/yuva_frame.hpp`).
+-   `alpha_mode` (string) - `auto` (default: as each frame is tagged, straight without a tag),
+    `straight` or `premultiplied`: whether the frames' colour is still to be multiplied by their alpha.
+-   `canvas_format` (string), `canvas_color` (string) - `yuva`: `nv12`, `nv16`, `p010le` or `p210le`,
+    and `sdr` (default), `hlg` or `pq` (10-bit formats), which SDR graphics are converted to.
+-   `source_color` (object) - `colorspace` and `color_range` the frames' Y'CbCr is read with
+    instead of their own tags (untagged: BT.709 from 720 rows up, BT.601 below; limited range).
+-   `source` (string) - whose frames these are, for the error that names an unreadable format.
+-   `frame_color` (object) - colour tags to stamp on the frames, as `raw_video_file_cuda`'s.
+
+`stats` (`node.object.get`): `frames`, `direct_frames` (those read where they were decoded),
+`pinned_mib` (the page-locked decoder frames of the whole device, every source's), the
+last picture's `copy_us` (0 for a direct one), `upload_us` and `convert_us` (the conversion's time
+on the device), the `pixel_format` that arrives, the `storage`, the `alpha_mode` and
+`premultiplied_source` (the last frame's). `conversion` (`node.object.set`): `{"alpha_mode": ...}` from the next frame on.
+
+### `cuda_alpha_layer`
+
+A key and fill pair as one alpha layer: two inputs of GPU-decoded video, the fill and the key,
+whose luma is the fill's alpha, become the frames `host_to_cuda` makes of a picture with alpha of
+its own. Neither is decoded on the CPU or uploaded: one kernel pass reads both decoded frames where
+they are. The fill is any semiplanar or planar Y'CbCr layout (`nv12`, `p010le`...), the key any
+whose luma is a plane of its own; both are CUDA frames with device pointers (not CUarray-backed)
+of one size. A frame whose partner never comes is dropped and counted, so a key never slides
+against its fill. Timestamps, metadata and side data are the fill's. It needs a `HAVE_NVCC=1` build.
+
+-   `src` (list of 2 strings) - mandatory: the fill's edge, then the key's
+-   `dst` (string) - mandatory, video frame edge
+-   `hwaccel` (string, name of instance-shared object) - mandatory, a CUDA device
+-   `fps` (string) - mandatory, the pair's frame rate (`50`, `60000/1001`)
+-   `pairing` (string) - `pts` (default): a fill frame leaves with the key frame of its own
+    timestamp and no other, for two files paced by one clock. `latest`: with the newest key frame
+    not later than it, for two live feeds.
+-   `tolerance` (float, seconds) - how far apart two timestamps of one instant may be; half a frame
+    of `fps` by default. `max_skew` (int, default 2) - frames a side may wait for the other.
+-   `key_range` (string) - `limited` (default: a key signal, 16 clear and 235 opaque at 8 bits) or `full`.
+-   `alpha_mode` (string) - `premultiplied` for a shaped fill (already multiplied by its key);
+    `auto` and `straight` multiply it.
+-   `storage`, `canvas_format`, `canvas_color`, `source_color`, `source`, `frame_color` - as `host_to_cuda`'s.
+
+`stats` (`node.object.get`): `frames`, `convert_us`, `storage`, `pixel_format` and `key_format`,
+`alpha_mode` and `pairing`: `paired`, `dropped_fill`, `dropped_key`, `waiting_key`, `waiting_fill`,
+`resets` (timestamps went back), `skew_max_us`, `held_fill` and `held_key`. `conversion`
+(`node.object.set`): as `host_to_cuda`'s.
 
 ### `ipc_audio_source`
 
@@ -1562,18 +1649,42 @@ Parameters:
     own crop), with `fit` `stretch` (default) or
     `contain` (`source_canvas` `{"w", "h"}` letterboxes into a virtual source
     canvas), in `z` order (lower first), `blend` honouring the source's alpha.
-    `filter` resamples a YUV source on a YUV canvas with `bilinear` (default),
+    `filter` resamples a source on a YUV canvas with `bilinear` (default),
     `bicubic` (4x4 cubic, no prefilter when shrinking), `multisample` (the
     mean of `samples` bilinear samples, `4` (default) or `8`, spread over the
-    source area of one output pixel) or `auto`: `multisample` when the layer
+    source area of one output pixel), `area` (the mean of bilinear taps about
+    two source pixels apart over that whole area, so every source pixel
+    counts) or `auto`: `area` when the layer shrinks by more than `area_above`
+    (default `4.0`, never below `multisample_above`), `multisample` when it
     shrinks by more than `multisample_above` (default `2.0`), `bicubic` when
     it enlarges by more than `bicubic_above` (default `1.3`), else `bilinear`;
     the axis with the larger factor decides, shrinking first. `bicubic_param`
     (default `0`) is the cubic's coefficient as FFmpeg `scale_cuda`'s `param`:
     `0` is that filter's default bicubic, which weighs only the two inner taps
-    per axis (Hermite), `0.5` is Catmull-Rom. Packed RGB sources and canvases
-    are always bilinear. Per-frame metadata keeps a layer's filter settings
-    unless it names them.
+    per axis (Hermite), `0.5` is Catmull-Rom. Packed RGB(A) sources (linear or
+    DMA-BUF textures) are filtered before their conversion to YUV, on
+    alpha-premultiplied colour, so transparent edges do not darken. A chroma
+    sample is the mean of its block's luma positions, each sampled with the
+    layer's filter, so colour detail is filtered as finely as luma.
+    `multisample` and `area` taps use the GPU texture unit's four-texel blend
+    (8 fractional weight bits) where that stays within one 8-bit code of the
+    exact taps: on an 8-bit SDR canvas, for an opaque or premultiplied 4-byte
+    packed layer or a YUV source in CUDA arrays, unrotated or turned by
+    quarter turns, shrinking by 2:1 or more on both axes (4:1 for
+    `linear_light`), and a linear buffer the driver can bind as a texture
+    (pitch a multiple of 32 bytes; logged once otherwise). Elsewhere,
+    including 10-bit and HDR canvases, the node takes exact texels, which cost several times the GPU time under `area`
+    (`tests/cuda/test_rect_filters.cu` checks both).
+    `linear_light` (bool, default `false`) averages a packed RGB(A) source
+    under `multisample` or `area` in linear light (through the sRGB
+    transfer), so thin light strokes on a dark page keep their weight when it
+    shrinks, and thin dark strokes on a light page get lighter. YUV sources,
+    the other filters and every layer of a frame holding a transformed layer
+    ignore it, so it suits static layouts like thumbnail banks. Layers with
+    alpha and linear buffers convert every texel in the kernel under it,
+    about three times the plain filter's cost.
+    Packed RGB canvases are always bilinear. Per-frame metadata keeps a layer's
+    filter settings unless it names them.
     The format is parsed in `src/mixer/primitives/compositor_layers.hpp`.
 -   `max_layers` (int, default `256`) - layers per frame; sizes the GPU rect table
 -   `active_inputs` (mask, default all) - inputs drawn: a JSON number, or a

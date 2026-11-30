@@ -21,6 +21,14 @@ mixer needs no HTTP server of its own and the pages need no build step:
     POST /api/banks     {"banks": [[...], [...], [...]]}: replaces them (kept with the show's settings)
     GET  /api/outputs   the show's settings and the GPU figures alone, for player pages
     GET  /api/status    mixer.status alone, for scripts that poll often
+    GET  /api/scene_options?scene=id  what the Scene card may offer for a scene while the show runs:
+                        scenes and sources with alpha to add, Flatten, removable items, each with the
+                        reason when not (mixer.scene_edit_options)
+    POST /api/scene     {"scene", "flatten"?: bool | "add"?: {"source", "place", "box"?, "id"?, "on"?} |
+                        "remove"?: item id}: one scene edit, applied live on the running show
+                        (mixer.scene_edit: nothing on air is interrupted) and, once applied, kept by
+                        Setup for a restart; 409 with the mixer's reason when it cannot be applied live
+                        (a cycle names its path), which keeps nothing
     POST /api/command   {"command": "cut"|"fade"|"wipe"|"preview", "scene": ...}
                         (a fade may carry "curve": "linear"|"ease-in"|"ease-out"|"ease-in-out",
                         and "color": "#RRGGBB" to dip through that colour instead of mixing)
@@ -33,8 +41,20 @@ mixer needs no HTTP server of its own and the pages need no build step:
                         {"command": "dsk", "keys": [...], "on": true|false | "toggle": true, ...}
                         {"command": "dsk", "keys": [...], "prepare": true}: the keys that switch with the
                         next background transitions (Next Transition), on the transition's own clock
+                        {"command": "dsk", "key": ..., "source": id, "swap"?: "ready"|"cut", "timeout_ms"?: n}
+                        switches a key to another of the keyer's sources (settings "dsk_sources"); an on-air
+                        key keeps the old one until the new one has a frame (its row's "pending_source")
+                        {"command": "dsk", "key": ..., "dst"|"position"|"scale"|"fit"|"crop"|"pad"|"rotation"|
+                        "pivot"|"flip_h"|"flip_v"|"filter"|"opacity": ..., "label"?: text} places or names a key
+                        {"command": "item", "scene": ..., "item": ..., "on"?: bool, "opacity"?: 0..1}: an item of
+                        a scene (a combo key's, listed in its row's "items") in or out, as mixer.item
                         {"command": "ftb", "on": true|false | "toggle": true, "fade_seconds"?: s, "curve"?: ...}
                         fades the keyed program (not the clean feed) to black and back
+                        {"command": "item", "scene": ... | "bus": "pgm"|"pvw", "item": ..., "on"?: bool,
+                        "opacity"?: 0..1, "fade_seconds"?: s, "curve"?: ...}
+                        an upstream key (a named scene item) on or off, faded, or its opacity: the state
+                        belongs to the scene, so it shows alike on Program, Preview and AUX cells; "bus"
+                        names the scene on that bus now; /api/state carries "scene_keys" (mixer.scene_keys_status)
                         {"command": "lever", "position": 0..1, "duration_sec"?: s, "curve"?: ..., "color"?: ...,
                         "wipe_file"?: path, "t_ms"?: ms, "seq"?: n, "client"?: id}
                         the lever arm (T-bar) for a panel, a MIDI fader or this page: from the end it rests
@@ -283,6 +303,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(503, {"error": str(exc)})
         elif path == "/api/banks":
             self._send_json(200, {"banks": self.banks.get()})
+        elif path == "/api/scene_options":
+            from urllib.parse import parse_qs
+            scene = parse_qs(self.path.partition("?")[2]).get("scene", [""])[0]
+            try:
+                self._send_json(200, self.bridge.scene_edit_options({"scene": scene}))
+            except Exception as exc:   # an older mixer, or an unknown scene: the card offers no edit
+                self._send_json(409, {"error": str(exc).split("ConfigError: ", 1)[-1]})
         elif path == "/api/audio_processors":
             try:
                 self._send_json(200, {"processors": self.bridge.audio_processors()})
@@ -358,6 +385,22 @@ class Handler(BaseHTTPRequestHandler):
         if self._cross_origin():
             self.close_connection = True   # the body stays unread
             self._send_json(403, {"error": "Use the pages of this instance"})
+            return
+        if self.path.partition("?")[0] == "/api/scene" and self.setup_manager:
+            # A scene's flatten, or an item added or removed: live on the running show, then kept.
+            try:
+                edit = self._read_json(4096, "scene edit")
+                if set(edit) - {"scene", "flatten", "add", "remove"} or not isinstance(edit.get("scene"), str) or \
+                        not isinstance(edit.get("flatten", False), bool) or \
+                        sum(k in edit for k in ("flatten", "add", "remove")) != 1:
+                    raise TypeError("Expected {scene, and one of flatten: bool, add: {source, place, box?, id?, on?}, "
+                                    "remove: item id}")
+                self._send_json(200, self.setup_manager.edit_scene(edit["scene"], edit.get("flatten"), edit.get("add"),
+                                                                   edit.get("remove")))
+            except TypeError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except (ValueError, KeyError, RuntimeError) as exc:   # the mixer's (or the planner's) reason
+                self._send_json(409, {"error": str(exc)})
             return
         if self.path.partition("?")[0] == "/api/banks":
             try:

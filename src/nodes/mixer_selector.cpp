@@ -6,6 +6,8 @@
 // Both serialize with commands through MixerState, without a scheduling thread.
 class MixerSelector : public MixerSourceSwitcher<av::VideoFrame>, public IReturnsObjects {
     std::shared_ptr<avp::mixer::MixerState> state_;
+    // For a recompose before any take: until a take hands state_->graph over, there is none.
+    std::weak_ptr<NodeManager> manager_;
     bool wipe_ = false;
     bool trace_enabled_ = false;
     avp::mixer::TraceRing trace_;
@@ -57,6 +59,22 @@ public:
             std::lock_guard<std::mutex> lock(state_->mutex);
             return trace_.json();
         }
+        if (key == "scenes") {
+            // The scenes on Program and Preview, as mixer.status names them, for the mixer's own
+            // Python (mixer.item {"bus"}): a control command answers only its TCP client. Same
+            // lock order as MixerOrchestrator::status(). For live scene edits also the scene a
+            // take brings to Program ("taking") and each scene's accepted definitions, which tell
+            // a refused mixer.scene.
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            Parameters scenes = {{"pgm_scene", state_->pgm_scene_name}, {"pvw_slot_scene", state_->pvw_slot_scene},
+                                 {"taking", state_->sceneBeingTaken()}, {"definitions", state_->scene_generations}};
+            const auto& r = state_->recompose;
+            scenes["recompose"] = {{"id", r.id}, {"scene", r.scene}, {"revision", r.revision},
+                                   {"state", r.name()}, {"error", r.error}};
+            std::lock_guard<std::mutex> feed(state_->preview_mutex);
+            scenes["pvw_scene"] = state_->preview.pvw;
+            return scenes;
+        }
         throw Error("mixer_selector: unknown object: " + key);
     }
 
@@ -65,6 +83,23 @@ public:
             std::lock_guard<std::mutex> lock(state_->mutex);
             trace_enabled_ = value.get<bool>();
             trace_.clear();
+        } else if (key == "recompose") {
+            // {"scenes": [names], "timeout_ms"}: the scenes the mixer's Python just redefined with
+            // mixer.scene, live on the slots that hold them (MixerOrchestrator::recomposeScenes).
+            // On the control thread: the graph as it is now, which recomposeScenes hands to process().
+            const auto manager = manager_.lock();
+            if (!manager) throw Error("mixer_selector: recompose while the graph is being torn down");
+            const auto names = jsonToStringList(value.at("scenes"));
+            avp::mixer::MixerOrchestrator(manager, state_)
+                .recomposeScenes({names.begin(), names.end()}, value.value("timeout_ms", int64_t(1500)));
+        } else if (key == "scene_definitions") {
+            // {"owned": true}: the mixer's Python resends every AUX bus's layouts after it redefines
+            // a scene, so mixer.scene stays open with AUX buses (raw-protocol users keep the guard).
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (value.value("owned", false)) {
+                state_->scene_definitions_owned = true;
+                state_->scene_definitions_frozen = false;
+            }
         } else {
             MixerSourceSwitcher::setObject(key, value);
         }
@@ -79,6 +114,7 @@ public:
         r->drop_non_monotonic_ = true;
         r->state_ = InstanceSharedObjects<avp::mixer::MixerState>::get(nci.instance, nci.params.at("mixer"));
         r->wipe_ = nci.params.value("wipe", false);
+        r->manager_ = nci.nodes.shared_from_this();
         return r;
     }
 };

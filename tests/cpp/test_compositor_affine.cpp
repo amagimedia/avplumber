@@ -278,7 +278,8 @@ static void source_boundary_keeps_the_mapping(const av::VideoFrame &frame) {
     assert((visible[0].transform->edges == RectF{816, 108, 600, 600}));
 }
 
-// Today's chain (cuda_rect_draw.cpp launch()), verbatim: tables without an affine layer keep it.
+// The chain before the affine entries and before composite_planes_filter was split, verbatim:
+// tables without an affine layer keep it, except those it sent to Filter (entry_selection).
 static CompositeEntry before(const TableKinds &k, int planes) {
     return planes == 1 ? CompositeEntry::Packed4
         : k.filter ? (k.rgb || k.wide ? CompositeEntry::Filter
@@ -289,14 +290,104 @@ static CompositeEntry before(const TableKinds &k, int planes) {
 }
 
 static void entry_selection() {
-    for (int bits = 0; bits < 32; ++bits) {
+    for (int bits = 0; bits < 256; ++bits) {
         TableKinds k;
         k.rgb = bits & 1; k.fade = bits & 2; k.array = bits & 4; k.filter = bits & 8; k.wide = bits & 16;
-        for (int planes : {1, 2}) assert(compositeEntry(k, planes) == before(k, planes));
+        k.rgb_filter = bits & 32; k.linear_light = bits & 64; k.unit_taps = bits & 128;
+        if (k.rgb_filter && !(k.rgb && k.filter)) continue;   // a filtered packed layer sets all three
+        if (k.linear_light && !k.rgb_filter) continue;        // only a filtered packed layer is averaged in linear light
+        // Filtering textures for CUarray planes only under 8 samples or area.
+        if (k.unit_taps && !(k.array && k.filter && k.wide)) continue;
+        for (int planes : {1, 2}) {
+            // The one entry that drew every filter on every kind is now five: packed layers under
+            // a filter, the same averaged in linear light, packed layers all bilinear, no packed
+            // layer with and without CUarray planes' texture-unit taps. Nothing else moved.
+            CompositeEntry want = before(k, planes);
+            if (want == CompositeEntry::Filter)
+                want = k.linear_light ? CompositeEntry::LinearLight : k.rgb_filter ? CompositeEntry::RgbFilter
+                     : k.rgb ? CompositeEntry::Filter
+                     : k.unit_taps ? CompositeEntry::YuvUnitFilter : CompositeEntry::YuvWideFilter;
+            assert(compositeEntry(k, planes) == want);
+        }
+        // A table with an alpha layer (yuva) takes the alpha entries whatever else it holds: under a
+        // filter, YuvaFilter unless it also holds a transformed, packed or faded layer, which only the
+        // flatten pair draws with it. An alpha canvas (alpha_out) takes the flatten pair or its lean
+        // twin. Neither changes a table without them (above).
+        for (bool affine : {false, true}) {
+            TableKinds alpha = k;
+            alpha.affine = affine;
+            alpha.yuva = true;
+            assert(compositeEntry(alpha, 1) == CompositeEntry::Packed4);
+            assert(compositeEntry(alpha, 2) == (k.filter && !affine && !k.rgb && !k.fade ? CompositeEntry::YuvaFilter
+                                                 : affine || k.filter ? CompositeEntry::Flatten
+                                                 : k.rgb || k.fade ? CompositeEntry::YuvaRgb : CompositeEntry::Yuva));
+            for (bool yuva : {false, true}) {
+                alpha.yuva = yuva;
+                alpha.alpha_out = true;
+                assert(compositeEntry(alpha, 2) == (affine || k.filter ? CompositeEntry::Flatten : CompositeEntry::FlattenLean));
+                alpha.alpha_out = false;
+            }
+        }
         k.affine = true;
         assert(compositeEntry(k, 1) == CompositeEntry::Packed4);
         assert(compositeEntry(k, 2) == (!k.rgb && !k.array && !k.fade ? CompositeEntry::YuvAffine : CompositeEntry::Affine));
     }
+    // Only a filtered packed layer costs a table the three blocks per SM of the other filter entries:
+    // a bilinear key over filtered YUV layers keeps them.
+    TableKinds keyed;
+    keyed.rgb = keyed.fade = keyed.array = keyed.filter = keyed.wide = true;
+    assert(compositeEntry(keyed, 2) == CompositeEntry::Filter);
+    keyed.rgb_filter = true;
+    assert(compositeEntry(keyed, 2) == CompositeEntry::RgbFilter);
+    // A packed layer averaged in linear light (always a filtered one) moves its table to
+    // RgbFilter's twin, except a table with a transformed layer, whose entry draws it on its codes.
+    TableKinds lit;
+    lit.rgb = lit.filter = lit.wide = lit.rgb_filter = lit.linear_light = true;
+    for (bool array : {false, true}) {
+        lit.array = lit.fade = array;
+        lit.affine = false;
+        assert(compositeEntry(lit, 2) == CompositeEntry::LinearLight && compositeEntry(lit, 1) == CompositeEntry::Packed4);
+        lit.affine = true;
+        assert(compositeEntry(lit, 2) == CompositeEntry::Affine);
+    }
+    // The kernel reads its rows as interleaved planes in exactly these three entries, and the flatten
+    // pair is launched per plane.
+    for (CompositeEntry e : {CompositeEntry::Packed4, CompositeEntry::Yuv, CompositeEntry::YuvArray, CompositeEntry::Full,
+                             CompositeEntry::Array, CompositeEntry::Opacity, CompositeEntry::OpacityArray,
+                             CompositeEntry::YuvFilter, CompositeEntry::YuvArrayFilter, CompositeEntry::YuvWideFilter,
+                             CompositeEntry::YuvUnitFilter,
+                             CompositeEntry::Filter, CompositeEntry::RgbFilter, CompositeEntry::LinearLight,
+                             CompositeEntry::YuvAffine, CompositeEntry::Affine, CompositeEntry::Yuva,
+                             CompositeEntry::YuvaRgb, CompositeEntry::YuvaFilter, CompositeEntry::Flatten,
+                             CompositeEntry::FlattenLean}) {
+        assert(avp::mixer::interleavedGrid(e) == (e == CompositeEntry::Filter || e == CompositeEntry::RgbFilter ||
+                                                  e == CompositeEntry::LinearLight));
+        // Only the flatten pair is two kernels, one per plane.
+        assert(avp::mixer::perPlaneGrid(e) == (e == CompositeEntry::Flatten));
+    }
+}
+
+// The texture unit's taps only on an 8-bit SDR canvas and at a shrink of 2:1 or more on both axes,
+// 4:1 for a `linear_light` layer (unitTapsAllowed); every other layer keeps the exact taps.
+static void unit_taps_rule() {
+    using avp::mixer::unitTapsAllowed;
+    assert(unitTapsAllowed(8, false, 2.f, 2.f) && unitTapsAllowed(8, false, 8.f, 8.f));
+    assert(unitTapsAllowed(8, false, 2.5f, 2.5f));
+    assert(!unitTapsAllowed(8, false, 1.99f, 1.99f) && !unitTapsAllowed(8, false, 1.f, 1.f));
+    assert(!unitTapsAllowed(8, false, 0.5f, 0.5f));                                         // enlargement
+    assert(!unitTapsAllowed(8, false, 3.f, 0.6f) && !unitTapsAllowed(8, false, 0.6f, 3.f));  // both axes
+    assert(!unitTapsAllowed(8, false, 2.f, 1.5f) && !unitTapsAllowed(8, false, 1.99f, 0.6f));
+    assert(!unitTapsAllowed(10, false, 8.f, 8.f) && !unitTapsAllowed(16, false, 8.f, 8.f));  // P010/P210 canvases
+    assert(!unitTapsAllowed(8, true, 8.f, 8.f) && !unitTapsAllowed(10, true, 8.f, 8.f));     // PQ or HLG
+    // linear_light: 4:1 on both axes.
+    assert(!unitTapsAllowed(8, false, 3.f, 3.f, true) && !unitTapsAllowed(8, false, 2.5f, 2.5f, true));
+    assert(!unitTapsAllowed(8, false, 8.f, 3.99f, true) && !unitTapsAllowed(10, false, 8.f, 8.f, true));
+    assert(unitTapsAllowed(8, false, 4.f, 4.f, true) && unitTapsAllowed(8, false, 10.67f, 4.5f, true));
+    // A transformed layer only unrotated or by quarter turns.
+    const float plain[6] = {2.f, 0.f, 3.5f, 0.f, 2.f, 1.f}, quarter[6] = {0.f, -2.f, 9.f, 2.f, 0.f, 1.f},
+                turned[6] = {1.88f, 0.68f, 3.f, -0.68f, 1.88f, 1.f}, flipped[6] = {-2.f, -0.f, 9.f, 0.f, 2.f, 1.f};
+    assert(avp::mixer::axisAligned(plain) && avp::mixer::axisAligned(quarter) && avp::mixer::axisAligned(flipped));
+    assert(!avp::mixer::axisAligned(turned));
 }
 
 // A box at a fractional position maps by the fraction: the move's sub-pixel motion.
@@ -320,6 +411,7 @@ static void needs_transform_for_faded_yuv() {
 
 int main() {
     entry_selection();
+    unit_taps_rule();
     subpixel_box_moves_continuously();
     needs_transform_for_faded_yuv();
     identity_is_the_unit_matrix();

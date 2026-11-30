@@ -81,26 +81,13 @@ static AvpRectLayer affineEntry(const AffineDraw &d, const Format &canvas, int c
     return out;
 }
 
-static float saturate(float v) { return std::fmin(std::fmax(v, 0.f), 1.f); }
-
-// The kernel's map and coverage, in the same float operations.
-static float coverage(const AvpRectLayer &L, int p, int X, int Y, float &u, float &v) {
-    const float *m = L.m[p], *e = L.edge[p];
-    const float x = X + 0.5f, y = Y + 0.5f;
-    u = std::fmaf(m[0], x, std::fmaf(m[1], y, m[2]));
-    v = std::fmaf(m[3], x, std::fmaf(m[4], y, m[5]));
-    const float cu = saturate(std::fmaf(std::fmin(u - e[0], e[2] - u), L.aa[p][0], 0.5f));
-    const float cv = saturate(std::fmaf(std::fmin(v - e[1], e[3] - v), L.aa[p][1], 0.5f));
-    return cu * cv * (1.f - L.transparency);
-}
-
 // The unrounded value an affine YUV layer gives lane `c` of (X, Y) over `below`; false where it
 // leaves the sample untouched.
 static bool affineReference(const AvpRectLayer &L, const Frame &source, const Format &canvas, int p, int X, int Y, int c,
                             double below, double &value, float *cov_out = nullptr) {
     if (X < L.dx[p] || Y < L.dy[p] || X >= L.dx[p] + L.dw[p] || Y >= L.dy[p] + L.dh[p]) return false;
     float u, v;
-    const float cov = coverage(L, p, X, Y, u, v);
+    const float cov = affineCoverage(L, p, X, Y, u, v);
     if (cov_out) *cov_out = cov;
     if (!(cov > 0.f)) return false;
     const PlaneView view{source, p, L.sx[p], L.sy[p], L.sw[p], L.sh[p]};
@@ -351,8 +338,6 @@ static void rotated_rgba_key_matches_reference(std::mt19937 &rng, const Frame &s
     const AvpRectLayer under = entry(base, canvas_format, false);
     Canvas below(canvas_format, 512, 288);
     below.draw(composite_planes_filter, {under});
-    const int dst_scale = 1 << (canvas_format.depth - 8);
-    const float maxv = 256.f * dst_scale - 1.f;
     for (int premultiplied : {0, 1})
         for (float opacity : {1.f, 0.4f}) {
             LayerTransform t;
@@ -379,9 +364,9 @@ static void rotated_rgba_key_matches_reference(std::mt19937 &rng, const Frame &s
             std::copy(plane.aa, plane.aa + 2, key.aa[0]);
             Canvas out(canvas_format, 512, 288);
             out.draw(composite_planes_affine, {under, key});
-            // Reference: per luma position, coverage x alpha; chroma averages its block's positions.
+            // Reference: bilinear straight colour and alpha at each position (affinePackedReference).
             auto texel = [&](int x, int y, int c) { return float(rgba[(size_t(std::clamp(y, 0, kh - 1)) * kw + std::clamp(x, 0, kw - 1)) * 4 + c]); };
-            auto sample = [&](float fx, float fy, float *rgb, float &a) {
+            auto sample = [&](float fx, float fy, float *rgb) {
                 const int ix = int(std::floor(fx)), iy = int(std::floor(fy));
                 const float tx = fx - ix, ty = fy - iy;
                 float v[4];
@@ -390,52 +375,21 @@ static void rotated_rgba_key_matches_reference(std::mt19937 &rng, const Frame &s
                     const float bottom = texel(ix, iy + 1, c) + tx * (texel(ix + 1, iy + 1, c) - texel(ix, iy + 1, c));
                     v[c] = top + ty * (bottom - top);
                 }
-                a = v[3] / 255.f;
+                const float a = v[3] / 255.f;
                 for (int c = 0; c < 3; ++c) rgb[c] = premultiplied && a > 0 ? std::min(v[c] / a, 255.f) : v[c];
-                convert_graphic_rgb(rgb, 0, 100.f, 1000.f);
+                convert_graphic_rgb(rgb, out.transfer, 100.f, 1000.f);
+                return a;
             };
-            auto weight = [&](int lx, int ly, float *rgb) {
-                float u, v;
-                const float cov = coverage(key, 0, lx, ly, u, v);
-                if (!(cov > 0.f)) return 0.f;
-                float a;
-                sample(u - 0.5f - key.sx[0], v - 0.5f - key.sy[0], rgb, a);
-                return a > 0.f ? cov * a : 0.f;
-            };
-            for (int y = 0; y < 288; ++y)
-                for (int x = 0; x < 512; ++x) {
-                    float rgb[3];
-                    const float w = weight(x, y, rgb) * opacity;
-                    const double want = w > 0 ? std::min(std::max(double(w * graphic_luma(rgb, 0) * dst_scale + (1 - w) * below.code(0, x, y, 0)), 0.), double(maxv))
-                                              : below.code(0, x, y, 0);
-                    if (std::abs(out.code(0, x, y, 0) - want) > 0.5 + 0.05)
-                        throw std::runtime_error("rotated key luma at " + std::to_string(x) + "," + std::to_string(y));
-                }
-            const int bh = 1 << canvas_format.sub_y;
-            for (int y = 0; y < out.uv_rows; ++y)
-                for (int x = 0; x < 256; ++x) {
-                    float sum[3] = {0, 0, 0}, sum_a = 0;
-                    int cnt = 0;
-                    for (int j = 0; j < bh; ++j)
-                        for (int i = 0; i < 2; ++i) {
-                            ++cnt;
-                            float rgb[3];
-                            const float w = weight(2 * x + i, y * bh + j, rgb);
-                            for (int c = 0; c < 3; ++c) sum[c] += w * rgb[c];
-                            sum_a += w;
+            for (int p = 0; p < 2; ++p)
+                for (int y = 0; y < (p ? out.uv_rows : out.height); ++y)
+                    for (int x = 0; x < (p ? out.width / 2 : out.width); ++x)
+                        for (int c = 0; c < (p ? 2 : 1); ++c) {
+                            double want = below.code(p, x, y, c);
+                            affinePackedReference(key, out, p, x, y, c, want, sample, want);
+                            if (std::abs(out.code(p, x, y, c) - want) > 0.5 + 0.05)
+                                throw std::runtime_error(std::string("rotated key ") + (p ? "chroma" : "luma") + " at " +
+                                                         std::to_string(x) + "," + std::to_string(y));
                         }
-                    for (int c = 0; c < 2; ++c) {
-                        double want = below.code(1, x, y, c);
-                        if (sum_a > 0) {
-                            float cb, cr;
-                            graphic_chroma(sum[0] / sum_a, sum[1] / sum_a, sum[2] / sum_a, 0, cb, cr);
-                            const float a = sum_a / cnt * opacity;
-                            want = std::min(std::max(double(a * (c ? cr : cb) * dst_scale) + (1 - a) * want, 0.), double(maxv));
-                        }
-                        if (std::abs(out.code(1, x, y, c) - want) > 0.5 + 0.05)
-                            throw std::runtime_error("rotated key chroma at " + std::to_string(x) + "," + std::to_string(y));
-                    }
-                }
         }
     cuMemFree(pixels);
     std::printf("PASS rotated RGBA key over %s: coverage x alpha, straight and premultiplied, opacity 1 and 0.4\n", canvas_format.name);

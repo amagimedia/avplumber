@@ -3,7 +3,6 @@
 import math
 import random
 
-from pyplumber.mixer.config import MAX_DSK_KEYS
 from pyplumber.mixer.gui.storage import write_atomic as write_atomic
 
 
@@ -17,9 +16,9 @@ DSK_PAGES = tuple(DSK_WINDOWS)
 
 
 def validate_dsk(pages, clean_feed):
-    if (not isinstance(pages, list) or len(set(pages)) != len(pages) or len(pages) > MAX_DSK_KEYS
+    if (not isinstance(pages, list) or len(set(pages)) != len(pages)
             or any(page not in DSK_PAGES for page in pages)):
-        raise ValueError(f"dsk must list up to {MAX_DSK_KEYS} distinct pages from {', '.join(DSK_PAGES)}")
+        raise ValueError(f"dsk must list distinct pages from {', '.join(DSK_PAGES)}")
     if not isinstance(clean_feed, bool) or clean_feed and not pages:
         raise ValueError("clean_feed must be a boolean and needs at least one dsk page")
 

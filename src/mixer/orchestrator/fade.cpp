@@ -412,6 +412,7 @@ int MixerOrchestrator::selectProgram(const std::vector<const av::VideoFrame*>& f
 int MixerOrchestrator::selectFrame(bool wipe, const std::vector<const av::VideoFrame*>& frames,
                                     int active, int64_t last_ns) {
     if (!nodes_->shouldWork()) return active;
+    if (!wipe && state_->recompose.state == MixerState::Recompose::State::Pending) followRecompose(frames);
     if (state_->transition_mode == MixerState::TransitionMode::Idle)
         return wipe ? 0 : state_->pgmSourceSwitcherIndex();
     try {

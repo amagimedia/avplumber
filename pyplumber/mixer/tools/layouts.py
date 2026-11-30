@@ -16,6 +16,11 @@ GRID_SHAPES = {
     8: (2, 4),
     16: (2, 8),
 }
+# A cell shrinks a 1920x1080 source 1.8:1 (2-box) to 4.5:1 (16-box); bilinear aliases thin strokes and
+# text beyond 2:1, area averages the whole footprint (as the demo recipe's grids, demos/mixer/demo_recipe.py).
+# It puts the compositor on its wide filter entry: grid_16 took 0.115 ms per NV12 canvas on an RTX 5080,
+# 0.019 ms bilinear; the 2-box cell, under 2:1, draws the same bytes as bilinear.
+GRID_FILTER = "area"
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,7 @@ class SceneSpec:
     capacity: int
     page: int
     placements: tuple[Placement, ...]
+    scale_filter: str = ""   # pyplumber.mixer.config.SCALE_FILTERS name; "" draws bilinear
 
 
 def _require_input_count(input_count: int) -> None:
@@ -123,6 +129,7 @@ def grid_scene(input_count: int, capacity: int, page: int) -> SceneSpec:
         capacity=capacity,
         page=page,
         placements=tuple(placements),
+        scale_filter=GRID_FILTER,
     )
 
 

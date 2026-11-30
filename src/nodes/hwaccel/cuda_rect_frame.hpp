@@ -30,7 +30,7 @@ inline CudaRectDraw::Canvas parseCanvas(const Parameters &params, const std::str
     if (canvas.sw_fmt == AV_PIX_FMT_NONE)
         throw Error(prefix + "unknown sw_format");
     if (!CudaRectDraw::canvasSupported(canvas.sw_fmt))
-        throw Error(prefix + "sw_format must be semiplanar YUV with Cb before Cr (nv12, p010le, p210le) "
+        throw Error(prefix + "sw_format must be semiplanar YUV with Cb before Cr (nv12, nv16, p010le, p210le) "
                              "or packed 8-bit RGB without alpha (rgb0, bgr0)");
     if (params.contains("color")) {
         const auto color = params.at("color").get<std::string>();
@@ -95,6 +95,11 @@ inline void copySourceProps(av::VideoFrame &outf, const av::VideoFrame &src, con
     // only that source's storage, not these rendered pixels.
     if (textureFrameDesc(outf.raw()))
         av_buffer_unref(&outf.raw()->opaque_ref);
+    // Nor does a canvas inherit an alpha source's alpha: it has no alpha planes, and tagged
+    // premultiplied it would be taken for an alpha layer that lost them (CudaRectDraw's guard).
+    // A flatten node tags its own output after this.
+    outf.raw()->alpha_mode = AVALPHA_MODE_UNSPECIFIED;
+    av_dict_set(&outf.raw()->metadata, kAlphaRectsKey, nullptr, 0);
 }
 
 }

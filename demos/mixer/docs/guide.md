@@ -53,11 +53,25 @@ straight to Program; the arrow keys still browse Preview without taking it. Scen
 and page buttons let you browse the catalogue. After a completed background take, Preview
 becomes the scene that left Program.
 
+**Scene** above the tiles (or **I**) opens the selected scene's card at its tile: what the
+scene contains and what uses it, its flatten, and what may be added to it: another scene
+(inline or flattened, as its own flatten says) or a source with alpha of the show (a key: a
+browser page, an alpha clip, a key and fill pair, a flattened scene) at a place (full, lower
+third, ticker, a corner or a custom box), under an id, on or off. Every edit applies live to the
+running show, nothing on air interrupted, also to the scene on Program, Preview or an AUX cell,
+and Setup keeps it for a restart. What cannot be applied live is listed disabled with the
+reason (a scene that would contain itself names the path). An added key is switched and faded
+with **Scene keys**; one added to the scene on Program starts off. Picking another tile shows
+that scene, and Escape closes it.
+
 Choose **Fade / F**, **Dip / D**, or a media wipe (**W**, repeated to cycle the list), then
 press **Auto / Space** to run it. Selecting a transition prepares Auto; it does not take.
 Fade mixes the scenes. Dip goes through black, white or a chosen colour. The curve buttons
 shape a fade or each half of a dip. A wipe uses its clip's duration and cut point; clip
-paths refer to files on the mixer host.
+paths refer to files on the mixer host. With the T-bar upright, wipes that do not fit are
+counted in the group's divider ("▾ 3 more"); click the count to scroll to them. In a window
+too short for even one row of wipes, the divider names the selected wipe (or how many there
+are), and clicking it opens the list over the panel.
 
 **Cut / C** takes immediately, or completes a transition already on air. The **Halt / Complete**
 selector controls a second Auto press during its own transition: Halt pauses it with both
@@ -89,6 +103,15 @@ cannot perform a key-only take.
 Downstream keys are overlays applied after the scene transition: lower third, ticker and
 corner bugs in this demo. **Program dirty** includes them; the clean feed omits them while
 retaining the scene transition. Off-air keys remain subscribed so they can be brought in.
+
+A key's box shows its number and name, its rate, and under them its source. Click the source
+to pick another of the keyer's sources (pages, NDI graphics, alpha clips, stills, combos): a
+key on air keeps showing its old source until the new one has a picture, then switches
+without a gap. The box is red while the key is on air and pulses while it fades; **NO SRC**
+marks a key that is on but whose source has nothing to show, **SWAP** a switch still
+waiting. A combo key (several graphics flattened into one, see the show's `flatten` scenes)
+lists its items under its source; click one to take it out of the combo or put it back while
+the key stays on air. Keys wrap onto more rows when there are many.
 
 Click a key's name to fade it on or off at its effective rate, using the selected Fade curve.
 **Shift+click** cuts that key regardless of its saved rate. Each key can have its own rate,
@@ -160,6 +183,10 @@ The slots card controls the multiview last clicked, marked “· slots” when a
 Click a slot and then a scene to assign it, or use **Shift+1–8** for the selected scene.
 AUX layout selectors and source-page buttons change that bus on the running mixer;
 **[ / ]** page a source multiview. These operations are shared, not local viewer preferences.
+The thumbnail banks (64 sources each) are one **Thumbnails** output; its pager switches that
+viewer between the banks' streams, a local viewer choice that changes nothing on the mixer.
+**[ / ]** turn the pager of the viewer last clicked or focused (the Multiviewer's until then);
+the pager they turn shows the **[ ]** hint.
 **Outputs** opens the output wall for monitoring the configured feeds and renditions.
 
 Each browser must support the selected output's codec and profile. The approved October
@@ -196,8 +223,9 @@ network statistics and the LAT cut measurement describe different parts of deliv
 | C / Space | Cut / Auto |
 | F / D / W | Select Fade / Dip / wipe; repeated W cycles wipes |
 | K | All keys off if any is on, otherwise all on |
+| I | Open or close the selected scene's card |
 | Shift+1–8 | Assign selected scene to a multiview slot |
-| [ / ] | Previous / next source-multiview page |
+| [ / ] | Previous / next page of the viewer last used: source-multiview page or Thumbnails bank |
 | F2 on a rate tag | Edit that key's or ALL's transition rate |
 
 Shortcuts do not take over while typing in a text field or choosing in an open menu.
@@ -240,9 +268,10 @@ TensorRT is optional (`WITH_TENSORRT=1` and the `tensorrt_url` build secret in t
 Fedora image); the manual mixer needs no neural models.
 
 The compositor and FFmpeg CUDA filters include native kernels for `sm_75`,
-`sm_80`, `sm_86` and `sm_89`, plus `compute_89` PTX. On an RTX 5080 or
-5090 (`sm_120`), the host driver compiles the PTX on first use. The desktop
-launcher persists the cache in the media volume. The full mixer also needs
+`sm_80`, `sm_86`, `sm_89` and `sm_120` (RTX 50 series, RTX PRO Blackwell), plus
+`compute_89` PTX. Any other newer GPU makes the host driver compile the PTX on
+first use, about a minute for the compositor; the media volume keeps the result
+(`CUDA_CACHE_PATH`) until a rebuilt kernel or a driver update. The full mixer also needs
 NVDEC, NVENC and an NVIDIA DRM render node for browser capture.
 [Desktop quick start](../README.md#geforce-desktops) ·
 [NVIDIA Blackwell compatibility](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html)

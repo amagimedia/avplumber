@@ -77,7 +77,7 @@ extern "C" __global__ void pack_v210(
     }
 }
 
-// ---- Unpack: v210 rows to the canvas storage (p210le, p010le or nv12) in one pass ----
+// ---- Unpack: v210 rows to the canvas storage (p210le, p010le, nv16 or nv12) in one pass ----
 //
 // The same kernels as FFmpeg's hwupload_cuda=v210_width (deps/ffmpeg/9/0017, libavfilter/
 // vf_hwupload_cuda.cu), which the demuxer path of an MXL source and tests/cuda still use: a change
@@ -163,6 +163,7 @@ extern "C" __global__ void unpack_v210_##format( \
 
 UNPACK(p210le, uint16_t, uint64_t, 1)
 UNPACK(p010le, uint16_t, uint64_t, 2)
+UNPACK(nv16, uint8_t, uint32_t, 1)
 UNPACK(nv12, uint8_t, uint32_t, 2)
 
 // ---- Unpack: UYVY rows and packed RGB to nv12 or bgra ----
@@ -178,6 +179,10 @@ UNPACK(nv12, uint8_t, uint32_t, 2)
 // the two. `kr` and `kb` are the luma weights of red and blue (0.2126 and 0.0722 for BT.709) and
 // `full_range` chooses Y'CbCr codes of 0..255 over 16..235 and 16..240. `opaque`: the fourth byte
 // of the RGB pixels is not alpha.
+
+// What these share with alpha_convert.cu (chromaRows, store8, code8).
+#include "pack_helpers.cuh"
+
 #define PACKED_PARAMETERS \
     const uint8_t *input, int input_pitch, int width, int height, int interlaced, \
     uint8_t *output_y, int y_pitch, uint8_t *output_uv, int uv_pitch, \
@@ -190,36 +195,6 @@ INLINE uint32_t evenBytes(uint64_t word)
     word = (word | word >> 8) & 0x0000ffff0000ffffull;
     return static_cast<uint32_t>(word | word >> 16);
 }
-
-// The two picture rows a 4:2:0 chroma row is made of, of its field in an interlaced frame: as in
-// unpack() above, whose text the FFmpeg patch pins, so the rule is written out here again. `second`
-// is `first` where the picture ends; false below the picture.
-INLINE bool chromaRows(int chroma, int height, int interlaced, int &first, int &second)
-{
-    const int fields = interlaced ? 1 : 0;
-    first = chroma * 2 - (fields & chroma);
-    const int next = first + 1 + fields;
-    second = next < height ? next : first;
-    return first < height;
-}
-
-// 8 samples (bytes, or words of a bgra row) of a plane row from sample x: sample by sample where
-// the picture ends.
-template <typename T> INLINE void store8(uint8_t *plane, int pitch, int row, int x, int width, const T *samples)
-{
-    T *dst = reinterpret_cast<T *>(plane + static_cast<size_t>(row) * pitch) + x;
-    for (int i = 0; i < 8 && x + i < width; i++)
-        dst[i] = samples[i];
-}
-INLINE void store8(uint8_t *plane, int pitch, int row, int x, int width, uint64_t samples)
-{
-    if (x + 8 <= width)
-        *reinterpret_cast<uint64_t *>(plane + static_cast<size_t>(row) * pitch + x) = samples;
-    else
-        store8(plane, pitch, row, x, width, reinterpret_cast<const uint8_t *>(&samples));
-}
-
-INLINE uint32_t code8(float value) { return static_cast<uint32_t>(min(max(value + 0.5f, 0.0f), 255.0f)); }
 
 // UYVY to nv12: luma as it is, a chroma row the rounded mean of its two picture rows.
 extern "C" __global__ void unpack_uyvy422_nv12(PACKED_PARAMETERS)

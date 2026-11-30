@@ -243,6 +243,7 @@ tcuSurfObjectDestroy             *cuSurfObjectDestroy;
 tcuTexObjectCreate               *cuTexObjectCreate;
 tcuTexObjectDestroy              *cuTexObjectDestroy;
 tcuTexObjectGetResourceDesc      *cuTexObjectGetResourceDesc;
+tcuPointerGetAttribute           *cuPointerGetAttribute;
 
 #define STRINGIFY(X) #X
 
@@ -603,6 +604,7 @@ CUresult CUDAAPI cuInit_drvapi(unsigned int Flags, int cudaVersion)
         GET_PROC(cuTexObjectCreate);
         GET_PROC(cuTexObjectDestroy);
         GET_PROC(cuTexObjectGetResourceDesc);
+        GET_PROC(cuPointerGetAttribute);
         GET_PROC(cuProfilerStop);
     }
 

@@ -1,3 +1,4 @@
+#pragma once
 #include <cuda_loader/cuda_wrapper_include.h>
 
 // Driver initialization result; has no CUDA context of its own.

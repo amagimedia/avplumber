@@ -72,6 +72,8 @@ protected:
         CUgraphicsResource resource = nullptr;
         CUeglFrame frame{};
         CUtexObject tex = 0;                // array frame: sampling handle
+        CUtexObject filtered_tex = 0;       // array frame: the same array filtered linearly, 0 if not made
+        CUtexObject linear_light_tex = 0;   // array frame: filtered linearly after sRGB decoding, 0 if not made
         int64_t last_used_ms = 0;
         // Release happens when the cache AND every output frame referencing the entry are gone.
         CUcontext cuda_ctx = nullptr;
@@ -81,6 +83,8 @@ protected:
             if (resource || tex) {
                 cuCtxPushCurrent(cuda_ctx);
                 if (tex) cuTexObjectDestroy(tex);
+                if (filtered_tex) cuTexObjectDestroy(filtered_tex);
+                if (linear_light_tex) cuTexObjectDestroy(linear_light_tex);
                 if (resource) cuGraphicsUnregisterResource(resource);
                 CUcontext dummy; cuCtxPopCurrent(&dummy);
             }
@@ -296,6 +300,14 @@ protected:
             avp::mixer::rectTextureDesc(e.frame.frame.pArray[0], res, td);
             cuCtxPushCurrent(cuda_dev_ctx_->cuda_ctx);
             ok = !CHECK_CU(cuTexObjectCreate(&e.tex, &res, &td, nullptr));
+            if (ok) {
+                // For the compositor's multisample and area filters; without it they read exact texels.
+                avp::mixer::rectFilteredTextureDesc(e.frame.frame.pArray[0], res, td);
+                if (CHECK_CU(cuTexObjectCreate(&e.filtered_tex, &res, &td, nullptr))) e.filtered_tex = 0;
+                // For layers that ask for `linear_light`; without it they convert exact texels.
+                avp::mixer::rectLinearLightTextureDesc(e.frame.frame.pArray[0], res, td);
+                if (CHECK_CU(cuTexObjectCreate(&e.linear_light_tex, &res, &td, nullptr))) e.linear_light_tex = 0;
+            }
             CUcontext dummy; cuCtxPopCurrent(&dummy);
             if (!ok) {
                 e.tex = 0;
@@ -334,10 +346,13 @@ protected:
             f->linesize[0] = (int)e->frame.pitch;
             return true;
         }
-        f->opaque_ref = av_buffer_alloc(sizeof(avp::mixer::TextureFrameDesc));
+        f->opaque_ref = av_buffer_alloc(sizeof(avp::mixer::FilteredTextureFrameDesc));
         if (!f->opaque_ref) return false;
-        auto *d = reinterpret_cast<avp::mixer::TextureFrameDesc *>(f->opaque_ref->data);
-        *d = avp::mixer::TextureFrameDesc{};
+        auto *both = reinterpret_cast<avp::mixer::FilteredTextureFrameDesc *>(f->opaque_ref->data);
+        *both = avp::mixer::FilteredTextureFrameDesc{};
+        both->filtered = e->filtered_tex;
+        both->filtered_linear = e->linear_light_tex;
+        avp::mixer::TextureFrameDesc *d = &both->desc;
         d->tex = e->tex;
         d->width = width;
         d->height = height;

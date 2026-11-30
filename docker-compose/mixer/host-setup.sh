@@ -20,7 +20,7 @@ ok() { printf '  ok    %s\n' "$*"; }
 bad() { printf '  FIX   %s\n' "$*"; failures=$((failures + 1)); }
 
 # A driver library the container toolkit mounts into the containers, wherever the distro puts it.
-have_lib() { ldconfig -p 2>/dev/null | grep -q "/$1\$"; }
+have_lib() { ldconfig -p 2>/dev/null | awk -v lib="$1" '$1 == lib { found = 1 } END { exit !found }'; }
 gbm_backend() {
     local dir
     for dir in /usr/lib/x86_64-linux-gnu/gbm /usr/lib64/gbm /usr/lib/gbm; do

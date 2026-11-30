@@ -13,6 +13,8 @@ void checkInputIndex(int input_index) {
 }
 
 void MixerOrchestrator::defineSource(const std::string& name, const std::string& otm_node, int input_index) {
+    // Every take publishes the source's outputs to this node: one that does not exist would fail them all.
+    requireNodeWrapper(nodes_, otm_node, "mixer.source");
     std::lock_guard<std::mutex> lock(state_->mutex);
     checkInputIndex(input_index);
     MixerState::SourceInfo info;
@@ -59,18 +61,112 @@ void MixerOrchestrator::defineScene(const std::string& name, const SceneDefiniti
         // A loaded slot keeps its composition: the edit takes effect when the scene is next
         // taken. The program's routing follows the definition on air meanwhile; the PVW slot
         // reloads. A running take has loaded its destination, and completes on that.
-        if (state_->transition_mode != MixerState::TransitionMode::Idle && name == state_->transition_scene_name)
+        if (name == state_->sceneBeingTaken())
             throw Error("mixer.scene: " + name + " is being taken; define it again after the transition");
         if (name == state_->pgm_scene_name && !state_->pgm_definition) state_->pgm_definition = existing->second;
-        if (name == state_->pvw_slot_scene) state_->pvw_slot_scene.clear();
+        if (name == state_->pvw_slot_scene) {
+            state_->pvw_slot_scene.clear();
+            state_->pvw_slot_stale = name;
+        }
     }
     if (state_->prewarm_cut_scenes.count(name) &&
             (!canPrewarmScene(def) || (state_->computeActiveInputsMask(def) & ~state_->prewarm_source_mask).any()))
         state_->prewarm_cut_scenes.erase(name); // Edited source identity takes the ordinary cold path.
     state_->scenes[name] = def;
+    ++state_->scene_generations[name];
     // The AFV source arrays are held against the two scene names: an edited definition under an
     // unchanged name is the one way their contents can go stale (see resolveFadeFromTo).
     state_->afv_sets_valid = false;
+}
+
+namespace {
+/// Program while its edit is pending: every source either definition draws, at the layer of
+/// `drawn` (what the slot still shows, which a move or zoom planned now starts from) where both
+/// draw it; the routes, controls and size of `next`, whose staged composition waits for its
+/// inputs, and the routes only `drawn` has.
+SceneDefinition pendingProgram(const SceneDefinition& drawn, const SceneDefinition& next) {
+    SceneDefinition both = next;
+    both.sources = drawn.sources;
+    for (const auto& [name, layer] : next.sources) both.sources.emplace(name, layer);
+    for (const auto& [name, route] : drawn.routes) both.routes.emplace(name, route);
+    return both;
+}
+}
+
+void MixerOrchestrator::recomposeScenes(const std::vector<std::string>& names, int64_t timeout_ms) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (timeout_ms < 0 || timeout_ms > 10000) throw Error("mixer: recompose timeout_ms must be 0 to 10000");
+    const bool idle = state_->transition_mode == MixerState::TransitionMode::Idle;
+    for (const auto& name : names) {
+        if (!state_->scenes.count(name)) throw Error("mixer: recompose: unknown scene: " + name);
+        if (!idle && (name == state_->transition_scene_name || name == state_->pgm_scene_name))
+            throw Error("mixer: recompose: " + name + " is being taken; edit it again after the transition");
+    }
+    if (std::find(names.begin(), names.end(), state_->pgm_scene_name) != names.end()) {
+        if (!state_->pgm_zoom.is_null() && monotonicNs() < state_->pgm_zoom_end_ns)
+            throw Error("mixer: recompose: a zoom glides on program; edit it again when it lands");
+        if (state_->recompose.state == MixerState::Recompose::State::Pending)
+            throw Error("mixer: recompose: the program scene's previous edit has not landed yet");
+        const auto& scene = state_->scenes.at(state_->pgm_scene_name);
+        // What the slot draws now: the definition kept on air since the redefinition.
+        const SceneDefinition drawn = state_->pgmScene();
+        auto& slot = state_->pgm_is_slot_a ? state_->slot_a : state_->slot_b;
+        const std::string revision = std::to_string(++state_->scene_revision);
+        setNodeObject(slot.compositor_name, "composition",
+                      {{"layers", compositorLayersFromScene(*state_, scene)},
+                       {"active_inputs", toParameters(state_->computeActiveInputsMask(scene))},
+                       {"revision", revision}, {"stage_timeout_ms", timeout_ms}, {"keep_on_timeout", true}});
+        slot.revision = revision;
+        auto& r = state_->recompose;
+        r.id += 1;
+        r.scene = state_->pgm_scene_name;
+        r.revision = revision;
+        r.previous = drawn;
+        r.deadline_ns = monotonicNs() + (timeout_ms + 500) * 1000000;
+        r.state = MixerState::Recompose::State::Pending;
+        r.error.clear();
+        // The selector follows it (followRecompose) with this graph, also before any take gave it one.
+        state_->graph = nodes_;
+        state_->pgm_definition = pendingProgram(drawn, scene);
+        const auto* pgm = &state_->pgmScene();
+        const auto* pvw = state_->pvw_slot_scene.empty() ? nullptr : &state_->scenes.at(state_->pvw_slot_scene);
+        publishSourceRoutes(state_->pgm_is_slot_a ? pgm : pvw, state_->pgm_is_slot_a ? pvw : pgm);
+        logstream << "mixer: recomposing program scene " << r.scene << " as revision " << revision;
+    }
+    if (idle && !state_->pvw_slot_stale.empty() &&
+            std::find(names.begin(), names.end(), state_->pvw_slot_stale) != names.end()) {
+        const std::string scene = state_->pvw_slot_stale;
+        loadSceneIntoSlot(!state_->pgm_is_slot_a, scene);
+    }
+}
+
+void MixerOrchestrator::followRecompose(const std::vector<const av::VideoFrame*>& frames) {
+    auto& r = state_->recompose;
+    if (r.state != MixerState::Recompose::State::Pending ||
+            state_->transition_mode != MixerState::TransitionMode::Idle)
+        return;   // a take on its way supersedes it when it lands (completeTransition)
+    const auto* frame = frames.at(state_->pgmSourceSwitcherIndex());
+    const auto* tag = frame && frame->isValid() ? av_dict_get(frame->raw()->metadata, "avp.mixer.scene", nullptr, 0) : nullptr;
+    const bool landed = tag && r.revision == tag->value;
+    if (!landed && monotonicNs() < r.deadline_ns) return;
+    const auto* pvw = state_->pvw_slot_scene.empty() ? nullptr : &state_->scenes.at(state_->pvw_slot_scene);
+    if (landed) {
+        state_->pgm_definition.reset();
+        r.state = MixerState::Recompose::State::Applied;
+    } else {
+        // The slot kept the previous layout (keep_on_timeout): so do the routes.
+        state_->pgm_definition = r.previous;
+        r.state = MixerState::Recompose::State::Failed;
+        r.error = "the scene's new inputs sent no frame in time; program keeps the previous layout";
+    }
+    r.previous.reset();
+    const auto* pgm = &state_->pgmScene();
+    try {
+        publishSourceRoutes(state_->pgm_is_slot_a ? pgm : pvw, state_->pgm_is_slot_a ? pvw : pgm);
+    } catch (const std::exception& e) {
+        logstream << "mixer: recompose routes: " << e.what();
+    }
+    logstream << "mixer: recompose of " << r.scene << " " << r.name();
 }
 
 bool MixerOrchestrator::canPrewarmScene(const SceneDefinition& scene) const {
@@ -111,9 +207,14 @@ void MixerOrchestrator::publishSourceRoutes(const SceneDefinition* scene_a, cons
     setRoutedSlotInTables(*state_, tables, true, scene_a);
     setRoutedSlotInTables(*state_, tables, false, scene_b);
     for (const auto& [name, source] : state_->sources) {
-        if (!source.routed)
-            publishRuntimeObject(source.otm_node_name, "outputs",
-                sourceOutputsForScenes(*state_, name, source, scene_a, scene_b));
+        if (!source.routed) {
+            const uint32_t outputs = sourceOutputsForScenes(*state_, name, source, scene_a, scene_b);
+            publishRuntimeObject(source.otm_node_name, "outputs", outputs);
+            // Whether a slot takes this source's frames, for a producer that works only while
+            // something draws it: a flattened scene's node lists this among its consumers.
+            InstanceSharedObjects<avp::mixer::FrameSubscription>::get(
+                nodes_->instanceData(), avp::mixer::slotDemandName(source.otm_node_name))->enable(outputs != 0);
+        }
     }
     for (const auto& [router, routes] : tables) {
         publishRuntimeObject(router, "routes", routesToParameters(routes));
@@ -214,6 +315,7 @@ void MixerOrchestrator::loadSceneIntoSlot(bool is_slot_a, const std::string& sce
 
     const auto* pgm = &state_->pgmScene();
     publishSourceRoutes(is_slot_a ? &drawn : pgm, is_slot_a ? pgm : &drawn);
+    state_->pvw_slot_stale.clear();
     // The incoming scene, which fade/dip/wipe progress reports as its "to"; completeTake emits
     // transition_ended.
     state_->pvw_slot_scene = scene_name;
