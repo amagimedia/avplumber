@@ -64,6 +64,9 @@ def spaced(command, **payload):
      200, spaced("dsk", on=True, fade_seconds=0.0, curve="linear", key="logo")),
     ("PATCH", "/mixer/keys/logo", {"rate": 1.5}, 200, spaced("dsk", key="logo", rate=1.5)),
     ("PATCH", "/mixer/keys/logo", {"rate": None}, 200, spaced("dsk", key="logo", rate=None)),
+    ("PATCH", "/mixer/keys/logo", {"source": "logo_page", "opacity": 0.5},
+     200, spaced("dsk", source="logo_page", opacity=0.5, key="logo")),
+    ("PATCH", "/mixer/keys/logo", {"label": "Bug"}, 200, spaced("dsk", label="Bug", key="logo")),
     ("PATCH", "/mixer/keys", {"keys": ["logo", "lower_third"], "on": True}, 200, spaced("dsk", keys=["logo", "lower_third"], on=True)),
     ("PATCH", "/mixer/keys", {"keys": ["logo"], "toggle": True, "fade_seconds": 0.2},
      200, spaced("dsk", keys=["logo"], toggle=True, fade_seconds=0.2)),
@@ -72,6 +75,28 @@ def spaced(command, **payload):
     ("GET", "/mixer/ftb", None, 200, "mixer.ftb_status"),
     ("PUT", "/mixer/ftb", {"on": True, "fade_seconds": 1}, 200, spaced("ftb", on=True, fade_seconds=1.0)),
     ("PUT", "/mixer/ftb", {"toggle": True}, 200, spaced("ftb", toggle=True)),
+    ("GET", "/mixer/scene-keys", None, 200, "mixer.scene_keys_status"),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {"on": False, "fade_seconds": 0},
+     200, spaced("item", scene="cam1", item="bug", on=False, fade_seconds=0.0)),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {"opacity": 0.5},
+     200, spaced("item", scene="cam1", item="bug", opacity=0.5)),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {"reset": True},
+     200, spaced("item", scene="cam1", item="bug", reset=True)),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {"on": True, "bus": "pgm"},
+     200, spaced("item", item="bug", on=True, bus="pgm")),
+    ("GET", "/mixer/scenes/edits/status", None, 200, "mixer.scene_edit_status"),
+    ("GET", "/mixer/scenes/cam1/edit-options", None, 200,
+     "mixer.scene_edit_options " + json.dumps({"scene": "cam1"})),
+    ("POST", "/mixer/scenes/cam1/edits", {"flatten": True},
+     200, "mixer.scene_edit " + json.dumps({"scene": "cam1", "flatten": True})),
+    ("POST", "/mixer/scenes/cam1/edits", {"add": {"source": "cam2", "place": "pip_top_right"}, "dry_run": True},
+     200, "mixer.scene_edit " + json.dumps({"scene": "cam1", "add": {"source": "cam2", "place": "pip_top_right"},
+                                            "dry_run": True})),
+    ("POST", "/mixer/scenes/cam1/edits", {"remove": "bug"},
+     200, "mixer.scene_edit " + json.dumps({"scene": "cam1", "remove": "bug"})),
+    ("GET", "/mixer/alpha", None, 200, "mixer.alpha_status"),
+    ("PUT", "/mixer/alpha/cam1", {"mode": "straight"},
+     200, "mixer.alpha " + json.dumps({"source": "cam1", "mode": "straight"})),
     ("GET", "/mixer/aux", None, 200, "mixer.aux_status"),
     ("PUT", "/mixer/aux/mv/layout", {"layout": {"preset": "source_pages"}}, 200, spaced("aux_layout", layout={"preset": "source_pages"}, bus="mv")),
     ("PUT", "/mixer/aux/monitor/composition", {"composition": {"layers": [], "active_inputs": 0}},
@@ -176,9 +201,28 @@ def test_key_and_aux_replies_are_the_mixers(api):
     keys = api.patch("/mixer/keys/logo", json={"on": True}).json()["keys"]
     assert [(key["id"], key["on"]) for key in keys] == [("logo", True), ("lower_third", False)]
     assert api.get("/mixer/keys").json()["keys"] == keys   # the change expired the bridge's cached tally
+    placed = api.patch("/mixer/keys/logo", json={"source": "logo_page", "opacity": 0.25, "label": "Logo"}).json()["keys"]
+    logo = next(key for key in placed if key["id"] == "logo")
+    assert logo["opacity"] == 0.25 and logo["label"] == "Logo"
     bus = api.get("/mixer/aux").json()["buses"][0]
     changed = api.put("/mixer/aux/mv/scenes", json={"scenes": ["cam3", None], "expected_revision": bus["revision"]}).json()
     assert changed["scenes"] == ["cam3", None] and changed["revision"] != bus["revision"]
+
+
+def test_scene_items_keys_edits_and_alpha(api):
+    keys = api.get("/mixer/scene-keys").json()
+    assert keys["revision"] == 0 and {row["id"] for row in keys["scenes"]["cam1"]} == {"bug", "pip"}
+    assert api.patch("/mixer/scenes/cam1/items/bug", json={"on": False}).json()["on"] is False
+    assert api.get("/mixer/scene-keys").json()["scenes"]["cam1"][0]["on"] is False
+    assert api.get("/mixer/scenes/cam1/edit-options").json()["scene"] == "cam1"
+    dry = api.post("/mixer/scenes/cam1/edits", json={"add": {"source": "cam2", "place": "ticker"}, "dry_run": True}).json()
+    assert dry == {"scene": "cam1", "dry_run": True, "changes": True}
+    applied = api.post("/mixer/scenes/cam1/edits", json={"flatten": True}).json()
+    assert applied["state"] == "applied" and api.get("/mixer/scenes/edits/status").json()["revision"] == 1
+    assert api.get("/mixer/alpha").json()["sources"][0]["mode"] == "auto"
+    assert api.put("/mixer/alpha/cam1", json={"mode": "premultiplied"}).json()["mode"] == "premultiplied"
+    refused = api.put("/mixer/alpha/cam2", json={"mode": "straight"})
+    assert refused.status_code == 409 and refused.json()["error"]["code"] == "engine_rejected"
 
 
 def test_each_aux_mode_refuses_the_other_modes_commands_and_an_external_bus_reports_its_composition(api):
@@ -221,12 +265,23 @@ def test_each_aux_mode_refuses_the_other_modes_commands_and_an_external_bus_repo
     ("PATCH", "/mixer/keys/logo", {"rate": 1, "fade_seconds": 1}),
     ("PATCH", "/mixer/keys/logo", {"on": True, "fade_seconds": 11}),
     ("PATCH", "/mixer/keys/logo", {"on": 1}),
+    ("PATCH", "/mixer/keys/logo", {"on": True, "source": "logo_page"}),
+    ("PATCH", "/mixer/keys/logo", {"source": "logo_page", "fade_seconds": 1}),
     ("PATCH", "/mixer/keys", {"keys": ["logo"]}),
     ("PATCH", "/mixer/keys", {"keys": ["logo"], "on": True, "toggle": True}),
     ("PATCH", "/mixer/keys", {"keys": [], "on": True}),
     ("PUT", "/mixer/keys/rate", {"seconds": -1}),
     ("PUT", "/mixer/ftb", {}),
     ("PUT", "/mixer/ftb", {"on": True, "toggle": True}),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {}),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {"reset": True, "on": True}),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {"opacity": 2}),
+    ("PATCH", "/mixer/scenes/cam1/items/bug", {"on": True, "bus": "aux"}),
+    ("POST", "/mixer/scenes/cam1/edits", {}),
+    ("POST", "/mixer/scenes/cam1/edits", {"flatten": True, "remove": "bug"}),
+    ("POST", "/mixer/scenes/cam1/edits", {"add": {"source": "cam2", "place": "nowhere"}}),
+    ("PUT", "/mixer/alpha/cam1", {}),
+    ("PUT", "/mixer/alpha/cam1", {"mode": "premul"}),
     ("PUT", "/mixer/aux/mv/scenes", {"scenes": ["cam1", None]}),               # no expected_revision
     ("PUT", "/mixer/aux/mv/layout", {"layout": "source_pages"}),
     ("PUT", "/mixer/aux/mv/page", {}),

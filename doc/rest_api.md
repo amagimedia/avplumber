@@ -169,9 +169,16 @@ the OpenAPI document; [mixer.md](mixer.md) describes what the commands do.
 | `PUT /mixer/lever` | `mixer.lever` |
 | `GET /mixer/keys` | `mixer.dsk_status` |
 | `PATCH /mixer/keys` | `mixer.dsk` with `keys` |
-| `PATCH /mixer/keys/{key}` | `mixer.dsk` with `key` |
+| `PATCH /mixer/keys/{key}` | `mixer.dsk` with `key` — on/rate, or source/swap/label/geometry |
 | `PUT /mixer/keys/rate` | `mixer.dsk` with `all_rate` |
 | `GET`, `PUT /mixer/ftb` | `mixer.ftb_status`, `mixer.ftb` |
+| `GET /mixer/scene-keys` | `mixer.scene_keys_status` — named scene items (upstream keys) with live on/opacity/level |
+| `PATCH /mixer/scenes/{scene}/items/{item}` | `mixer.item` — on/opacity/reset; optional `bus` (`pgm`/`pvw`) instead of the path scene |
+| `GET /mixer/scenes/edits/status` | `mixer.scene_edit_status` |
+| `GET /mixer/scenes/{scene}/edit-options` | `mixer.scene_edit_options` |
+| `POST /mixer/scenes/{scene}/edits` | `mixer.scene_edit` — flatten / add / remove while on air; poll status while applying |
+| `GET /mixer/alpha` | `mixer.alpha_status` |
+| `PUT /mixer/alpha/{source}` | `mixer.alpha` — `mode`: `auto` / `straight` / `premultiplied` |
 | `GET /mixer/aux` | `mixer.aux_status` |
 | `PUT /mixer/aux/{bus}/scenes` | `mixer.aux` |
 | `PUT /mixer/aux/{bus}/layout` | `mixer.aux_layout` |

@@ -21,8 +21,10 @@ from pyplumber.rest.errors import ApiError, Starting, refused_while
 
 from .audio_gain import DB_MAX, DB_MIN
 from .audio_processors import DUCKER_RANGES
-from .config import MAX_KEY_FADE_SECONDS
+from .config import ALPHA_MODES, MAX_KEY_FADE_SECONDS
+from .dsk import GEOMETRY as DSK_GEOMETRY
 from .gui.bridge import SOURCE_COMMAND_TIMEOUT_S, MixerBridge
+from .scene_edits import CUSTOM as SCENE_EDIT_CUSTOM, PLACES as SCENE_EDIT_PLACES
 
 log = logging.getLogger(__name__)
 
@@ -197,19 +199,42 @@ class Keys(BaseModel):
 
 
 class KeyChange(Request):
-    """Either put the key on or off air (`on`, over `fade_seconds`), or set its own rate (`rate`;
-    null: it follows the rate of all keys again). A rate changes nothing on air."""
+    """Put the key on or off air (`on`, over `fade_seconds`), set its own rate (`rate`; null: it
+    follows the rate of all keys again), or change what it draws (`source`, `swap`, `label`, and
+    the same geometry fields as a scene item: `dst` / `position`+`scale`, `fit`, `crop`, `pad`,
+    `rotation`, `pivot`, `flip_h`/`flip_v`, `opacity`, `filter`). A rate changes nothing on air.
+    Geometry and source changes are not saved to the show file."""
     on: bool | None = None
     fade_seconds: KeyFadeSeconds | None = Field(None, description="Default: the key's rate, or else the rate of all keys")
     curve: Curve | None = None
     rate: KeyFadeSeconds | None = None
+    source: str | None = Field(None, min_length=1, description="A source from the keyer's pool (`settings.dsk_sources`)")
+    swap: Literal["ready", "cut"] | None = Field(None, description="Default ready: an on-air key keeps the old source until the new one has a frame")
+    timeout_ms: float | None = Field(None, ge=0, le=5000, description="How long a ready swap may wait for a frame; default 2000")
+    label: str | None = Field(None, description="Name in the Keys panel")
+    dst: Any | None = None
+    position: Any | None = None
+    scale: Any | None = None
+    fit: str | None = None
+    crop: Any | None = Field(None, description="Null removes a crop")
+    pad: Any | None = Field(None, description="Null removes a pad")
+    rotation: float | None = None
+    pivot: Any | None = None
+    flip_h: bool | None = None
+    flip_v: bool | None = None
+    opacity: float | None = Field(None, ge=0, le=1)
+    filter: str | None = None
 
     @model_validator(mode="after")
     def _one_change(self):
         rate = "rate" in self.model_fields_set
-        if rate == (self.on is not None):
-            raise ValueError("give either on or rate")
+        on = self.on is not None
+        layout = any(f in self.model_fields_set for f in ("source", "swap", "timeout_ms", "label", *DSK_GEOMETRY))
+        if rate + on + layout != 1:
+            raise ValueError("give exactly one of on, rate, or a source/geometry/label change")
         if rate and (self.fade_seconds is not None or self.curve is not None):
+            raise ValueError("fade_seconds and curve belong to on")
+        if layout and (self.fade_seconds is not None or self.curve is not None):
             raise ValueError("fade_seconds and curve belong to on")
         return self
 
@@ -254,6 +279,112 @@ class FtbChange(Request):
         if (self.on is not None) + self.toggle != 1:
             raise ValueError("give either on or toggle")
         return self
+
+
+# --- Scene items (upstream keys) and live scene edits ---
+
+ItemId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$",
+                              description="A named item id in its scene; never `/`")]
+Opacity = Annotated[float, Field(ge=0, le=1)]
+AlphaModeName = Literal[ALPHA_MODES]
+SceneEditPlace = Literal[tuple(SCENE_EDIT_PLACES) + (SCENE_EDIT_CUSTOM,)]
+
+
+class ItemChange(Request):
+    """Turn a named scene item on or off (`on`, over `fade_seconds`), set its `opacity` (0..1), or
+    `reset` it to what the show describes. The state belongs to `<scene>/<item>`, so it shows alike
+    on Program, Preview and AUX. `bus` (`pgm` or `pvw`) names the scene on that bus instead of the
+    path's scene."""
+    on: bool | None = None
+    opacity: Opacity | None = None
+    fade_seconds: KeyFadeSeconds | None = Field(None, description="Default: the show's key fade; 0 cuts")
+    curve: Curve | None = None
+    reset: bool = False
+    bus: Literal["pgm", "pvw"] | None = Field(None, description="Act on the scene on this bus; omit `scene` from the command")
+
+    @model_validator(mode="after")
+    def _one_change(self):
+        if self.reset:
+            if self.on is not None or self.opacity is not None or self.fade_seconds is not None or self.curve is not None:
+                raise ValueError("reset takes no on, opacity, fade_seconds or curve")
+            return self
+        if self.on is None and self.opacity is None:
+            raise ValueError("give on, opacity or reset")
+        if self.on is None and (self.fade_seconds is not None or self.curve is not None):
+            raise ValueError("fade_seconds and curve belong to on")
+        return self
+
+
+class ItemResult(Reply):
+    scene: str
+    item: str
+    key: str
+    on: bool
+    opacity: float
+    nodes: int
+    level: float | None = None
+    bus: Literal["pgm", "pvw"] | None = None
+
+
+class SceneKeys(Reply):
+    """Every scene's named items with their live on/opacity/level. `revision` counts scene edits
+    applied while the show runs."""
+    revision: int
+    scenes: dict[str, list[dict[str, Any]]]
+
+
+class SceneEditBox(Request):
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+class SceneEditAdd(Request):
+    source: str = Field(min_length=1, description="A scene id or a show source with alpha")
+    place: SceneEditPlace = "full"
+    box: SceneEditBox | None = Field(None, description="Required when `place` is `custom`")
+    id: ItemId | None = None
+    on: bool | None = None
+
+
+class SceneEdit(Request):
+    """One live change of one scene: Flatten on or off, an item added, or an item removed.
+    Nothing on air is interrupted; a refusal is 409 before anything is sent. Poll
+    `GET /mixer/scenes/edits/status` while `state` is `applying`."""
+    flatten: bool | None = None
+    add: SceneEditAdd | None = None
+    remove: ItemId | None = None
+    dry_run: bool = False
+
+    @model_validator(mode="after")
+    def _one_op(self):
+        if sum(k in self.model_fields_set for k in ("flatten", "add", "remove")) != 1:
+            raise ValueError("give exactly one of flatten, add and remove")
+        return self
+
+
+class SceneEditResult(Reply):
+    edit: int | None = None
+    scene: str
+    state: str | None = None
+    dry_run: bool | None = None
+    changes: bool | None = None
+
+
+class SceneEditStatus(Reply):
+    revision: int
+    busy: bool
+    last: dict[str, Any] | None = None
+    slots: dict[str, Any]
+
+
+class AlphaMode(Request):
+    mode: AlphaModeName = Field(description="How the source's colour relates to its alpha, from its next frame on")
+
+
+class AlphaSources(BaseModel):
+    sources: list[dict[str, Any]]
 
 
 # --- AUX buses ---
@@ -553,6 +684,16 @@ def mixer_router(bridge: MixerBridge, *, on_aux_change: Callable[[str, dict], No
     def change_key(key: str, request: KeyChange):
         if "rate" in request.model_fields_set:
             return {"keys": send("dsk", key=key, rate=request.rate)}   # null is a value here
+        layout = any(f in request.model_fields_set for f in ("source", "swap", "timeout_ms", "label", *DSK_GEOMETRY))
+        if layout:
+            # exclude_unset: crop/pad null clears them; exclude_defaults would drop those Nones
+            body = request.model_dump(exclude_unset=True)
+            try:
+                return {"keys": bridge.take({"command": "dsk", **body, "key": key})}
+            except json.JSONDecodeError:
+                raise
+            except ValueError as exc:
+                raise ApiError(409, "conflict", str(exc)) from None
         return {"keys": send("dsk", request, key=key)}
 
     @router.get("/ftb", response_model=Ftb)
@@ -562,6 +703,55 @@ def mixer_router(bridge: MixerBridge, *, on_aux_change: Callable[[str, dict], No
     @router.put("/ftb", response_model=Ftb)
     def change_ftb(request: FtbChange):
         return send("ftb", request)
+
+    # --- Scene items and live scene edits ---
+
+    @router.get("/scene-keys", response_model=SceneKeys)
+    def scene_keys():
+        """Named scene items (upstream keys) with their live on/opacity/level per scene."""
+        return ask("mixer.scene_keys_status", '{"revision":0,"scenes":{}}')
+
+    @router.patch("/scenes/{scene}/items/{item}", response_model=ItemResult)
+    def change_item(scene: str, item: ItemId, request: ItemChange):
+        """Turn a named item on or off, set its opacity, or reset it. With `bus`, the path's scene
+        is ignored and the scene on Program or Preview is used instead."""
+        body = request.model_dump(exclude_defaults=True)
+        if "bus" in body:
+            return send("item", item=item, **body)
+        return send("item", scene=scene, item=item, **body)
+
+    @router.get("/scenes/edits/status", response_model=SceneEditStatus)
+    def scene_edit_status():
+        """The last live scene edit: applying, applied or failed, and free flatten slots."""
+        return bridge.scene_edit_status()
+
+    @router.get("/scenes/{scene}/edit-options", response_model=dict[str, Any])
+    def scene_edit_options(scene: str):
+        """What may be flattened, added or removed on this scene while the show runs."""
+        return bridge.scene_edit_options({"scene": scene})
+
+    @router.post("/scenes/{scene}/edits", response_model=SceneEditResult, response_model_exclude_none=True)
+    def scene_edit(scene: str, request: SceneEdit):
+        """Apply one live scene edit (flatten / add / remove). Answers when the edit is planned and
+        applying (`state: applying`); poll `GET /mixer/scenes/edits/status` for the outcome. A
+        refusal before anything is sent is 409 `engine_rejected`."""
+        body = request.model_dump(exclude_defaults=True)
+        try:
+            return bridge.scene_edit({"scene": scene, **body})
+        except json.JSONDecodeError:
+            raise
+
+    @router.get("/alpha", response_model=AlphaSources)
+    def alpha_status():
+        """Alpha inputs and how each relates colour to alpha (mode, layout, GPU stats)."""
+        return {"sources": ask("mixer.alpha_status", "[]")}
+
+    @router.put("/alpha/{source}", response_model=dict[str, Any])
+    def set_alpha(source: str, request: AlphaMode):
+        """Override how this alpha source's colour relates to its alpha, from its next frame on.
+        Not written to the show file."""
+        return json.loads(bridge.command(
+            "mixer.alpha " + json.dumps({"source": source, "mode": request.mode})) or "{}")
 
     # --- AUX buses ---
 

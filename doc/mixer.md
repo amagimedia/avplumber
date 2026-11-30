@@ -267,8 +267,8 @@ accuracy. Thumbnail banks draw sources without blend, so as plain YUV either way
 Every alpha frame leaves its producer tagged premultiplied. A file whose colour is already
 premultiplied (`alpha.mode: "premultiplied"`, or a frame tagged so) is not multiplied again;
 untagged frames and NDI are taken as straight. `mixer.alpha {"source": id, "mode": "straight" |
-"premultiplied" | "auto"}` switches that live, from the next frame, for a graphic whose edges look
-wrong; it is not saved, and a source on the fallback chain has only its declared mode. `mixer.alpha_status` lists the alpha sources with their decoder's pixel
+"premultiplied" | "auto"}` (REST: `PUT /mixer/alpha/{source}`) switches that live, from the next frame, for a graphic whose edges look
+wrong; it is not saved, and a source on the fallback chain has only its declared mode. `mixer.alpha_status` (REST: `GET /mixer/alpha`) lists the alpha sources with their decoder's pixel
 format, storage, mode and the last frame's copy, upload and conversion times.
 
 A still (`alpha.still`, by default any `.png`, `.tga`, `.tif`, `.webp`... file) is read, decoded
@@ -583,7 +583,8 @@ thread priority), and `gui.web` (HTTP and CLI). Existing public imports from
 
 Programs other than the control page drive the mixer through the optional
 [REST API](rest_api.md): `pyplumber.mixer.rest.mixer_router(bridge)` serves the
-takes, keys, AUX buses, sources and audio as typed, OpenAPI-described routes over the same
+takes, keys (including placement and source swap), scene items, live scene edits,
+alpha mode, AUX buses, sources and audio as typed, OpenAPI-described routes over the same
 `MixerBridge`.
 
 ### Source repoint (`mixer.source.set`)
@@ -1166,7 +1167,8 @@ them over one (`tests/cuda/test_alpha_key_accuracy.cu`, `tests/cuda/test_rect_fl
 one code on every sample of a 10-bit canvas would need a layer stored with more precision than the
 canvas, which the alpha layer's contract (its planes are canvas codes) rules out.
 
-**Item state.** `mixer.item` (`pyplumber/mixer/items.py`) turns a named item on or off, fades
+**Item state.** `mixer.item` (`pyplumber/mixer/items.py`; REST: `PATCH /mixer/scenes/{scene}/items/{item}`,
+`GET /mixer/scene-keys`) turns a named item on or off, fades
 it and sets its opacity. The state is kept under `<scene>/<item>` by every `mixer_compositor`
 (object `layer_fades`, `src/mixer/primitives/layer_fades.hpp`): both scene slots, the AUX and
 thumbnail buses and the flatten nodes each hold the whole map, whether or not they draw that
@@ -1194,7 +1196,8 @@ scene reaches the slots, not the flatten node (`MixerGraphBuilder.set_flattened_
 
 ## Live scene edits
 
-`mixer.scene_edit` (`pyplumber/mixer/live_scenes.py`; the command, what it refuses and the
+`mixer.scene_edit` (`pyplumber/mixer/live_scenes.py`; REST: `POST /mixer/scenes/{scene}/edits`,
+`GET …/edit-options`, `GET /mixer/scenes/edits/status`; the command, what it refuses and the
 Scene card are in `demos/mixer/docs/config.md`, "Live scene edits") changes a scene of the
 running show: Flatten on or off, an item added or removed. Nothing on air is interrupted; what the
 running graph cannot take is refused with the reason before anything is sent.

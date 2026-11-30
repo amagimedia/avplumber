@@ -33,8 +33,18 @@ class FakeEngine:
         self.mixer, self.scenes = mixer, list(scenes)
         self.sent: list[str] = []
         self.pgm, self.pvw, self.lever = self.scenes[0], "", 0.0
-        self.keys = {key: {"id": key, "source": f"{key}_page", "on": False, "rate": None} for key in keys}
+        self.keys = {key: {"id": key, "source": f"{key}_page", "on": False, "rate": None, "label": "",
+                           "opacity": 1.0} for key in keys}
         self.all_rate, self.prepared, self.ftb_on = 0.4, [], False
+        # Named items of the first scene (upstream keys): what mixer.item / scene_keys_status show.
+        self.item_defs = {self.scenes[0]: ("bug", "pip")}
+        self.items = {f"{scene}/{item}": {"on": True, "opacity": 1.0}
+                      for scene, names in self.item_defs.items() for item in names}
+        self.scene_edit_revision, self.scene_edit_busy, self.scene_edit_last = 0, False, None
+        self.scene_edit_id = 0
+        # Alpha inputs the client may override (GPU path); mode starts as auto.
+        self.alpha = {self.scenes[0]: {"source": self.scenes[0], "kind": "video", "alpha_label": "rgba",
+                                       "layout": "yuva", "mode": "auto", "mode_override": None}}
         layouts = [{"preset": "pgm_pvw_grid"}, {"preset": "source_pages", "page": 0}]
         self.aux = {"id": "mv", "revision": uuid.uuid4().hex, "layout": layouts[0], "scenes": self.scenes[:2],
                     "layouts": layouts, "mode": "follow"}
@@ -102,6 +112,13 @@ class FakeEngine:
             "mixer.source.resume_at": lambda arg: self._source("resume_at", json.loads(arg), paused=False),
             "mixer.browser.navigate": lambda arg: self._browser_control.navigate(json.loads(arg)),
             "mixer.browser.refresh": lambda arg: self._browser_control.refresh(json.loads(arg)),
+            "mixer.item": lambda arg: self._item(json.loads(arg)),
+            "mixer.scene_keys_status": lambda _arg: self._scene_keys(),
+            "mixer.scene_edit": lambda arg: self._scene_edit(json.loads(arg)),
+            "mixer.scene_edit_status": lambda _arg: self._scene_edit_status(),
+            "mixer.scene_edit_options": lambda arg: self._scene_edit_options(json.loads(arg)),
+            "mixer.alpha": lambda arg: self._alpha(json.loads(arg)),
+            "mixer.alpha_status": lambda _arg: list(self.alpha.values()),
         }
 
     def command(self, line: str, timeout: float | None = None) -> str | None:
@@ -155,6 +172,10 @@ class FakeEngine:
     def _settings(self):
         return {"source_count": len(self.scenes), "canvas": {"width": 1920, "height": 1080, "fps": 30, "working_format": "nv12"},
                 "dsk_keys": [{"id": key["id"], "source": key["source"]} for key in self.keys.values()],
+                "dsk_sources": [f"{key}_page" for key in self.keys],
+                "scene_keys": {scene: [{"id": item, "source": item, "opacity": 1.0} for item in items]
+                               for scene, items in self.item_defs.items()},
+                "live_scenes": {"revision": self.scene_edit_revision},
                 "aux_buses": [{"id": self.aux["id"]}, {"id": self.external["id"]}], "audio_sources": list(self.gains),
                 "audio_processors": [{key: value for key, value in self.processor.items() if key != "gain_db"}], "wipes": []}
 
@@ -179,6 +200,18 @@ class FakeEngine:
     def _dsk(self, request):
         if "all_rate" in request:
             self.all_rate = request["all_rate"]
+            return self._keys()
+        layout = any(f in request for f in ("source", "swap", "timeout_ms", "label",
+                                            "dst", "position", "scale", "fit", "crop", "pad",
+                                            "rotation", "pivot", "flip_h", "flip_v", "opacity", "filter"))
+        if layout:
+            key = request.get("key")
+            if key not in self.keys:
+                raise _Refused("dsk needs a known key")
+            for field in ("source", "label", "opacity", "dst", "position", "scale", "fit", "crop", "pad",
+                          "rotation", "pivot", "flip_h", "flip_v", "filter"):
+                if field in request:
+                    self.keys[key][field] = request[field]
             return self._keys()
         names = request.get("keys", [request.get("key")])
         if any(name not in self.keys for name in names):
@@ -275,6 +308,100 @@ class FakeEngine:
             "play": {"paused": False}, "pause": {"paused": True}, "stop": {"paused": True, "position_ms": 0},
             "restart": {"paused": False, "position_ms": 0}, "seek": {"position_ms": request.get("position_ms")},
         }.get(action, {}))
+
+    # --- scene items and live edits ---
+
+    def _item_key(self, request):
+        if "bus" in request:
+            if "scene" in request or request["bus"] not in ("pgm", "pvw"):
+                raise _Refused("mixer.item: bus is pgm or pvw, in place of scene")
+            scene = self.pgm if request["bus"] == "pgm" else (self.pvw or self.pgm)
+            return f"{scene}/{request.get('item')}", scene, request.get("bus")
+        return f"{request.get('scene')}/{request.get('item')}", request.get("scene"), None
+
+    def _item(self, request):
+        key, scene, bus = self._item_key(request)
+        if key not in self.items:
+            raise _Refused(f"mixer.item: scene '{scene}' has no item with id '{request.get('item')}'")
+        state = self.items[key]
+        if request.get("reset"):
+            state.update(on=True, opacity=1.0)
+        else:
+            if "on" in request:
+                state["on"] = request["on"]
+            if "opacity" in request:
+                state["opacity"] = float(request["opacity"])
+            if "on" not in request and "opacity" not in request:
+                raise _Refused("mixer.item needs on, opacity or reset")
+        row = {"scene": scene, "item": request["item"], "key": key, "on": state["on"],
+               "opacity": state["opacity"], "nodes": 1, "level": 1.0 if state["on"] else 0.0}
+        if bus:
+            row["bus"] = bus
+        return row
+
+    def _scene_keys(self):
+        scenes = {}
+        for scene, names in self.item_defs.items():
+            scenes[scene] = []
+            for item in names:
+                state = self.items[f"{scene}/{item}"]
+                scenes[scene].append({"id": item, "source": item, "on": state["on"],
+                                      "opacity": state["opacity"], "level": 1.0 if state["on"] else 0.0})
+        return {"revision": self.scene_edit_revision, "scenes": scenes}
+
+    def _scene_edit(self, request):
+        scene = request.get("scene")
+        if scene not in self.scenes:
+            raise _Refused(f"unknown scene '{scene}'")
+        op = {k: request[k] for k in ("flatten", "add", "remove") if k in request}
+        if len(op) != 1:
+            raise _Refused("mixer.scene_edit needs one of flatten, add or remove")
+        if self.scene_edit_busy:
+            raise _Refused("another scene edit is being applied; try again when it lands")
+        if request.get("dry_run"):
+            return {"scene": scene, "dry_run": True, "changes": True}
+        if "add" in op:
+            add = op["add"]
+            item_id = add.get("id") or f"added_{len(self.item_defs.get(scene, ()))}"
+            names = list(self.item_defs.get(scene, ())) + [item_id]
+            self.item_defs[scene] = tuple(names)
+            self.items[f"{scene}/{item_id}"] = {"on": add.get("on", True), "opacity": 1.0}
+        elif "remove" in op:
+            item_id = op["remove"]
+            key = f"{scene}/{item_id}"
+            if key not in self.items:
+                raise _Refused(f"scene '{scene}' has no item '{item_id}'")
+            self.item_defs[scene] = tuple(i for i in self.item_defs.get(scene, ()) if i != item_id)
+            del self.items[key]
+        self.scene_edit_id += 1
+        self.scene_edit_revision += 1
+        self.scene_edit_last = {"edit": self.scene_edit_id, "scene": scene, "op": op, "state": "applied",
+                                "error": "", "warnings": []}
+        return {"edit": self.scene_edit_id, "scene": scene, "state": "applied"}
+
+    def _scene_edit_status(self):
+        return {"revision": self.scene_edit_revision, "busy": self.scene_edit_busy,
+                "last": dict(self.scene_edit_last) if self.scene_edit_last else None,
+                "slots": {"total": 2, "free": 2}}
+
+    def _scene_edit_options(self, request):
+        scene = request.get("scene")
+        if scene not in self.scenes:
+            raise _Refused(f"unknown scene '{scene}'")
+        return {"scene": scene, "flatten": {"allowed": True, "reason": ""},
+                "add": [{"source": s, "allowed": True, "reason": ""} for s in self.scenes if s != scene],
+                "remove": [{"id": i, "allowed": True, "reason": ""} for i in self.item_defs.get(scene, ())]}
+
+    def _alpha(self, request):
+        source, mode = request.get("source"), request.get("mode")
+        if source not in self.alpha:
+            raise _Refused(f"mixer.alpha: '{source}' is not an alpha input with a conversion "
+                           f"(one of: {', '.join(self.alpha) or 'none'})")
+        if mode not in ("auto", "straight", "premultiplied"):
+            raise _Refused(f"mixer.alpha: mode must be one of auto, straight, premultiplied")
+        self.alpha[source]["mode"] = mode
+        self.alpha[source]["mode_override"] = mode
+        return self.alpha[source]
 
 
 class _NoGraph:
