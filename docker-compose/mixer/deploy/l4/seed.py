@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from demos.mixer.demo_recipe import write_atomic
 from pyplumber.mixer.tools.extra_aux import extra_buses
+from pyplumber.mixer.thumbnail import encode_options, reserve_buses
 from demos.mixer import gpu_spec
 from demos.mixer.instance_profiles import INSTANCE_PROFILES, InstanceType, geforce_profile
 from demos.mixer.prepare_demo import CLEAN_PORT, plan
@@ -41,6 +42,10 @@ def seed(settings_path, media_dir, instance_type=InstanceType.NVIDIA_L4_CUARRAY)
         {"id": "mv2", "label": "Multiviewer", "layout": {"preset": "source_pages"},
          "renditions": [{"id": "monitor", "port": 5012, **encodes.get("mv2", aux_default)}]},
     ]
+    if recipe.get("source_thumbnails"):
+        # The banks before the extra AUX outputs, which take the encoders' room they leave, as Setup's apply does.
+        recipe["aux_buses"] = reserve_buses({**plan(recipe, media_dir)[0], "aux_buses": recipe["aux_buses"]}, 0,
+                                            encode_options(recipe["source_thumbnails"]))
     cfg = parse(plan(recipe, media_dir)[0])
     settings["extra_aux"] = min(settings["extra_aux"], extra_aux_limit(profile, cfg, encodes))
     recipe["aux_buses"] += extra_buses(cfg, [], settings["extra_aux"], CLEAN_PORT, encodes["extra"])

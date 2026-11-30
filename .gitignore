@@ -18,7 +18,7 @@ __pycache__/
 /.specify/
 /.vscode/
 /avplumber
-/objs/
+/objs
 # Agent plans, specs and handoffs stay local; they are not project documentation.
 superpowers/
 **/doc/specs/

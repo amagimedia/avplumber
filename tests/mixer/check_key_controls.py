@@ -3,7 +3,10 @@
 Uses the isolated 640x360 recovery graph, never the running demo's control port.
 Pass two frame_codes.py clips. Status is sampled while draining actual output frames.
 Next Transition keys follow the background take's clock: they mix, hold, follow the lever, cut,
-and return when the take is cancelled. The fade to black covers the keyed picture.
+and return when the take is cancelled. The fade to black covers the keyed picture. A key switched
+to another source on air (key_sources) shows one source or the other on every output frame, read
+from the frame codes, and never neither; a switch that carries the key's row moves the key on the
+frame its source changes, so no frame shows a source in the other's place.
 """
 import argparse
 import json
@@ -12,6 +15,7 @@ import time
 import numpy as np
 
 from check_transition_recovery import recovery_graph
+from frame_codes import read_code
 
 
 def check(avp, mixer, output, errors):
@@ -21,7 +25,7 @@ def check(avp, mixer, output, errors):
         avp.executeCommandsFromString(f'node.object.set test_keyer {key} ' + json.dumps(value))
 
     def wait(predicate, timeout=3):
-        deadline = time.monotonic() + timeout
+        deadline, rows = time.monotonic() + timeout, None
         while time.monotonic() < deadline:
             output.get(100)
             rows = node.getObject('keys')[:2]   # the two keys; the fade to black is the third input
@@ -104,9 +108,76 @@ def check(avp, mixer, output, errors):
           'held mix, lever, cancel and fade to black')
 
 
+def check_swap(avp, output, errors):
+    """Key 1 shows its source in the top-left quarter over a program of the other camera; switched
+    to that camera on air, every frame shows key 1 with one camera's code until it shows the other's."""
+    node = avp.node('test_keyer')
+
+    def send(key, value):
+        avp.executeCommandsFromString(f'node.object.set test_keyer {key} ' + json.dumps(value))
+
+    def quarters():
+        """The codes in the top-left and bottom-right quarters: a quarter of the program reads none."""
+        frame = output.get(100)
+        luma = np.frombuffer(frame.data[0], dtype=np.uint8).reshape(360, frame.linesize[0])[:, :640]
+        return read_code(luma[:180, :320]), read_code(luma[180:, 320:])
+
+    def key_code():
+        return quarters()[0]
+
+    program = read_code(np.frombuffer(output.get(100).data[0], dtype=np.uint8).reshape(360, -1)[:, :640])
+    assert program, 'the program shows no frame code'
+    key_source, other = (1, 2) if program[0] == 1 else (2, 1)   # inputs: camera0 is 1, camera1 is 2
+    send('layers', [{'dst_w': 640, 'dst_h': 360},
+                    {'input': 1, 'dst_w': 320, 'dst_h': 180, 'blend': True, 'z': 1},
+                    {'input': 2, 'dst_x': 400, 'dst_y': 200, 'dst_w': 64, 'dst_h': 64, 'blend': True, 'z': 2},
+                    {'input': 3, 'dst_w': 640, 'dst_h': 360, 'blend': True, 'z': 3}])
+    send('key_sources', {'slot': 1, 'input': key_source, 'swap': 'cut'})
+    send('active_inputs', 3)
+    deadline = time.monotonic() + 3
+    while (key_code() or (None,))[0] != key_source - 1:
+        assert time.monotonic() < deadline and not errors, ('key 1 does not show its source', errors)
+    send('key_sources', {'slot': 1, 'input': other, 'swap': 'ready', 'timeout_ms': 1000})
+    seen = []
+    deadline = time.monotonic() + 3
+    while not seen or seen[-1] != other - 1:
+        code = key_code()
+        assert code, ('an output frame lacks key 1', seen)
+        seen.append(code[0])
+        assert time.monotonic() < deadline and not errors, ('the swap did not happen', seen, errors)
+    switched = seen.index(other - 1)
+    assert set(seen[:switched]) <= {key_source - 1} and set(seen[switched:]) == {other - 1}, seen
+    for _ in range(30):
+        code = key_code()
+        assert code and code[0] == other - 1, ('key 1 left its new source', code)
+    row = node.getObject('keys')[0]
+    assert row['source_input'] == other and row['pending_input'] is None and row['error'] is None, row
+    print(f'PASS: an on-air key switched source with no frame lacking it ({switched} frames before the switch)')
+
+    # Back to the first source, carrying a row that puts the key in the bottom-right quarter.
+    send('key_sources', {'slot': 1, 'input': key_source, 'swap': 'ready', 'timeout_ms': 1000,
+                         'layer': {'input': key_source, 'dst_x': 320, 'dst_y': 180, 'dst_w': 320, 'dst_h': 180,
+                                   'blend': True, 'z': 1}})
+    placed = []
+    deadline = time.monotonic() + 3
+    while not placed or placed[-1] != 'moved':
+        old, new = quarters()
+        where = ('kept' if old and old[0] == other - 1 and not new else
+                 'moved' if new and new[0] == key_source - 1 and not old else None)
+        assert where, ('a frame shows a source in the other one\'s place, or no key', old, new, placed)
+        placed.append(where)
+        assert time.monotonic() < deadline and not errors, ('the move did not happen', placed, errors)
+    for _ in range(30):
+        old, new = quarters()
+        assert not old and new and new[0] == key_source - 1, ('key 1 left its new place', old, new)
+    print(f'PASS: the key moved with its new source on the same frame ({placed.count("kept")} frames before)')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('inputs', nargs=2)
     args = parser.parse_args()
     with recovery_graph(args.inputs, keyer=True) as graph:
         check(*graph)
+        avp, _, output, errors = graph
+        check_swap(avp, output, errors)

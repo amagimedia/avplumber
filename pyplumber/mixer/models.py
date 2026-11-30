@@ -28,6 +28,10 @@ class MixerSource:
     # A live source whose input group restarts when its writer comes back (MXL): its (width,
     # height). The builder keeps the restart's EOF from reaching the compositor.
     reconnects: Optional[tuple] = None
+    # The frames are alpha layers in the canvas's own format and colour (a flattened scene; a
+    # converted alpha input): they take no colour stage, which would hand on frames without their
+    # alpha planes.
+    alpha_layer: bool = False
 
 
 @dataclass

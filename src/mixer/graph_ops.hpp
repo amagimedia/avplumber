@@ -32,6 +32,9 @@ std::string firstDstEdgeName(const std::shared_ptr<MixerGraph>& nodes, const std
 std::string edgeNameAt(const std::shared_ptr<MixerGraph>& nodes, const std::string& node_name,
                        const std::string& param_name, size_t index);
 av::Timestamp edgeLastTsIfExists(const std::shared_ptr<MixerGraph>& nodes, const std::string& name);
+/// The node *node_name*; throws "<context>: node <name> doesn't exist" without one.
+std::shared_ptr<NodeWrapper> requireNodeWrapper(const std::shared_ptr<MixerGraph>& nodes,
+                                                const std::string& node_name, const std::string& context);
 int routerOutputCount(const std::shared_ptr<MixerGraph>& nodes, const std::string& router_name);
 int routerOutputIndexFromLabel(const std::shared_ptr<MixerGraph>& nodes, const std::string& router_name,
                                const std::string& label);

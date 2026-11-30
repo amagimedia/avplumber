@@ -2,10 +2,32 @@
 // and the wall (wall.html). A classic script: its declarations are globals of the page that loads it.
 const codecName = (codec) => ({h264: "H.264", h265: "H.265"})[codec] || String(codec || "").toUpperCase();
 const canvasText = (c) => `${c.width}×${c.height}p${c.fps}`;
-// The working format's range and chroma ("SDR 4:2:0"); a format without its own name is HDR.
-const formatName = (c) => ({nv12: "SDR 4:2:0", p010le: "HDR 4:2:0", p210le: "HDR 4:2:2"})[c.working_format] || "HDR";
-const formatText = (c) => c ? `${canvasText(c)} ${formatName(c)}` : "";
+// The canvas as the operator names it, "8-bit 4:2:2 SDR" or "10-bit 4:2:0 HLG": bits and chroma from the working
+// format, the transfer from the canvas colour (settings canvas.transfer). A 10-bit canvas may be SDR. Settings without
+// the transfer predate it: an 8-bit canvas is SDR all the same (color.py), a 10-bit one's goes unnamed.
+const WORKING_FORMATS = {nv12: [8, "4:2:0"], nv16: [8, "4:2:2"], p010le: [10, "4:2:0"], p210le: [10, "4:2:2"]};
+function formatName(c) {
+  const [bits, chroma] = WORKING_FORMATS[c.working_format] || [];
+  const transfer = c.transfer || (bits === 8 ? "sdr" : "");
+  return bits ? [`${bits}-bit`, chroma, transfer.toUpperCase()].filter(Boolean).join(" ") : String(c.working_format || "");
+}
+// Short where room is tight ("1080p25 · 8-bit 4:2:2 SDR"), whole in tips and output lists ("1920×1080p25 · 8-bit 4:2:2 SDR").
+const shortFormat = (c) => `${c.height}p${c.fps} · ${formatName(c)}`;
+const longFormat = (c) => c ? `${canvasText(c)} · ${formatName(c)}` : "";
 
+// The host app's preload installs this flag before the shared pages run.
+const localMonitors = globalThis.mixerDesktop === true;
+function monitorSurface() {
+  const frame = document.createElement(localMonitors ? "canvas" : "iframe");
+  frame.tabIndex = -1;
+  if (localMonitors) frame.style.cssText = "width:100%;height:100%;object-fit:contain";
+  else frame.setAttribute("allow", "autoplay; fullscreen; picture-in-picture");
+  return frame;
+}
+function selectMonitor(frame, option) {
+  if (localMonitors) frame.dataset.feed = option?.feed || "";
+  else frame.src = option?.url || "about:blank";
+}
 const query = new URLSearchParams(location.search);
 // Where the player is, for every output's URL: the backend's --preview-base (a path on this origin,
 // such as /preview/ behind a reverse proxy, or a URL), else port 8080 of this host. ?preview_port=
@@ -52,6 +74,8 @@ function playerUrl(output, codec, codecs) {
 // Older settings publish only codecs and conventionally assign H.265 to HDR.
 const RANGE_OF_CODEC = {h264: "SDR", h265: "HDR"};
 function programOptions(s, keys) {
+  if (localMonitors) return [{value: "program", group: "Program", program: true, feed: "program", preferred: true,
+    label: keys ? "Program dirty" : "Program", dot: "var(--pgm)", meta: longFormat(s.canvas)}];
   if (s.program_outputs?.length) {
     const outputs = s.program_outputs, name = keys ? "Program dirty" : "Program";
     const preferred = outputs.find(o => o.codec === query.get("codec") && playable(o.codec)) ||
@@ -71,9 +95,9 @@ function programOptions(s, keys) {
   if (!s.preview_codecs?.length || codecs.length < 2) {
     return [{...base, value: "program", label: name, preferred: true, url: playerUrl(null, preferred, s.preview_codecs),
              unplayable: !playable(preferred),
-             meta: [keys && "with keys", s.preview_codecs?.length && codecName(preferred), formatText(s.canvas)].filter(Boolean).join(" · ")}];
+             meta: [keys && "with keys", s.preview_codecs?.length && codecName(preferred), longFormat(s.canvas)].filter(Boolean).join(" · ")}];
   }
-  const hdr = s.canvas.working_format !== "nv12";
+  const hdr = (s.canvas?.transfer || "sdr") !== "sdr";
   return codecs.filter(playable).map((codec) => ({
     ...base, value: `program:${codec}`, label: `${name} · ${(hdr && RANGE_OF_CODEC[codec]) || codecName(codec)}`,
     preferred: codec === preferred, url: playerUrl(null, codec, s.preview_codecs),
@@ -81,7 +105,7 @@ function programOptions(s, keys) {
   }));
 }
 // A preview output, the clean feed or an aux bus: an H.264 or H.265 mountpoint of its own.
-const previewOption = (o) => ({value: o.bus, label: o.label || o.bus, url: playerUrl(o), chrome: 49, unplayable: !playable(o.codec), audio: !!o.audio});
+const previewOption = (o) => localMonitors ? {value: o.bus, feed: o.layout ? "aux_" + o.bus : "clean", label: o.label || o.bus} : ({value: o.bus, label: o.label || o.bus, url: playerUrl(o), chrome: 49, unplayable: !playable(o.codec), audio: !!o.audio});
 // Canvas pixels of an output: an aux bus reports its own, the program has the mixer's.
 function canvasSize(s, aux) {
   const c = s.canvas;

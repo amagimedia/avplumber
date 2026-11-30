@@ -24,7 +24,7 @@ const {launch, openPage, bigShow} = require('./page_fixture.cjs');
     const shown = await hints();
     for (const k of ['← →', '⇧D', 'D', 'K', '⇧1–8', 'C', 'Space', 'F', 'W', '1–9', '< >'])
       assert(shown.includes(k), `a ${k} hint shows where it acts: ${JSON.stringify(shown)}`);
-    assert.equal(await page.locator('#hint').evaluate((h) => h.firstChild.textContent), '⌨', 'the ⌨ button in the strip holds the shortcuts');
+    assert.equal(await page.locator('#hint').evaluate((h) => h.firstChild.textContent), '?', 'the ? in the strip holds the shortcuts (its click: the help)');
     assert.equal(await text('#hint-tip h4'), 'Keyboard shortcuts');
     assert.equal(await page.locator('#top a[href="/wall"]').textContent(), 'Outputs ↗');
     assert(await page.locator('#setup-link').isVisible(), 'Setup shows when the mixer allows it');
@@ -174,7 +174,7 @@ const {launch, openPage, bigShow} = require('./page_fixture.cjs');
     // A filter starts again at its first page; with few pages they get buttons.
     await page.locator('#chips button', {hasText: 'PiP'}).click();
     assert.deepEqual(await page.locator('#chips button').evaluateAll((all) => all.map((b) => [b.textContent, b.getAttribute('aria-pressed')])),
-      [['All 256', 'false'], ['Random 48', 'false'], ['Grid 96', 'false'], ['Fullscreen 32', 'false'], ['PiP 48', 'true'], ['Browser 32', 'false']]);
+      [['All 256', 'false'], ['Random 48', 'false'], ['Grid 96', 'false'], ['Fullscreen 32', 'false'], ['PiP 48', 'true'], ['Keyed 32', 'false']]);
     s = await scenesPage();
     assert.equal(s.count, `1–${Math.min(n, 48)} of 48`, 'a filter resets to its first page');
     assert.equal(s.buttons, Math.ceil(48 / n), 'two pages fit as buttons');

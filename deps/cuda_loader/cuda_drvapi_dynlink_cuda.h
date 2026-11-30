@@ -1816,6 +1816,11 @@ typedef CUresult CUDAAPI tcuTexObjectCreate(CUtexObject *pTexObject,
                                             const struct CUDA_RESOURCE_VIEW_DESC_st *pResViewDesc);
 typedef CUresult CUDAAPI tcuTexObjectDestroy(CUtexObject texObject);
 typedef CUresult CUDAAPI tcuTexObjectGetResourceDesc(struct CUDA_RESOURCE_DESC_st *pResDesc, CUtexObject texObject);
+/* Pointer information (the values of cuda.h's CUpointer_attribute this project asks for) */
+typedef enum CUpointer_attribute_enum {
+    CU_POINTER_ATTRIBUTE_BUFFER_ID = 7       /**< A process-wide unique ID for an allocated memory region */
+} CUpointer_attribute;
+typedef CUresult CUDAAPI tcuPointerGetAttribute(void *data, CUpointer_attribute attribute, CUdeviceptr ptr);
 
 
 /* Missing name-to-string error API */
@@ -1965,6 +1970,7 @@ extern tcuSurfObjectDestroy             *cuSurfObjectDestroy;
 extern tcuTexObjectCreate               *cuTexObjectCreate;
 extern tcuTexObjectDestroy              *cuTexObjectDestroy;
 extern tcuTexObjectGetResourceDesc      *cuTexObjectGetResourceDesc;
+extern tcuPointerGetAttribute           *cuPointerGetAttribute;
 
 // These functions could be using the CUDA 3.2 interface (_v2)
 extern tcuMemcpyHtoD                   *cuMemcpyHtoD;

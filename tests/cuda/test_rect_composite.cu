@@ -1,6 +1,6 @@
 // NVIDIA integration test of the single-launch composite kernel against the
 // per-layer kernels it replaced (legacy_rect_kernels.cuh): the same layer set
-// drawn both ways must give identical canvases (NV12 and P210, scale/blit, NV12->P210 promotion,
+// drawn both ways must give identical canvases (NV12, NV16 and P210, scale/blit, NV12->NV16 and NV12->P210 promotion,
 // opaque RGB and blended RGBA, overlapping z-order, partial off-canvas rects),
 // and checks key fades (composite_planes_opacity) against the full-opacity canvas.
 // Keys drawn over a copy of the program through viewports (CudaRectDraw::drawOver) must equal
@@ -49,11 +49,11 @@ struct Plane {
     }
 };
 
-// Semiplanar formats only: NV12 (8-bit 4:2:0), P010 (10-bit 4:2:0), P210 (10-bit 4:2:2).
+// Semiplanar formats only: NV12 (8-bit 4:2:0), NV16 (8-bit 4:2:2), P010 (10-bit 4:2:0), P210 (10-bit 4:2:2).
 struct Fmt {
     const char *name; int bytes; int shift; int depth; int sub_x; int sub_y; int planes; int lanes0;
 };
-static const Fmt NV12{"nv12", 1, 0, 8, 1, 1, 2, 1}, P010{"p010", 2, 6, 10, 1, 1, 2, 1}, P210{"p210", 2, 6, 10, 1, 0, 2, 1},
+static const Fmt NV12{"nv12", 1, 0, 8, 1, 1, 2, 1}, NV16{"nv16", 1, 0, 8, 1, 0, 2, 1}, P010{"p010", 2, 6, 10, 1, 1, 2, 1}, P210{"p210", 2, 6, 10, 1, 0, 2, 1},
                  RGB0{"rgb0", 1, 0, 8, 0, 0, 1, 4};
 
 // libavutil's lumaRectToPlaneRegion for semiplanar: plane 0 bytes = x*bytes; plane 1 bytes = ceil(x/2)*2*bytes.
@@ -389,6 +389,7 @@ int main() {
     Frame a(NV12, 640, 360, &rng), b(NV12, 1280, 720, &rng), c(NV12, 302, 170, &rng);
     Frame pa(P210, 640, 360, &rng), pb(P210, 1280, 720, &rng);
     Frame qa(P010, 640, 360, &rng);
+    Frame na(NV16, 640, 360, &rng), nb(NV16, 1280, 720, &rng);
     Rgba g(400, 300, &rng), g2(128, 64, &rng);
 
     // 1. NV12 canvas: blit, up/down scale, overlaps in order, crop, partial off right/bottom edge.
@@ -441,6 +442,16 @@ int main() {
         {AVP_RECT_KIND_RGB, nullptr, &g, nullptr, 0, 0, 400, 300, 640, 40, 400, 300},
         {AVP_RECT_KIND_RGBA, nullptr, &g2, nullptr, 0, 0, 128, 64, 0, 0, 1080, 1920},
     }, 0, dev_table);
+
+    // 4b. NV16 canvas (SDR): NV16 sources, NV12 promoted (4:2:0 chroma onto 4:2:2 rows), graphics.
+    scenario("nv16 sdr", NV16, 1080, 1920, {
+        {AVP_RECT_KIND_YUV, &nb, nullptr, nullptr, 0, 0, 1280, 720, 0, 0, 1080, 608},
+        {AVP_RECT_KIND_PROMOTE, &a, nullptr, nullptr, 0, 0, 640, 360, 0, 700, 1080, 608},
+        {AVP_RECT_KIND_PROMOTE, &c, nullptr, nullptr, 20, 10, 260, 150, 100, 1400, 520, 300},
+        {AVP_RECT_KIND_YUV, &na, nullptr, nullptr, 0, 0, 640, 360, 540, 1401, 540, 303},
+        {AVP_RECT_KIND_RGB, nullptr, &g, nullptr, 0, 0, 400, 300, 640, 41, 400, 300},
+        {AVP_RECT_KIND_RGBA, nullptr, &g2, nullptr, 0, 0, 128, 64, 0, 0, 1080, 1920},
+    }, 2, dev_table);
 
     // 5. P010 canvas: 4:2:0 10-bit, promotion from NV12, PQ graphics.
     scenario("p010 pq", P010, 960, 540, {
@@ -512,7 +523,7 @@ int main() {
         }
         check(cudaMemcpy(sparse.px.dev, sparse.px.host.data(), sparse.px.host.size(), cudaMemcpyHostToDevice), "upload sparse RGBA");
         RgbaTex texture(sparse);
-        for (const Fmt *format : {&NV12, &P010, &P210}) for (int transfer : {0, 1, 2}) {
+        for (const Fmt *format : {&NV12, &NV16, &P010, &P210}) for (int transfer : {0, 1, 2}) {
             for (bool textured : {false, true}) {
                 const Layer key{textured ? AVP_RECT_KIND_RGBA_TEX : AVP_RECT_KIND_RGBA, nullptr,
                                 &sparse, textured ? &texture : nullptr, 0, 0, 128, 64, 2, 4, 250, 134};
@@ -525,7 +536,8 @@ int main() {
 
     // Keys over the program through viewports, against the whole-canvas launch.
     {
-        Frame pgm(NV12, 1920, 1080, &rng), pgm_odd(NV12, 1082, 606, &rng), pgm10(P010, 1920, 1080, &rng), pgm422(P210, 1920, 1080, &rng);
+        Frame pgm(NV12, 1920, 1080, &rng), pgm_odd(NV12, 1082, 606, &rng), pgm10(P010, 1920, 1080, &rng), pgm422(P210, 1920, 1080, &rng),
+            pgm16(NV16, 1920, 1080, &rng);
         Rgba lower(1016, 172, &rng), ticker(1920, 80, &rng), bug(152, 152, &rng), clock(304, 152, &rng), band(1920, 360, &rng);
         Rgba premul(1016, 172, &rng); premul.premultiplied = 1;
         RgbaTex tlower(lower);
@@ -568,6 +580,9 @@ int main() {
             {AVP_RECT_KIND_YUV, &pgm10, nullptr, nullptr, 0, 0, 1920, 1080, 0, 0, 1920, 1080}, k_lower, k_clock}, 0, dev_table, 2);
         overScenario("over: p210", P210, 1920, 1080, {
             {AVP_RECT_KIND_YUV, &pgm422, nullptr, nullptr, 0, 0, 1920, 1080, 0, 0, 1920, 1080}, k_ticker, k_bug}, 2, dev_table, 2);
+        overScenario("over: nv16, odd rows", NV16, 1920, 1080, {
+            {AVP_RECT_KIND_YUV, &pgm16, nullptr, nullptr, 0, 0, 1920, 1080, 0, 0, 1920, 1080}, k_lower,
+            {AVP_RECT_KIND_RGBA, nullptr, &bug, nullptr, 0, 0, 152, 152, 33, 785, 152, 152}, k_clock}, 2, dev_table, 3);
     }
 
     // Timing: grid16 on 1080x1920 NV12, batched path, median of runs.

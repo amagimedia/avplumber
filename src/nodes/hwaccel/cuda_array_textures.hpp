@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <utility>
 
 extern "C" {
 #include <libavutil/version.h>
@@ -37,7 +38,24 @@ public:
     }
     void prune() { prune([](auto) {}); }
 
+    /// The planes as exact stored codes (rectTextureDesc).
     const std::array<CUtexObject, PlaneCount> &get(const AVFrame *frame, CUcontext context) {
+        return planes(frame, context).handles;
+    }
+
+    /// The same planes through textures that filter linearly and read 0..1 (rectFilteredTextureDesc),
+    /// made when a frame's surface is first asked for them and kept, and destroyed, with the exact
+    /// ones: most sources are never drawn by a consumer that wants them. A plane's handle is 0 when
+    /// the driver refused it; the consumer then keeps to the exact one.
+    const std::array<CUtexObject, PlaneCount> &filtered(const AVFrame *frame, CUcontext context) {
+        Planes &views = planes(frame, context);
+        views.makeFiltered();
+        return views.filtered;
+    }
+
+private:
+    struct Planes;
+    Planes &planes(const AVFrame *frame, CUcontext context) {
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(61, 5, 100)
         if (!frame->hw_frames_ctx || !frame->hw_frames_ctx->data || !frame->data[0])
             throw Error("CUDA array textures: CUarray frame has no frames context or array");
@@ -64,15 +82,16 @@ public:
         pool.last_draw = draw_;
         auto &textures = pool.textures[array];
         if (!textures) textures = std::make_unique<Planes>(array, frame, frames->sw_format);
-        return textures->handles;
+        return *textures;
 #else
         throw Error("CUDA array textures: CUarray requires FFmpeg libavutil 61.5 or newer");
 #endif
     }
 
-private:
     struct Planes {
-        std::array<CUtexObject, PlaneCount> handles{};
+        std::array<CUtexObject, PlaneCount> handles{}, filtered{};
+        std::array<CUarray, PlaneCount> arrays{};   // borrowed from the surface, for makeFiltered
+        bool filtered_made = false;
         Planes(CUarray array, const AVFrame *frame, AVPixelFormat format) {
             const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
             if (!desc || desc->nb_components != 3 || av_pix_fmt_count_planes(format) != 2 ||
@@ -80,7 +99,7 @@ private:
                 throw Error("CUDA array textures: CUarray input must be semiplanar YUV");
             try {
                 for (unsigned p = 0; p < handles.size(); ++p) {
-                    CUarray plane = nullptr;
+                    CUarray &plane = arrays[p];
                     CUDA_ARRAY3D_DESCRIPTOR geometry{};
                     if (Check(arrayGetPlane(&plane, array, p), "cuArrayGetPlane") ||
                         Check(cuArray3DGetDescriptor(&geometry, plane), "cuArray3DGetDescriptor"))
@@ -104,9 +123,20 @@ private:
             }
         }
         ~Planes() { release(); }
+        // Once per surface: a refusal is logged by Check and not asked for again on every draw.
+        void makeFiltered() {
+            if (std::exchange(filtered_made, true)) return;
+            for (unsigned p = 0; p < filtered.size(); ++p) {
+                CUDA_RESOURCE_DESC resource;
+                CUDA_TEXTURE_DESC texture;
+                avp::mixer::rectFilteredTextureDesc(arrays[p], resource, texture);
+                if (Check(cuTexObjectCreate(&filtered[p], &resource, &texture, nullptr), "cuTexObjectCreate")) filtered[p] = 0;
+            }
+        }
         void release() {
-            for (auto &handle : handles)
-                if (handle) { Check(cuTexObjectDestroy(handle), "cuTexObjectDestroy"); handle = 0; }
+            for (auto *set : {&handles, &filtered})
+                for (auto &handle : *set)
+                    if (handle) { Check(cuTexObjectDestroy(handle), "cuTexObjectDestroy"); handle = 0; }
         }
     };
 

@@ -4,6 +4,12 @@ from pyplumber.composition import compositor, source_compositor, transition
 
 from ..color import Color, SEMIPLANAR_FORMATS, validate_conversion
 
+# CPU RGBA to the device through patched hwupload_cuda's pinned staging. Pinned is also what puts
+# the frames on the node's hwaccel device: without it the filter makes a CUDA context of its own,
+# and a compositor with a stream of its own (an AUX bus, a flatten node) cannot order its draw
+# after such a producer and refuses the frame.
+RGBA_UPLOAD = "format=rgba,hwupload_cuda=pinned=1"
+
 
 class CudaMixerBackend:
     name = "cuda"
@@ -29,8 +35,8 @@ class CudaMixerBackend:
         return conversion_graph(target, pixel_format, **options)
 
     def wipe_upload(self, color):
-        # Alpha clips decode on CPU; use pinned staging and a private upload stream.
-        return (color.setparams + "," if color else "") + "format=rgba,hwupload_cuda=pinned=1"
+        # Alpha clips decode on CPU.
+        return (color.setparams + "," if color else "") + RGBA_UPLOAD
 
 
 def conversion_graph(target, pixel_format, *, source=None, source_format=None,

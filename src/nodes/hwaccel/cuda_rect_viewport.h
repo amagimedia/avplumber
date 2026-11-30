@@ -7,6 +7,8 @@
 #include "cuda_rect_table.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace avp::mixer {
@@ -50,6 +52,41 @@ inline void mergeViewports(std::vector<RectViewport> &views) {
     }
 }
 
+/// Frame metadata of an alpha layer (yuva_frame.hpp) whose producer knows where it drew:
+/// "x,y,w,h;x,y,w,h;..." in frame pixels, chroma-aligned. Outside these rectangles the frame is
+/// exactly transparent (black, alpha 0), so a consumer placing it 1:1 may draw only them. Absent:
+/// no such claim. A canvas never inherits it from a source (copySourceProps).
+static constexpr const char *kAlphaRectsKey = "avp.alpha.rects";
+static constexpr size_t kMaxAlphaRects = 16;
+
+inline std::string formatViewports(const std::vector<RectViewport> &views) {
+    std::string text;
+    for (const RectViewport &v : views) {
+        if (!text.empty()) text += ';';
+        text += std::to_string(v.x) + "," + std::to_string(v.y) + "," + std::to_string(v.w) + "," + std::to_string(v.h);
+    }
+    return text;
+}
+
+/// The rectangles `text` lists; false, with `out` empty, when it is not such a list (the caller
+/// then draws the whole layer). An empty text is a valid list of none: the frame is transparent.
+inline bool parseViewports(const char *text, std::vector<RectViewport> &out) {
+    out.clear();
+    if (!text) return false;
+    while (*text) {
+        RectViewport v;
+        int used = 0;
+        if (std::sscanf(text, "%d,%d,%d,%d%n", &v.x, &v.y, &v.w, &v.h, &used) != 4 || v.x < 0 || v.y < 0 || v.empty() ||
+            out.size() >= kMaxAlphaRects || (text[used] && text[used] != ';')) {
+            out.clear();
+            return false;
+        }
+        out.push_back(v);
+        text += used + (text[used] == ';');
+    }
+    return true;
+}
+
 /// A whole-canvas table entry as the entry of a launch over `view`: the same layer, its
 /// destination relative to the viewport's origin on both planes. `sub_x` and `sub_y` are the
 /// canvas's chroma shifts; the origin is a multiple of both steps (alignViewport).
@@ -58,6 +95,11 @@ inline AvpRectLayer viewportLayer(AvpRectLayer layer, const RectViewport &view, 
     layer.dy[0] -= view.y;
     layer.dx[1] -= view.x >> sub_x;
     layer.dy[1] -= view.y >> sub_y;
+    // A transformed layer's map keeps taking canvas positions (AvpRectLayer::origin).
+    layer.origin[0][0] += view.x;
+    layer.origin[0][1] += view.y;
+    layer.origin[1][0] += view.x >> sub_x;
+    layer.origin[1][1] += view.y >> sub_y;
     return layer;
 }
 

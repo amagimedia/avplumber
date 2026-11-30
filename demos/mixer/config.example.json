@@ -95,6 +95,24 @@
       "id": "cam5",
       "kind": "video",
       "path": "<path>/camera-5.mp4"
+    },
+    {
+      "id": "lower_third",
+      "kind": "video",
+      "path": "<path>/lower-third.mov",
+      "alpha": true,
+      "color": "sdr",
+      "width": 1000,
+      "height": 172
+    },
+    {
+      "id": "bug",
+      "kind": "video",
+      "path": "<path>/bug.mov",
+      "alpha": true,
+      "color": "sdr",
+      "width": 304,
+      "height": 152
     }
   ],
   "wipes": [
@@ -165,6 +183,7 @@
         },
         {
           "source": "page5",
+          "blend": false,
           "dst": {
             "x": 60,
             "y": 120,
@@ -210,6 +229,7 @@
         },
         {
           "source": "page5",
+          "blend": false,
           "dst": {
             "x": 60,
             "y": 120,
@@ -241,6 +261,7 @@
         },
         {
           "source": "page5",
+          "blend": false,
           "dst": {
             "x": 0,
             "y": 960,
@@ -262,6 +283,7 @@
       "items": [
         {
           "source": "page5",
+          "blend": false,
           "dst": {
             "x": 0,
             "y": 0,
@@ -272,6 +294,7 @@
         },
         {
           "source": "page5",
+          "blend": false,
           "dst": {
             "x": 540,
             "y": 0,
@@ -333,6 +356,7 @@
         },
         {
           "source": "page5",
+          "blend": false,
           "dst": {
             "x": 40,
             "y": 100,
@@ -352,7 +376,95 @@
           "fit": "cover"
         }
       ]
+    },
+    {
+      "id": "graphics",
+      "flatten": true,
+      "label": "Graphics",
+      "items": [
+        {
+          "id": "ticker",
+          "source": "page4",
+          "blend": true,
+          "dst": {
+            "x": 0,
+            "y": 1840,
+            "w": 1080,
+            "h": 80
+          },
+          "fit": "stretch",
+          "crop": {
+            "x": 0,
+            "y": 1000,
+            "w": 1920,
+            "h": 80
+          },
+          "filter": "area"
+        },
+        {
+          "id": "lower_third",
+          "source": "lower_third",
+          "dst": {
+            "x": 40,
+            "y": 1620,
+            "w": 1000,
+            "h": 172
+          }
+        },
+        {
+          "id": "bug_left",
+          "source": "bug",
+          "position": {
+            "x": 40,
+            "y": 60
+          },
+          "scale": 0.5,
+          "rotation": 8,
+          "pivot": [
+            116,
+            98
+          ]
+        },
+        {
+          "id": "bug_right",
+          "source": "bug",
+          "dst": {
+            "x": 736,
+            "y": 60,
+            "w": 304,
+            "h": 152
+          },
+          "flip_h": true,
+          "opacity": 0.8
+        }
+      ]
+    },
+    {
+      "id": "cam0_graphics",
+      "items": [
+        {
+          "source": "cam0",
+          "dst": {
+            "x": 0,
+            "y": 0,
+            "w": 1080,
+            "h": 1920
+          },
+          "fit": "cover"
+        },
+        {
+          "source": "graphics"
+        }
+      ]
     }
   ],
+  "dsk": {
+    "keys": [
+      {
+        "id": "GFX",
+        "source": "graphics"
+      }
+    ]
+  },
   "initial_scene": "cam0_full"
 }

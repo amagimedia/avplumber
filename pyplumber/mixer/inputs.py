@@ -26,6 +26,12 @@ from .color import Color
 # Input watchdog in seconds: effectively never, so a looped or paused file input is not torn down.
 INPUT_TIMEOUT_S = 3_942_000_000
 
+# dec_video codec_map for media decoded for its alpha (alpha sources, wipe clips). WebM keeps a
+# VP8/VP9 alpha plane as a second stream in Matroska BlockAdditional, which only libvpx's decoders
+# read: FFmpeg's native vp8/vp9 and NVDEC decode the colour stream alone, opaque. An FFmpeg built
+# without libvpx fails to open such a decoder ("unknown codec: libvpx-vp9") rather than play it opaque.
+ALPHA_CODEC_MAP = {"vp8": "libvpx", "vp9": "libvpx-vp9"}
+
 
 def _add_packet_input(avp, api, tag: str, params: dict, *, group: str,
                       routing: dict, demux: bool, restart: dict, live_timeout: Optional[int] = None) -> None:

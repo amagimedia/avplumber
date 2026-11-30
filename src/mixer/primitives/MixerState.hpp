@@ -65,7 +65,40 @@ struct MixerState : public InstanceShared<MixerState> {
     std::unordered_map<std::string, SourceInfo> sources;
 
     std::unordered_map<std::string, SceneDefinition> scenes;
+    /// Per scene, the mixer.scene definitions accepted: the mixer's Python reads it back
+    /// (mixer_selector "scenes"), as executeCommandsFromString only logs a refused command.
+    std::unordered_map<std::string, uint64_t> scene_generations;
     bool scene_definitions_frozen = false;
+    /// The mixer's own Python resends every AUX bus's layouts after it redefines a scene
+    /// (mixer_selector "scene_definitions"): an AUX compositor created later no longer freezes them.
+    bool scene_definitions_owned = false;
+    /// A scene redefined while the PVW slot held it: the slot is cold now, and a recompose of the
+    /// scene loads it again so the next take stays a warm one.
+    std::string pvw_slot_stale;
+    /// A live recomposition of the program scene (mixer_selector "recompose", recomposeScenes):
+    /// the program slot draws the scene's new definition from the first tick its new inputs are
+    /// warm. Until then the program's routes carry both definitions (pgm_definition is their
+    /// union), so a layer the edit removes keeps moving until the switch.
+    struct Recompose {
+        enum class State { None, Pending, Applied, Failed, Superseded };
+        uint64_t id = 0;              // counts requests; the Python mixer polls it
+        std::string scene;
+        std::string revision;         // the program slot's composition revision that completes it
+        std::optional<SceneDefinition> previous;   // the definition drawn before, for a failure
+        int64_t deadline_ns = 0;      // monotonic: no frame of `revision` by then is a failure
+        State state = State::None;
+        std::string error;
+        const char* name() const {
+            switch (state) {
+                case State::Pending: return "pending";
+                case State::Applied: return "applied";
+                case State::Failed: return "failed";
+                case State::Superseded: return "superseded";
+                default: return "none";
+            }
+        }
+    };
+    Recompose recompose;
     std::unordered_set<std::string> prewarm_cut_scenes;
     SourceMask prewarm_source_mask;
     uint32_t sourceOutputMask(const SourceInfo& source, uint32_t requested) const {
@@ -164,6 +197,12 @@ struct MixerState : public InstanceShared<MixerState> {
         pgm_scene_name = std::move(new_pgm);
         pgm_definition.reset();
         pvw_slot_scene.clear();
+        pvw_slot_stale.clear();
+        // A take that lands while a recomposition waits draws every scene's current definition.
+        if (recompose.state == Recompose::State::Pending) {
+            recompose.state = Recompose::State::Superseded;
+            recompose.previous.reset();
+        }
         transition_mode = TransitionMode::Idle;
     }
 
@@ -202,6 +241,12 @@ struct MixerState : public InstanceShared<MixerState> {
     }
     std::atomic<uint64_t> transition_generation{0};
     std::string transition_scene_name;
+    /// The scene a running take brings to Program, "" while idle: the take loaded its definition,
+    /// so mixer.scene refuses to redefine it until the take lands.
+    const std::string& sceneBeingTaken() const {
+        static const std::string none;
+        return transition_mode != TransitionMode::Idle ? transition_scene_name : none;
+    }
     // One take, advanced by the selector's input frames. No task queue or
     // timestamped property history; replacing a take replaces this state.
     enum class TakePhase { Ready, Fade, WipeReady, Wipe };

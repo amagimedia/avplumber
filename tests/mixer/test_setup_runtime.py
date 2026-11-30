@@ -36,7 +36,7 @@ def test_generic_setups_expand(tmp_path, count, fps):
     assert show['canvas']['fps'] == fps
 
 
-@pytest.mark.parametrize('changes', [{'source_count': 0}, {'scene_count': 0}, {'scene_count': 193}, {'fps': 24},
+@pytest.mark.parametrize('changes', [{'source_count': 0}, {'scene_count': 0}, {'scene_count': 193.0}, {'fps': 24},
     {'weights': [0] * 5}, {'weights': [True] * 5}, {'resolution': '../../file'}, {'command': 'id'},
     {'fps': 25.0}, {'fps': 29.97}, {'fps': '29.97'}, {'fps': '30'}, {'fps': '30000/1000'},
     {'bit_depth': 10.0}, {'browser_motion': 'unknown'}])
@@ -78,7 +78,7 @@ def apply_and_wait(runtime, settings=None):
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
     manager = SetupRuntime(tmp_path, tmp_path / 'demo.json', SimpleNamespace(port=7777), InstanceType.TESLA_T4)
-    manager.process = SimpleNamespace(poll=lambda: None)
+    manager.process = SimpleNamespace(poll=lambda: None)  # pyright: ignore[reportAttributeAccessIssue]  # a running mixer
     monkeypatch.setattr(manager, '_stop', lambda **kwargs: None)
     monkeypatch.setattr(manager, '_close_show_browsers', lambda *_: None)
     monkeypatch.setattr(manager, '_recover_browsers', lambda *_: False)
@@ -191,8 +191,24 @@ def test_single_job_and_persist_only_after_ready(runtime, monkeypatch):
     assert json.loads(runtime.recipe_path.read_text())['setup'] == saved
 
 
+def test_status_publishes_the_running_shows_counts(runtime):
+    """setup.html loads and reviews the counts the planner made (the recipe's input weights), not the saved
+    weights, which recipe_for kept as proportions here: the 4:2:2 upload and the alpha clips are capped, and
+    the rest moves to the other types."""
+    settings = {**DEFAULT_SETTINGS, "fps": 25, "source_count": 40, "weights": [20, 0, 10, 0, 4, 0, 0, 0, 0, 6]}
+    runtime.apply(settings)
+    runtime.worker.join(3)
+    recipe = json.loads(runtime.recipe_path.read_text())
+    counts = [source["weight"] for source in recipe["inputs"]]
+    assert runtime.status()["show_counts"] == counts == source_counts(T4, 40, settings["weights"], 25)
+    assert counts[9] == T4["alpha_clips"][25] < 6 and counts[2] == T4["hlg_v210"] < 10 and sum(counts) == 40
+    # A recipe of other settings (written before an Apply publishes them) is not the show's.
+    runtime.recipe_path.write_text(json.dumps({**recipe, "setup": {**recipe["setup"], "source_count": 39}}))
+    assert "show_counts" not in runtime.status()
+
+
 def test_api_rejects_cross_origin_and_oversized_requests(runtime):
-    server = serve(SimpleNamespace(), '127.0.0.1', 0, setup=runtime)
+    server = serve(SimpleNamespace(), '127.0.0.1', 0, setup=runtime)  # pyright: ignore[reportArgumentType]  # no mixer calls
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}/api/setup'
     try:
@@ -228,11 +244,11 @@ def test_bit_depth_controls_canvas_sources_and_encoders(tmp_path, bit_depth):
 
 
 def test_8bit_rejects_ten_bit_sources():
-    with pytest.raises(ValueError, match="SDR 4:2:0 and browser"):
+    with pytest.raises(ValueError, match="8-bit mode"):
         recipe_for(T4, {**DEFAULT_SETTINGS, "bit_depth": 8})
 
 
-def encode(preset="p3", kbps=3000):
+def encode(preset="p3", kbps: object = 3000):   # also an invalid bitrate, for the rejections
     return {"preset": preset, "bitrate_kbps": kbps}
 
 
@@ -343,8 +359,10 @@ def test_setup_limits_in_both_modes(bit_depth, fps, maximum):
     assert recipe_for(T4, {**settings, "source_count": feasible})["source_count"] == feasible
     if feasible == maximum:   # above the limit the show is scaled down to it, not refused
         assert recipe_for(T4, {**settings, "source_count": maximum + 1})["source_count"] == maximum
+    # Scenes likewise, as the Setup page lowers its field.
+    assert recipe_for(T4, {**settings, "scene_count": 257})["scene_count"] == T4.get("max_scenes", 192)
     with pytest.raises(ValueError, match="scene_count"):
-        recipe_for(T4, {**settings, "scene_count": 257})
+        recipe_for(T4, {**settings, "scene_count": 0})
 
 
 def test_hdr_420_canvas_and_assets(tmp_path):
@@ -412,7 +430,6 @@ def test_raw_only_mix_keeps_a_steady_alpha_background(tmp_path):
 @pytest.mark.parametrize("changes, message", [
     ({"chroma": "444"}, "Unsupported chroma"),
     ({"chroma": "420"}, "4:2:0 mode"),
-    ({"bit_depth": 8, "weights": [1, 0, 0, 0, 0, 0, 0]}, "4:2:0 canvas"),
     ({"weights": [0, 0, 1, 0, 0, 0, 0]}, "enable another source type"),
 ])
 def test_reject_incompatible_chroma(changes, message):
@@ -430,7 +447,7 @@ def test_hdr_422_cap_preserves_total_and_disabled_types(tmp_path, total, weights
     assert 0 < counts[2] <= 4
     assert counts[3] == 0
     assert sum(s["kind"] == "v210" for s in show["sources"]) == counts[2]
-    assert recipe["setup"]["weights"] == weights + [0, 0, 0, 0]   # the raw 4:2:0 kinds, MXL and NDI
+    assert recipe["setup"]["weights"] == weights + [0, 0, 0, 0, 0]   # the raw 4:2:0 kinds, MXL, NDI and alpha clips
 
 
 def test_four_hdr_422_inputs_can_be_used_alone():
@@ -456,7 +473,7 @@ def test_browser_cap_redistributes_without_exceeding_other_caps(weights, expecte
     # Above the capacity of a 10-bit 4:2:2 canvas at 25 fps the show is scaled down first.
     recipe = recipe_for(T4, {**DEFAULT_SETTINGS, 'source_count': 64, 'fps': 25, 'weights': weights + [0, 0]})
     capacity = min(64, source_limit(T4, 25, DEFAULT_SETTINGS['bit_depth'], DEFAULT_SETTINGS['chroma']))
-    assert [source['weight'] for source in recipe['inputs']] == source_counts(T4, capacity, weights) + [0, 0, 0, 0]
+    assert [source['weight'] for source in recipe['inputs']] == source_counts(T4, capacity, weights) + [0, 0, 0, 0, 0]
 
 
 def test_browser_only_limit():
@@ -554,6 +571,35 @@ def test_setup_drops_saved_aux_layouts_the_new_sources_no_longer_have(runtime, m
     assert bus["layouts"] == [kept] and bus["layout"] == kept
 
 
+def test_source_thumbnails_follow_the_setup_option(runtime):
+    """Setup's checkbox adds a bank per 64 sources beside the instance's own buses; clearing it
+    removes the banks again, which the previous show would otherwise carry over."""
+    settings = {**DEFAULT_SETTINGS, "chroma": "420", "weights": [4, 0, 0, 0, 1, 0, 0]}
+    config = runtime.media_dir / "mixer.demo.json"
+    show, _, _ = prepare_demo.plan(recipe_for(T4, settings), runtime.media_dir)
+    show["aux_buses"] = [{"id": "mv", "renditions": [{"id": "monitor", "port": 5008}]}]
+    config.write_text(json.dumps(show))
+    runtime.bridge.command = lambda cmd: json.dumps([])
+    ids = lambda: [b["id"] for b in json.loads(config.read_text())["aux_buses"]]
+    apply_and_wait(runtime, {**settings, "source_thumbnails": True})
+    assert runtime.status()["phase"] == "running", runtime.status()
+    assert ids() == ["mv", "thumbnails1"]
+    bank = json.loads(config.read_text())["aux_buses"][1]["renditions"][0]
+    assert ((bank["width"], bank["height"], bank["bitrate_kbps"], bank["preset"], bank["profile"]) ==
+            (1920, 1080, 3500, "p3", "high"))
+    assert [b.get("thumbnail", False) for b in runtime.status()["aux_buses"]] == [False, True]
+    apply_and_wait(runtime, settings)
+    assert ids() == ["mv"] and len(runtime.status()["aux_buses"]) == 1
+    with pytest.raises(ValueError, match="source_thumbnails"):
+        recipe_for(T4, {**settings, "source_thumbnails": 1})
+    # A recipe that asks for banks above 1440p is refused where Setup reserves them.
+    recipe = recipe_for(T4, {**settings, "source_thumbnails": True})
+    show, _, _ = prepare_demo.plan(recipe, runtime.media_dir)
+    recipe["source_thumbnails"]["size"] = [3840, 2160]
+    with pytest.raises(ValueError, match="2560x1440"):
+        runtime._preserve_aux(recipe, show)
+
+
 def test_setup_reconciles_aux_geometry_rate_and_removed_scenes(runtime):
     from pyplumber.mixer.config import parse
     old, _, _ = prepare_demo.plan(recipe_for(T4, DEFAULT_SETTINGS), runtime.media_dir)
@@ -580,6 +626,25 @@ def test_setup_reconciles_aux_geometry_rate_and_removed_scenes(runtime):
     assert (pages.renditions[0].width, pages.renditions[0].height, pages.renditions[0].fps) == (1920, 1080, 25)
     full = cfg.aux_buses[2]   # a full-rate bus follows the new canvas rate, not half of it
     assert (full.full_rate, full.pvw_align, full.renditions[0].fps) == (True, "pgm_tile", 50)
+
+
+def test_setup_keeps_an_aux_scene_whose_inline_child_needs_probed_sizes(runtime):
+    # The assignment is re-checked on the unprobed show: a scene that is valid once its videos are
+    # probed must not be cleared as if it had outgrown the bus's budget. 4:2:0 rounds the PiP's
+    # contain box to even rows, an uneven scale that needs the child video's size.
+    recipe = recipe_for(T4, {**DEFAULT_SETTINGS, "orientation": "landscape", "fps": 50, "scene_count": 1, "layout": "fullscreen",
+                             "bit_depth": 8, "chroma": "420", "weights": [1, 0, 0, 0, 1, 0, 0]})
+    show, _, _ = prepare_demo.plan(recipe, runtime.media_dir)
+    full = {"x": 0, "y": 0, "w": 1920, "h": 1080}
+    show["sources"].append({"id": "own", "kind": "video", "path": "/media/own.mp4"})   # no declared size
+    show["scenes"] += [{"id": "child", "items": [{"source": "own", "dst": full}]},
+                       {"id": "parent", "items": [{"source": "own", "dst": full},
+                                                  {"source": "child", "dst": {"x": 100, "y": 100, "w": 500, "h": 300}}]}]
+    (runtime.media_dir / "mixer.demo.json").write_text(json.dumps(
+        {**show, "aux_buses": [{"id": "mv", "scenes": ["parent"] + [None] * 7, "renditions": [{"id": "monitor", "port": 5008}]}]}))
+    runtime.process = None
+    runtime._preserve_aux(recipe, show)
+    assert recipe["aux_buses"][0]["scenes"] == ["parent"] + [None] * 7
 
 
 @pytest.mark.parametrize("limit,tiles", [(256, 2), (512, 6)])
@@ -693,6 +758,7 @@ def test_start_waits_for_child_pipe_before_blocking_on_control_greeting(runtime,
         waits += 1
         assert waits <= 2
         if waits == 2:
+            assert writer is not None
             os.write(writer, b"encoder initialization failed")
             os.close(writer)
         return False
@@ -725,8 +791,7 @@ def test_256_scenes_expand(tmp_path):
     recipe = recipe_for(profile, {**DEFAULT_SETTINGS, "scene_count": 256})
     show, _, _ = prepare_demo.plan(recipe, tmp_path)
     assert len(show["scenes"]) == 256
-    with pytest.raises(ValueError, match="scene_count must be an integer from 1 to 256"):
-        recipe_for(profile, {**DEFAULT_SETTINGS, "scene_count": 257})
+    assert recipe_for(profile, {**DEFAULT_SETTINGS, "scene_count": 257})["setup"]["scene_count"] == 256
 
 
 def test_shutdown_reaps_killed_child_before_recovery(tmp_path, monkeypatch):
@@ -767,7 +832,7 @@ def test_close_stops_the_mixer_before_waiting_for_setup_work(tmp_path, monkeypat
     monkeypatch.setattr('pyplumber.mixer.gui.setup_runtime.os.killpg', lambda pid, sig: (events.append(sig), exited.set()))
     manager = SetupRuntime(tmp_path, tmp_path / 'demo.json', SimpleNamespace(port=7777), InstanceType.TESLA_T4)
     manager.process = process
-    manager.worker = SimpleNamespace(join=lambda timeout: events.append('joined'))
+    manager.worker = SimpleNamespace(join=lambda timeout: events.append('joined'))  # pyright: ignore[reportAttributeAccessIssue]  # records the join
     manager.close()
     assert events == [signal.SIGINT, 'exited', 'joined']
 
@@ -799,11 +864,11 @@ def test_browser_recovery_requires_dead_consumer(tmp_path, monkeypatch):
     monkeypatch.setattr('pyplumber.mixer.dmabuf_inputs.rest_request', request)
     manager = SetupRuntime(tmp_path, tmp_path / 'demo.json', SimpleNamespace(port=7777), InstanceType.TESLA_T4)
     shows = [{'sources': [{'id': 'browser', 'kind': 'browser'}]}]
-    manager.process = SimpleNamespace(poll=lambda: None)
+    manager.process = SimpleNamespace(poll=lambda: None)  # pyright: ignore[reportAttributeAccessIssue]  # still running
     with pytest.raises(RuntimeError, match='while the mixer is running'):
         manager._recover_browsers(shows)
     assert calls == []
-    manager.process = SimpleNamespace(poll=lambda: -9)
+    manager.process = SimpleNamespace(poll=lambda: -9)  # pyright: ignore[reportAttributeAccessIssue]  # killed
     assert manager._recover_browsers(shows)
     assert calls[-1] == ('POST', '/workers/recover', {'ids': ['browser']}, RECOVER_TIMEOUT_SEC)
 
@@ -880,12 +945,13 @@ def test_real_process_stop_is_not_a_crash_but_a_kill_is(tmp_path, timers):
     import sys
     manager = SetupRuntime(tmp_path, tmp_path / 'demo.json', SimpleNamespace(port=7777), InstanceType.TESLA_T4)
     def spawn_watched():
-        manager.process = subprocess.Popen(
+        process = manager.process = subprocess.Popen(
             [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGINT, lambda *_: exit(0)); '
                                    'print(flush=True); time.sleep(30)'],
             stdout=subprocess.PIPE, start_new_session=True)
-        manager.process.stdout.readline()   # its SIGINT handler is installed
-        watcher = threading.Thread(target=manager._watch, args=(manager.process,))
+        assert process.stdout is not None
+        process.stdout.readline()   # its SIGINT handler is installed
+        watcher = threading.Thread(target=manager._watch, args=(process,))
         watcher.start()
         return watcher
     watcher = spawn_watched()
@@ -893,10 +959,12 @@ def test_real_process_stop_is_not_a_crash_but_a_kill_is(tmp_path, timers):
     watcher.join(5)
     assert not watcher.is_alive() and timers == []
     watcher = spawn_watched()
-    manager.process.kill()
+    process = manager.process
+    assert process is not None and process.stdout is not None
+    process.kill()
     watcher.join(5)
     assert [t.delay for t in timers] == [RETRY_DELAYS_SEC[0]]
-    manager.process.stdout.close()
+    process.stdout.close()
 
 
 def test_apply_cancels_a_pending_restart(runtime, timers, monkeypatch):
@@ -1076,7 +1144,7 @@ def test_dsk_pages_are_browser_sources_with_clean_copies_of_each_output(tmp_path
         assert source.kind == "browser" and (source.width, source.height) == prepare_demo.DSK_WINDOWS[key.id]
         assert (key.dst.w, key.dst.h) == (source.width, source.height)
         assert key.dst.x + key.dst.w <= cfg.canvas_w and key.dst.y + key.dst.h <= cfg.canvas_h
-        assert key.on is False
+        assert key.on is True   # the demo airs its graphics from the start
     # Generated scenes do not scatter the key pages into grids.
     assert not any(item.source.startswith("dsk_") for scene in cfg.scenes for item in scene.items)
     feeds = [(r.id, r.feed, r.port) for r in cfg.renditions]
@@ -1123,7 +1191,7 @@ def test_a_show_above_the_modes_capacity_is_scaled_down(tmp_path, fps, mode, exp
 def test_every_profile_covers_every_rate_and_canvas(tmp_path, instance_type):
     """A new instance type fails here, not in a live Apply."""
     profile = INSTANCE_PROFILES[instance_type]
-    assert set(profile["mode_share"]) == {"8:420", "10:420", "10:422"}
+    assert set(profile["mode_share"]) == {"8:420", "8:422", "10:420", "10:422"}
     for fps in (25, 30, 50, 60):
         recipe_for(profile, {**DEFAULT_SETTINGS, "fps": fps})
         assert source_limit(profile, fps) < MAX_SOURCES   # room for a bus's PGM pad in the pad mask
@@ -1542,7 +1610,7 @@ def test_decode_mix_changes_the_sdr_clips_codec_and_nothing_else(tmp_path):
 
 
 @pytest.mark.parametrize("fps", [25, 30, 50, 60])
-@pytest.mark.parametrize("depth,chroma", [(8, "420"), (10, "420"), (10, "422")])
+@pytest.mark.parametrize("depth,chroma", [(8, "420"), (8, "422"), (10, "420"), (10, "422")])
 def test_setup_keeps_capacity_profile_runtime_bounds(tmp_path, fps, depth, chroma):
     profile = INSTANCE_PROFILES[InstanceType.NVIDIA_L4_CUARRAY]
     settings = {**DEFAULT_SETTINGS, "fps": fps, "bit_depth": depth, "chroma": chroma,
@@ -1555,7 +1623,7 @@ def test_setup_keeps_capacity_profile_runtime_bounds(tmp_path, fps, depth, chrom
     assert cfg.source_fan_out == "event_loop"
     assert cfg.input_poll_ms == cfg.aux_input_poll_ms == 16
     assert cfg.fps == fps
-    assert cfg.working_format == ("nv12" if depth == 8 else "p010le" if chroma == "420" else "p210le")
+    assert cfg.working_format == {(8, "420"): "nv12", (8, "422"): "nv16", (10, "420"): "p010le", (10, "422"): "p210le"}[depth, chroma]
 
 
 def test_first_resume_keeps_declared_outputs_and_applies_shared_aux_codec(runtime, monkeypatch):
@@ -1699,9 +1767,9 @@ def test_mxl_sources_take_raw_upload_units_up_to_the_profile_limit(tmp_path):
         recipe_for(L4, {**MXL_SHOW, "weights": [105, 0, 0, 0, 36, 30, 0, 17]})
     with pytest.raises(ValueError, match="MXL inputs are not available"):   # no measured limit on the T4
         recipe_for(T4, {**MXL_SHOW, "source_count": 16, "weights": [8, 0, 0, 0, 0, 0, 0, 8]})
-    # Settings saved before MXL sources have seven weights, before NDI sources eight.
-    assert recipe_for(L4, {**MXL_SHOW, "weights": [105, 0, 0, 0, 36, 47, 0]})["setup"]["weights"] == [105, 0, 0, 0, 36, 47, 0, 0, 0]
-    assert recipe_for(L4, {**MXL_SHOW, "weights": [105, 0, 0, 0, 36, 47, 0, 0]})["setup"]["weights"] == [105, 0, 0, 0, 36, 47, 0, 0, 0]
+    # Settings saved before MXL sources have seven weights, before NDI sources eight, before alpha clips nine.
+    assert recipe_for(L4, {**MXL_SHOW, "weights": [105, 0, 0, 0, 36, 47, 0]})["setup"]["weights"] == [105, 0, 0, 0, 36, 47, 0, 0, 0, 0]
+    assert recipe_for(L4, {**MXL_SHOW, "weights": [105, 0, 0, 0, 36, 47, 0, 0]})["setup"]["weights"] == [105, 0, 0, 0, 36, 47, 0, 0, 0, 0]
 
 
 def test_mxl_writers_plan_one_v210_flow_per_mxl_source_with_a_clip():
@@ -1782,6 +1850,7 @@ def test_mxl_writers_start_before_the_mixer_and_stop_after_it(tmp_path, monkeypa
         events.append("writers start")
         flow.mkdir()
         return SimpleNamespace(pid=1, returncode=0, poll=lambda: None, wait=lambda timeout=None: stopped.wait(3))
+    monkeypatch.setattr(demo, "ndi_available", lambda: False)
     monkeypatch.setattr(demo.subprocess, "Popen", launch)
     def killpg(pid, sig):
         if not sig:   # the stop's poll: the group has exited
@@ -1847,6 +1916,7 @@ def test_ndi_senders_report_full_names_that_the_setup_puts_in_the_show_before_th
         events.append("writers start")
         ndi_senders.names_path(config).write_text(json.dumps({"sdr_ndi_000": "HOST.EXAMPLE (avp-sdr_ndi_000)"}))
         return SimpleNamespace(pid=1, returncode=0, poll=lambda: None, wait=lambda timeout=None: stopped.wait(3))
+    monkeypatch.setattr(demo, "mxl_available", lambda: False)
     monkeypatch.setattr(demo.subprocess, "Popen", launch)
     def killpg(pid, sig):
         if not sig:

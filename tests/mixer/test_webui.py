@@ -1469,3 +1469,34 @@ def test_key_tally_poll_is_small_cached_and_invalidated_by_commands(client):
     bridge.take({'command': 'dsk', 'keys': ['logo'], 'on': False, 'fade_seconds': 0})
     assert get()['dsk_sampled_at'] > first['dsk_sampled_at']
     assert bridge.sent[-2:] == ['mixer.dsk_status', 'mixer.ftb_status']
+
+
+def test_a_scene_edit_applies_live_through_setup_and_a_refusal_says_why(client):
+    """POST /api/scene: Setup applies the edit to the running show and keeps it (SetupRuntime.edit_scene);
+    the mixer's reason comes back as a 409; GET /api/scene_options is what the Scene card may offer."""
+    class Setup:
+        calls = []
+        def edit_scene(self, scene, flatten=None, add=None, remove=None):
+            Setup.calls.append((scene, flatten, add, remove))
+            if remove == "x":
+                raise ValueError("'x' is the last item of scene 'a': a scene draws at least one")
+            return {"scene": scene, "edits": {"flatten": True}, "applied": True, "warnings": []}
+        def status(self): return {"phase": "running", "message": "", "revision": 1}
+    bridge = FakeBridge({"mixer.scene_edit_options": '{"scene": "a", "candidates": [], "flatten": {"ok": true}}'})
+    base, _ = client(bridge, setup=Setup())
+
+    def scene(body):
+        request = urllib.request.Request(base + "/api/scene", method="POST", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.load(exc)
+    assert scene({"scene": "a", "flatten": True}) == (200, {"scene": "a", "edits": {"flatten": True}, "applied": True,
+                                                           "warnings": []})
+    assert scene({"scene": "a", "remove": "x"}) == (409, {"error": "'x' is the last item of scene 'a': a scene draws at least one"})
+    assert scene({"scene": "a", "flatten": True, "remove": "x"})[0] == 400
+    assert Setup.calls == [("a", True, None, None), ("a", None, None, "x")]
+    assert get(base, "/api/scene_options?scene=a") == (200, {"scene": "a", "candidates": [], "flatten": {"ok": True}})
+    assert any(line == 'mixer.scene_edit_options {"scene": "a"}' for line in bridge.sent)

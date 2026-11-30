@@ -12,8 +12,8 @@
 # Run from the avplumber repository root:
 #   tools/verify_cuda_fatbin.sh
 #
-# On L4 this validates sm_89 at load time; on T4 it validates sm_75 at load
-# time. The static cuobjdump check validates all requested slices.
+# On L4 this validates sm_89 at load time, on T4 sm_75 and on RTX 50 sm_120.
+# The static cuobjdump check validates all requested slices.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,11 +21,13 @@ cd "${ROOT}"
 
 TARGET="${1:-objs/src/nodes/neural_net/draw/draw_bbox.ptx}"
 ARCHS="${CUDA_FATBIN_ARCHS:-75 80 86 89}"
+PTX_SASS_ARCHS="${CUDA_FATBIN_PTX_SASS_ARCHS-120}"
 
 make "${TARGET}" \
   HAVE_CUDA=1 HAVE_NVCC=1 NEURAL_NET=1 \
   CUDA_MODULE_IMAGE_FORMAT=fatbin \
-  CUDA_FATBIN_ARCHS="${ARCHS}"
+  CUDA_FATBIN_ARCHS="${ARCHS}" \
+  CUDA_FATBIN_PTX_SASS_ARCHS="${PTX_SASS_ARCHS}"
 
 if [[ ! -s "${TARGET}" ]]; then
   echo "verify_cuda_fatbin: ERROR: missing fatbin target ${TARGET}" >&2
@@ -34,14 +36,14 @@ fi
 
 if command -v cuobjdump >/dev/null 2>&1; then
   dump="$(cuobjdump -lelf "${TARGET}" 2>&1 || true)"
-  for arch in ${ARCHS}; do
+  for arch in ${ARCHS} ${PTX_SASS_ARCHS}; do
     if ! grep -q "sm_${arch}" <<<"${dump}"; then
       echo "verify_cuda_fatbin: ERROR: ${TARGET} does not contain sm_${arch}" >&2
       echo "${dump}" >&2
       exit 2
     fi
   done
-  echo "verify_cuda_fatbin: cuobjdump found native slices: ${ARCHS}"
+  echo "verify_cuda_fatbin: cuobjdump found native slices: ${ARCHS} ${PTX_SASS_ARCHS}"
 else
   echo "verify_cuda_fatbin: WARN: cuobjdump not found; static slice inspection skipped" >&2
 fi

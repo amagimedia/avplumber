@@ -1,4 +1,6 @@
 #include "cuda_rect_draw.hpp"
+#include <map>
+#include <mutex>
 #include "cuda_rect_texture.h"
 #include "../../mixer/primitives/compositor_color.hpp"
 #ifdef HAVE_CUDA_RECT_SCALE
@@ -6,17 +8,24 @@
 #endif
 
 extern "C" {
+#include <libavutil/dict.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/time.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <utility>
 #include "cuda_rect_array.hpp"
+#include "cuda_linear_textures.hpp"
 
 namespace avp::mixer {
+
+class RectLinearTextures : public avp::cuda::LinearTextures<checkCu> {};
 
 int checkCu(CUresult err, const char *func) {
     if (err == CUDA_SUCCESS)
@@ -59,10 +68,44 @@ int tableFilter(const LayerSpec &layer) {
 
 } // namespace
 
+/// The kernels' module, loaded once per CUDA context and shared by every CudaRectDraw on it until
+/// the last one goes. Loading it JIT-compiles (or reads back) the PTX under the driver's context
+/// lock, which holds back every launch in the context meanwhile: a compositor created while the
+/// show runs (a scene flattened live) cost the compositors on air several deadlines doing it alone.
+struct CudaRectDraw::SharedModule {
+    CUcontext context = nullptr;
+    CUmodule module = nullptr;
+    ~SharedModule() {
+        if (!module) return;
+        cuCtxPushCurrent(context);
+        AVP_CHECK_CU(cuModuleUnload(module));
+        CUcontext popped;
+        cuCtxPopCurrent(&popped);
+    }
+
+    static std::shared_ptr<SharedModule> get(CUcontext context, const std::string &image) {
+        static std::mutex mutex;
+        static std::map<CUcontext, std::weak_ptr<SharedModule>> loaded;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (auto shared = loaded[context].lock()) return shared;
+        auto shared = std::make_shared<SharedModule>();
+        shared->context = context;
+        if (AVP_CHECK_CU(cuModuleLoadDataEx(&shared->module, image.c_str(), 0, nullptr, nullptr))) {
+            shared->module = nullptr;
+            return nullptr;
+        }
+        loaded[context] = shared;
+        return shared;
+    }
+};
+
 CudaRectDraw::CudaRectDraw(std::shared_ptr<HWAccelDevice> hw, Canvas canvas, int max_layers,
-                           TableCompletion table_completion)
-    : hwaccel_(std::move(hw)), canvas_(canvas), max_layers_(max_layers),
-      table_completion_(table_completion) {}
+                           TableCompletion table_completion, size_t max_viewports)
+    : hwaccel_(std::move(hw)), canvas_(canvas), max_layers_(max_layers), max_viewports_(std::max<size_t>(max_viewports, 1)),
+      table_completion_(table_completion) {
+    if (canvas_.alpha_out && !yuvaCanvasFormat(canvas_.sw_fmt))
+        throw Error("cuda_rect_overlay: an alpha canvas must be nv12, nv16, p010le or p210le");
+}
 
 CudaRectDraw::~CudaRectDraw() { unload(); }
 
@@ -105,7 +148,9 @@ void CudaRectDraw::ensureKernels() {
     if (composite_kernel_) return;
     ensureDevice();
     const std::string image(avpl_rect_scale_ptx, avpl_rect_scale_ptx + avpl_rect_scale_ptx_len);
-    if (AVP_CHECK_CU(cuModuleLoadDataEx(&module_, image.c_str(), 0, nullptr, nullptr)) ||
+    shared_module_ = SharedModule::get(cuda_dev_->cuda_ctx, image);
+    module_ = shared_module_ ? shared_module_->module : nullptr;
+    if (!module_ ||
         AVP_CHECK_CU(cuModuleGetFunction(&composite_kernel_, module_, "composite_planes")) ||
         AVP_CHECK_CU(cuModuleGetFunction(&composite_yuv_kernel_, module_, "composite_planes_yuv")) ||
         AVP_CHECK_CU(cuModuleGetFunction(&composite_packed_kernel_, module_, "composite_planes_packed4")) ||
@@ -115,9 +160,20 @@ void CudaRectDraw::ensureKernels() {
         AVP_CHECK_CU(cuModuleGetFunction(&composite_opacity_array_kernel_, module_, "composite_planes_opacity_array")) ||
         AVP_CHECK_CU(cuModuleGetFunction(&composite_yuv_filter_kernel_, module_, "composite_planes_yuv_filter")) ||
         AVP_CHECK_CU(cuModuleGetFunction(&composite_yuv_array_filter_kernel_, module_, "composite_planes_yuv_array_filter")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_yuv_wide_filter_kernel_, module_, "composite_planes_yuv_wide_filter")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_yuv_unit_filter_kernel_, module_, "composite_planes_yuv_unit_filter")) ||
         AVP_CHECK_CU(cuModuleGetFunction(&composite_filter_kernel_, module_, "composite_planes_filter")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_rgb_filter_kernel_, module_, "composite_planes_rgb_filter")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_linear_light_kernel_, module_, "composite_planes_linear_light")) ||
         AVP_CHECK_CU(cuModuleGetFunction(&composite_yuv_affine_kernel_, module_, "composite_planes_yuv_affine")) ||
-        AVP_CHECK_CU(cuModuleGetFunction(&composite_affine_kernel_, module_, "composite_planes_affine")))
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_affine_kernel_, module_, "composite_planes_affine")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_yuva_kernel_, module_, "composite_planes_yuva")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_yuva_rgb_kernel_, module_, "composite_planes_yuva_rgb")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_yuva_filter_kernel_, module_, "composite_planes_yuva_filter")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_flatten_kernel_, module_, "composite_planes_flatten")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_flatten_chroma_kernel_, module_, "composite_planes_flatten_chroma")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&composite_flatten_lean_kernel_, module_, "composite_planes_flatten_lean")) ||
+        AVP_CHECK_CU(cuModuleGetFunction(&occupancy_kernel_, module_, "alpha_occupancy")))
         throw Error("cuda_rect_overlay: cannot load the composite kernel");
     int shared_limit = 0;
     CUdevice device;
@@ -125,8 +181,7 @@ void CudaRectDraw::ensureKernels() {
         AVP_CHECK_CU(cuDeviceGetAttribute(&shared_limit, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, device)) ||
         max_layers_ <= 0 || (size_t(max_layers_) + 31) / 32 * sizeof(unsigned int) > size_t(shared_limit))
         throw Error("cuda_rect_overlay: max_layers exceeds the kernel's shared memory capacity");
-    // The whole-canvas table, then one table per viewport of drawOver().
-    const size_t bytes = sizeof(AvpRectLayer) * max_layers_ * (1 + kMaxViewports);
+    const size_t bytes = sizeof(AvpRectLayer) * tableEntries();
     if (AVP_CHECK_CU(cuMemHostAlloc((void **)&table_host_, bytes, 0)) ||
         AVP_CHECK_CU(cuMemAlloc(&table_device_, bytes)))
         throw Error("cuda_rect_overlay: cannot allocate the rect table");
@@ -143,14 +198,78 @@ void CudaRectDraw::unload() {
         if (table_done_) { AVP_CHECK_CU(cuEventDestroy(table_done_)); table_done_ = nullptr; }
         table_in_use_ = false;
         array_textures_.reset();
+        linear_textures_.reset();
+        for (auto &buffer : occupancy_buffers_)
+            if (buffer.first) AVP_CHECK_CU(cuMemFree(buffer.first));
+        occupancy_buffers_.clear();
+        occupancy_.clear();
         if (table_device_) { AVP_CHECK_CU(cuMemFree(table_device_)); table_device_ = 0; }
         if (table_host_) { AVP_CHECK_CU(cuMemFreeHost(table_host_)); table_host_ = nullptr; }
-        AVP_CHECK_CU(cuModuleUnload(module_));
+        shared_module_.reset();   // the last one unloads it
         module_ = nullptr;
         composite_kernel_ = composite_yuv_kernel_ = composite_packed_kernel_ = composite_opacity_kernel_ = nullptr;
         composite_array_kernel_ = composite_yuv_array_kernel_ = composite_opacity_array_kernel_ = nullptr;
         composite_yuv_filter_kernel_ = composite_yuv_array_filter_kernel_ = composite_filter_kernel_ = nullptr;
+        composite_yuv_wide_filter_kernel_ = composite_yuv_unit_filter_kernel_ = composite_rgb_filter_kernel_ = nullptr;
+        composite_linear_light_kernel_ = composite_yuva_kernel_ = composite_yuva_rgb_kernel_ = composite_yuva_filter_kernel_ = nullptr;
+        composite_flatten_kernel_ = composite_flatten_chroma_kernel_ = composite_flatten_lean_kernel_ = nullptr;
+        occupancy_kernel_ = nullptr;
     }
+}
+
+CudaRectDraw::AlphaOccupancy CudaRectDraw::occupancy(CUstream stream, size_t buffer, const AVFrame *src) {
+    ensureKernels();
+    if (!src || src->format != AV_PIX_FMT_CUDA || !src->hw_frames_ctx) return {};
+    const AVPixelFormat fmt = ((const AVHWFramesContext *)src->hw_frames_ctx->data)->sw_format;
+    unsigned long long data = 0;
+    int textured = 0, pitch = 0, step = 0, rgb_step, r_off, g_off, b_off;
+    unsigned int mask = 0;
+    YuvaPlanes alpha;
+    if (yuvaPlanes(src, &alpha)) {
+        // An alpha layer is premultiplied over black: where A is 0 its colour is black.
+        data = alpha.a;
+        pitch = alpha.a_pitch;
+        step = sampleBytes(fmt);
+        mask = step == 2 ? 0xFFFFu : 0xFFu;
+    } else if (isPackedRgb8(fmt, rgb_step, r_off, g_off, b_off) && rgb_step == 4 && packedAlphaOffset(fmt) >= 0) {
+        bool premultiplied = false;
+#if LIBAVUTIL_VERSION_MAJOR >= 60
+        premultiplied = src->alpha_mode == AVALPHA_MODE_PREMULTIPLIED;
+#endif
+        // Premultiplied colour is drawn even where alpha is 0 (it adds light): every byte counts.
+        mask = premultiplied ? ~0u : 0xFFu << (8 * packedAlphaOffset(fmt));
+        step = 4;
+        if (const TextureFrameDesc *tex = textureFrameDesc(src)) {
+            data = tex->tex;
+            textured = 1;
+        } else {
+            data = (unsigned long long)(uintptr_t)src->data[0];
+            pitch = src->linesize[0];
+        }
+    } else {
+        return {};
+    }
+    int w = src->width, h = src->height;
+    int stride = (w + AVP_OCC_W - 1) / AVP_OCC_W;
+    const int rows = (h + AVP_OCC_H - 1) / AVP_OCC_H;
+    const size_t bytes = size_t(stride) * rows;
+    if (occupancy_buffers_.size() <= buffer) occupancy_buffers_.resize(buffer + 1, {0, 0});
+    auto &[map, capacity] = occupancy_buffers_[buffer];
+    if (capacity < bytes) {
+        // The stream may still read the old map: wait before freeing it.
+        if (map && (AVP_CHECK_CU(cuStreamSynchronize(stream)) || AVP_CHECK_CU(cuMemFree(map))))
+            throw Error("cuda_rect_overlay: cannot free an occupancy map");
+        map = 0;
+        capacity = 0;
+        if (AVP_CHECK_CU(cuMemAlloc(&map, bytes))) throw Error("cuda_rect_overlay: cannot allocate an occupancy map");
+        capacity = bytes;
+    }
+    waitForProducer(src, stream);
+    unsigned char *out = (unsigned char *)(uintptr_t)map;
+    void *args[] = {&data, &textured, &pitch, &step, &mask, &w, &h, &out, &stride};
+    if (AVP_CHECK_CU(cuLaunchKernel(occupancy_kernel_, stride, rows, 1, AVP_OCC_W, 8, 1, 0, stream, args, nullptr)))
+        throw Error("cuda_rect_overlay: occupancy launch failed");
+    return {map, stride, rows};
 }
 
 void CudaRectDraw::validateSourceColor(const av::VideoFrame &src, bool packed_rgb, const AVFrame *canvas) const {
@@ -206,6 +325,13 @@ void CudaRectDraw::fillTableEntry(const DrawOp &op, const AVFrame *canvas, AvpRe
     const AVPixFmtDescriptor *dd = av_pix_fmt_desc_get(sw_fmt);
     const int dst_bytes = sampleBytes(sw_fmt);
     const int planes = av_pix_fmt_count_planes(sw_fmt);
+    // Whether this layer may take its multisample or area taps from the texture unit, decided here
+    // once (unitTapsAllowed); the textures are asked for only then. `source_hdr`: a YUV source's PQ
+    // or HLG codes, which allow_hdr_depth_reduction can put on an 8-bit canvas.
+    auto unitTaps = [&](bool source_hdr, float shrink_x, float shrink_y, bool linear_light = false) {
+        return avp::mixer::unitTapsAllowed(dd->comp[0].depth, hdrTransferName(canvas_.transfer) || source_hdr, shrink_x,
+                                           shrink_y, linear_light);
+    };
     out = AvpRectLayer{};
     if (L.yuv_lut) {
         if (src_sw_fmt != AV_PIX_FMT_NV12 || sw_fmt != AV_PIX_FMT_NV12)
@@ -226,6 +352,16 @@ void CudaRectDraw::fillTableEntry(const DrawOp &op, const AVFrame *canvas, AvpRe
         const bool blend = L.blend && a_off >= 0;
         out.step = rgb_step; out.r_off = r_off; out.g_off = g_off; out.b_off = b_off; out.a_off = a_off;
         out.mul = blend ? L.opacity : 1.f;
+        // Only YUV canvases get here (isRgbToYuvConvertible), and only composite_planes_rgb_filter
+        // and the affine entry draw a packed layer under a filter other than bilinear: the table's
+        // rgb_filter kind selects the former.
+        out.filter = tableFilter(L);
+        out.filter_param = -L.filter.bicubic_param;
+        // The kernel averages in linear light under the filters made of bilinear taps only (the same
+        // rule as for the filtering textures below); a cubic's overshoot and the exact bilinear path
+        // stay on the stored codes. So does a transformed layer, and every layer of a table that
+        // holds one: the affine entries do not have this code (compositeEntry).
+        out.linear_light = L.filter.linear_light && avp_rect_tap_filter(out.filter);
 #if LIBAVUTIL_VERSION_MAJOR >= 60
         out.premultiplied = src->alpha_mode == AVALPHA_MODE_PREMULTIPLIED;
 #endif
@@ -257,6 +393,29 @@ void CudaRectDraw::fillTableEntry(const DrawOp &op, const AVFrame *canvas, AvpRe
             if (!plane) { out = AvpRectLayer{}; return; }
             setAffine(*plane, 0, op.layer, out);
         }
+        // The texture unit takes the bilinear taps of a multisample or area filter (8-bit tap
+        // weights: cuda_rect_scale.cu, FilteredTexturePlane) where the plain mean of the stored
+        // channels is the filter's result: an opaque layer, or one whose colour is premultiplied.
+        // Straight alpha averages colour weighted by alpha, and the cubics and bilinear draw exact
+        // texels. The shrink is a transformed layer's footprint (the affine entry samples with it), and
+        // a rotated one keeps exact taps (axisAligned); a `linear_light` layer needs the larger shrink
+        // unitTapsAllowed sets for it, for src[1] too.
+        const bool unit_taps = rgb_step == 4 && (!blend || out.premultiplied) && avp_rect_tap_filter(out.filter) &&
+                               (op.transform ? avp::mixer::axisAligned(out.m[0]) &&
+                                                   unitTaps(false, out.footprint[0][0], out.footprint[0][1], out.linear_light)
+                                             : unitTaps(false, float(L.crop_w) / dstw, float(L.crop_h) / dsth,
+                                                        out.linear_light));
+        if (!unit_taps) return;
+        if (texture) {
+            out.src[1] = filteredFrameTexture(src);
+            // Only an opaque layer reads linear_tex: sRGB-decoded premultiplied texels would not give
+            // premultiplied linear light, so keys convert texel by texel.
+            if (out.linear_light && !blend) out.linear_tex = filteredFrameTexture(src, /*linear_light=*/true);
+        } else {
+            // Linear memory (uploads, packed_to_cuda): a texture bound to the frame's buffer.
+            if (!linear_textures_) linear_textures_ = std::make_unique<RectLinearTextures>();
+            out.src[1] = linear_textures_->get((CUdeviceptr)out.src[0], src->width, src->height, src->linesize[0]);
+        }
         return;
     }
 
@@ -271,22 +430,44 @@ void CudaRectDraw::fillTableEntry(const DrawOp &op, const AVFrame *canvas, AvpRe
         if (const char *hdr = hdrOnEightBitCanvas(src->color_trc, sw_fmt))
             throw Error(hdrOnEightBitError("cuda_rect_overlay", hdr));
     const AVPixelFormat geometry_fmt = promote || demote ? src_sw_fmt : sw_fmt;
+    // Chosen here, once per layer; the kernel only follows the table. Packed canvases have no
+    // filter entry and stay bilinear.
+    out.filter = planes > 1 ? tableFilter(L) : AVP_RECT_FILTER_BILINEAR;
+    out.filter_param = -L.filter.bicubic_param;
     const std::array<CUtexObject, 2> *textures = nullptr;
     if (array) {
         if (!array_textures_) array_textures_ = std::make_unique<RectArrayTextures>();
         textures = &array_textures_->get(src, cuda_dev_->cuda_ctx);
+        // The texture unit takes the bilinear taps of a decoder surface's 8-sample or area filter
+        // too (8-bit tap weights: cuda_rect_scale.cu, FilteredTexturePlane). It cannot pass codes
+        // through a table before blending them, and the affine entries draw exact texels. Not under
+        // 4 samples: the lean array entry those tables take has no texture path (kFilters 1). And
+        // only where unitTapsAllowed lets the unit's weights near the exact taps.
+        if ((out.filter == AVP_RECT_FILTER_MULTISAMPLE8 || out.filter == AVP_RECT_FILTER_AREA) && !out.yuv_lut &&
+            !op.transform && unitTaps(hdrTransferName(src->color_trc), float(L.crop_w) / dstw, float(L.crop_h) / dsth)) {
+            const auto &filtered = array_textures_->filtered(src, cuda_dev_->cuda_ctx);
+            std::copy(filtered.begin(), filtered.end(), out.yuv_filtered);
+        }
     }
     out.kind = demote ? AVP_RECT_KIND_DEMOTE : promote ? AVP_RECT_KIND_PROMOTE : AVP_RECT_KIND_YUV;
+    // An alpha layer blends through its own planes, weighted by the layer's opacity. Not blended,
+    // it is its colour planes, the fill over black: a YUV layer. fillTable() left out the ones this
+    // canvas cannot blend (alphaLayerProblem), so the format is the canvas's here.
+    YuvaPlanes alpha;
+    const bool alpha_layer = L.blend && yuvaPlanes(src, &alpha);
+    if (alpha_layer) {
+        out.kind = AVP_RECT_KIND_YUVA;
+        out.alpha_src[0] = alpha.a; out.alpha_src[1] = alpha.ac;
+        out.alpha_pitch[0] = alpha.a_pitch; out.alpha_pitch[1] = alpha.ac_pitch;
+    }
     out.yuv_texture = array;
     out.src_bytes = sampleBytes(geometry_fmt);
     out.src_shift = storageShift(geometry_fmt);
     const AVPixFmtDescriptor *sd = av_pix_fmt_desc_get(geometry_fmt);
     // 2^(canvas depth - source depth): 4 for NV12 on P010, 0.25 for P010 on NV12.
-    out.mul = promote || demote ? std::ldexp(1.f, dd->comp[0].depth - sd->comp[0].depth) : 1.f;
-    // Chosen here, once per layer; the kernel only follows the table. Packed canvases have no
-    // filter entry and stay bilinear.
-    out.filter = planes > 1 ? tableFilter(L) : AVP_RECT_FILTER_BILINEAR;
-    out.filter_param = -L.filter.bicubic_param;
+    if (alpha_layer && (array || out.yuv_filtered[0] || out.yuv_filtered[1]))
+        throw Error("cuda_rect_overlay: an alpha layer must be in linear memory");
+    out.mul = alpha_layer ? L.opacity : promote || demote ? std::ldexp(1.f, dd->comp[0].depth - sd->comp[0].depth) : 1.f;
     for (int p = 0; p < planes; ++p) {
         if (!array && !src->data[p])
             throw Error("cuda_rect_overlay: source frame lacks plane " + std::to_string(p));
@@ -322,6 +503,13 @@ std::string CudaRectDraw::sourceProblem(const DrawOp &op, const AvpRectLayer &en
     const AVFrame *src = op.src->raw();
     const bool packed = entry.kind >= AVP_RECT_KIND_RGB;
     const bool textures = entry.kind == AVP_RECT_KIND_RGB_TEX || entry.kind == AVP_RECT_KIND_RGBA_TEX || entry.yuv_texture;
+    // A packed layer has one plane. The texture in src[1] that filters the same pixels is not asked
+    // about, as every call here queues behind the driver: its importer makes and destroys it
+    // together with src[0]'s (cuda_rect_texture.h), so it is live whenever that one is. That holds
+    // while the frame's buffer pins the importer's entry, as it does for every frame the importer
+    // emits; a descriptor copied onto a frame without that buffer is as unsafe for src[0], whose
+    // freed handle the driver may have given to another texture by the time it is asked. Over
+    // linear memory, linear_textures_ has just matched it to the plane's allocation.
     const int planes = packed ? 1 : av_pix_fmt_count_planes(canvas_.sw_fmt);
     const AVPixFmtDescriptor *sd = av_pix_fmt_desc_get(frameSwFormat(*op.src));
     std::ostringstream why;
@@ -362,7 +550,79 @@ std::string CudaRectDraw::sourceProblem(const DrawOp &op, const AvpRectLayer &en
             return why.str();
         }
     }
+    for (int p = 0; entry.kind == AVP_RECT_KIND_YUVA && p < 2; ++p) {
+        CUdeviceptr base = 0;
+        size_t size = 0;
+        const int shift = p && sd ? sd->log2_chroma_h : 0;
+        const int rows = (src->height + (1 << shift) - 1) >> shift;
+        const unsigned long long last_row = entry.alpha_src[p] + (unsigned long long)std::max(rows - 1, 0) * entry.alpha_pitch[p];
+        if (cuMemGetAddressRange(&base, &size, (CUdeviceptr)entry.alpha_src[p]) != CUDA_SUCCESS ||
+            last_row >= (unsigned long long)base + size) {
+            why << "alpha plane " << p << " (0x" << std::hex << entry.alpha_src[p] << ") is not within a live device allocation";
+            return why.str();
+        }
+    }
     return {};
+}
+
+// Why a blended alpha layer (yuva_frame.hpp) cannot be drawn here, empty when it can or `op` is not
+// one. yuvaPlanes() names the layout, not who can draw it: the kernel blends an alpha layer only
+// onto a canvas of its own semiplanar format. Left to the rest of fillTableEntry, a frame tagged
+// premultiplied that lost its alpha planes (a copy through av_frame_make_writable, a filter) or one
+// on another canvas would draw as an opaque box over the picture, or throw and cost the tick.
+std::string CudaRectDraw::alphaLayerProblem(const DrawOp &op) const {
+    const AVFrame *src = op.src->raw();
+    if (!op.layer.blend || src->format != AV_PIX_FMT_CUDA || src->alpha_mode != AVALPHA_MODE_PREMULTIPLIED) return {};
+    const AVPixelFormat format = frameSwFormat(*op.src);
+    if (!yuvaCanvasFormat(format)) return {};   // premultiplied packed RGBA: the packed layers' own path
+    const std::string name = av_get_pix_fmt_name(format);
+    if (!yuvaPlanes(src)) return "alpha layer " + name + " lost its alpha planes";
+    if (format != canvas_.sw_fmt)
+        return "alpha layer " + name + " cannot be drawn on a " + av_get_pix_fmt_name(canvas_.sw_fmt) + " canvas";
+    return {};
+}
+
+bool CudaRectDraw::splitAlphaLayers(const std::vector<DrawOp> &ops, std::vector<DrawOp> &split) const {
+    const AVPixFmtDescriptor *cd = av_pix_fmt_desc_get(canvas_.sw_fmt);
+    if (av_pix_fmt_count_planes(canvas_.sw_fmt) != 2) return false;
+    const int step_x = 1 << cd->log2_chroma_w, step_y = 1 << cd->log2_chroma_h;
+    std::vector<RectViewport> rects;
+    bool any = false;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const DrawOp &op = ops[i];
+        const LayerSpec &L = op.layer;
+        const AVDictionaryEntry *listed = nullptr;
+        // Only a copy: every sample of a 1:1 bilinear draw is its source sample, so a part of the
+        // layer drawn alone equals that part of the whole. A scaled layer's taps reach across a
+        // cut, and a transformed one has no rect to cut. Chroma needs both ends on its grid.
+        const bool copy = op.src && op.src->raw() && L.blend && !op.transform && !L.yuv_lut &&
+                          (L.dst_w == 0 || (L.dst_w == L.crop_w && L.dst_h == L.crop_h)) &&
+                          tableFilter(L) == AVP_RECT_FILTER_BILINEAR &&
+                          L.crop_x % step_x == 0 && L.dst_x % step_x == 0 && L.crop_y % step_y == 0 && L.dst_y % step_y == 0 &&
+                          frameSwFormat(*op.src) == canvas_.sw_fmt && yuvaPlanes(op.src->raw()) &&
+                          (listed = av_dict_get(op.src->raw()->metadata, kAlphaRectsKey, nullptr, 0)) &&
+                          parseViewports(listed->value, rects);
+        if (!copy) {
+            if (any) split.push_back(op);
+            continue;
+        }
+        if (!std::exchange(any, true)) split.assign(ops.begin(), ops.begin() + i);
+        for (const RectViewport &r : rects) {
+            // The rectangle within the layer's crop, on the chroma grid (a producer's are already).
+            const int x0 = std::max(r.x / step_x * step_x, L.crop_x), y0 = std::max(r.y / step_y * step_y, L.crop_y);
+            const int x1 = std::min(r.x + r.w, L.crop_x + L.crop_w), y1 = std::min(r.y + r.h, L.crop_y + L.crop_h);
+            if (x1 <= x0 || y1 <= y0) continue;
+            DrawOp part = op;
+            part.layer.dst_x = L.dst_x + (x0 - L.crop_x);
+            part.layer.dst_y = L.dst_y + (y0 - L.crop_y);
+            part.layer.crop_x = x0; part.layer.crop_y = y0;
+            part.layer.crop_w = x1 - x0; part.layer.crop_h = y1 - y0;
+            part.layer.dst_w = part.layer.dst_h = 0;   // the crop's size, as given
+            split.push_back(std::move(part));
+        }
+    }
+    // A node sized for exactly its layers (max_layers) draws the layer whole rather than fail.
+    return any && split.size() <= size_t(max_layers_);
 }
 
 void CudaRectDraw::waitForProducer(const AVFrame *src, CUstream stream) {
@@ -420,16 +680,28 @@ void CudaRectDraw::synchronize(CUstream stream) {
     if (table_stream_ == stream) table_in_use_ = false;
 }
 
-int CudaRectDraw::fillTable(CUstream stream, const std::vector<DrawOp> &ops, const AVFrame *canvas, TableKinds &kinds) {
+int CudaRectDraw::fillTable(CUstream stream, const std::vector<DrawOp> &ops, const AVFrame *canvas, TableKinds &kinds,
+                            std::vector<size_t> *drawn) {
     waitForTable();
     waited_streams_.clear();
     if (array_textures_) array_textures_->begin();
+    if (linear_textures_) linear_textures_->begin();
     int n = 0;
     for (const DrawOp &op : ops) {
         if (!op.src || !op.src->raw()) continue;
         if (n >= max_layers_)
             throw Error("cuda_rect_overlay: more than " + std::to_string(max_layers_) + " layers in one frame");
         AvpRectLayer &entry = table_host_[n];
+        if (const std::string problem = alphaLayerProblem(op); !problem.empty()) {
+            ++alpha_skipped_;
+            const int64_t now = av_gettime_relative();
+            if (now - alpha_skip_logged_us_ >= 1000000) {   // one line a second
+                alpha_skip_logged_us_ = now;
+                logstream << "cuda_rect_overlay: layer " << (&op - ops.data()) << ": " << problem << "; layer not drawn ("
+                          << alpha_skipped_ << " so far)";
+            }
+            continue;
+        }
         waitForProducer(op.src->raw(), stream);
         fillTableEntry(op, canvas, entry);
         const std::string problem = sourceProblem(op, entry);
@@ -441,25 +713,39 @@ int CudaRectDraw::fillTable(CUstream stream, const std::vector<DrawOp> &ops, con
                           << bad_sources_ << " so far)";
             continue;
         }
+        if (!entry.affine && (entry.kind == AVP_RECT_KIND_RGBA || entry.kind == AVP_RECT_KIND_RGBA_TEX ||
+                              entry.kind == AVP_RECT_KIND_YUVA))
+            for (const auto &[frame, occ] : occupancy_)
+                if (frame == op.src->raw()) {
+                    entry.occ = occ.map;
+                    entry.occ_stride = occ.stride;
+                    entry.occ_rows = occ.rows;
+                    break;
+                }
         kinds.array = kinds.array || entry.yuv_texture;
         kinds.affine = kinds.affine || entry.affine;
+        kinds.linear_light = kinds.linear_light || entry.linear_light;
+        const bool alpha_layer = entry.kind == AVP_RECT_KIND_YUVA;
+        kinds.yuva = kinds.yuva || alpha_layer;
         kinds.rgb = kinds.rgb || entry.kind >= AVP_RECT_KIND_RGB;
+        kinds.rgb_filter = kinds.rgb_filter || (entry.kind >= AVP_RECT_KIND_RGB && entry.filter != AVP_RECT_FILTER_BILINEAR);
         const bool fades = entry.kind >= AVP_RECT_KIND_RGB && entry.mul < 1.f;   // only a blended RGBA mul is below 1
         kinds.fade = kinds.fade || fades;
         // Not an error: a key without alpha (or on a packed canvas) still cuts cleanly.
-        if (op.layer.opacity < 1.f && !fades && !entry.affine && !std::exchange(opacity_warned_, true))
-            logstream << "cuda_rect_overlay: a faded layer is not a blended RGBA source; drawing it opaque";
+        if (op.layer.opacity < 1.f && !fades && !entry.affine && !alpha_layer && !std::exchange(opacity_warned_, true))
+            logstream << "cuda_rect_overlay: a faded layer is neither a blended RGBA source nor an alpha layer; drawing it opaque";
         // A demoted layer needs the filter entries' code limit whatever its filter.
         kinds.filter = kinds.filter || entry.yuv_lut || entry.filter != AVP_RECT_FILTER_BILINEAR || entry.kind == AVP_RECT_KIND_DEMOTE;
-        // The 4x4 cubic, the 8 samples and the area are compiled into the full filter entry only.
+        // The 4x4 cubic, the 8 samples and the area are left out of the two lean filter entries.
         kinds.wide = kinds.wide || entry.filter == AVP_RECT_FILTER_BICUBIC || entry.filter == AVP_RECT_FILTER_MULTISAMPLE8 ||
                      entry.filter == AVP_RECT_FILTER_AREA;
+        kinds.unit_taps = kinds.unit_taps || entry.yuv_filtered[0] || entry.yuv_filtered[1];
         // Not an error either; `auto` is not named here, it simply finds nothing to choose.
         const ScaleFilter asked = op.layer.filter.mode;
         if ((asked == ScaleFilter::Bicubic || asked == ScaleFilter::Multisample || asked == ScaleFilter::Area) &&
             entry.filter == AVP_RECT_FILTER_BILINEAR && !std::exchange(filter_warned_, true))
-            logstream << "cuda_rect_overlay: a layer's filter applies to YUV sources on YUV canvases only; "
-                         "drawing it bilinear";
+            logstream << "cuda_rect_overlay: a layer's filter applies on YUV canvases only; drawing it bilinear";
+        if (drawn) drawn->push_back(size_t(&op - ops.data()));
         ++n;
     }
     if (array_textures_)
@@ -504,7 +790,8 @@ void CudaRectDraw::launch(CUstream stream, const TableKinds &kinds, CUdeviceptr 
     // A table without a transformed, filtered or demoted layer takes the entries it always took.
     using Entry = avp::mixer::CompositeEntry;
     CUfunction kernel = nullptr;
-    switch (avp::mixer::compositeEntry(kinds, planes)) {
+    const Entry entry = avp::mixer::compositeEntry(kinds, planes);
+    switch (entry) {
     case Entry::Packed4: kernel = composite_packed_kernel_; break;
     case Entry::Yuv: kernel = composite_yuv_kernel_; break;
     case Entry::YuvArray: kernel = composite_yuv_array_kernel_; break;
@@ -514,23 +801,45 @@ void CudaRectDraw::launch(CUstream stream, const TableKinds &kinds, CUdeviceptr 
     case Entry::OpacityArray: kernel = composite_opacity_array_kernel_; break;
     case Entry::YuvFilter: kernel = composite_yuv_filter_kernel_; break;
     case Entry::YuvArrayFilter: kernel = composite_yuv_array_filter_kernel_; break;
+    case Entry::YuvWideFilter: kernel = composite_yuv_wide_filter_kernel_; break;
+    case Entry::YuvUnitFilter: kernel = composite_yuv_unit_filter_kernel_; break;
     case Entry::Filter: kernel = composite_filter_kernel_; break;
+    case Entry::RgbFilter: kernel = composite_rgb_filter_kernel_; break;
+    case Entry::LinearLight: kernel = composite_linear_light_kernel_; break;
     case Entry::YuvAffine: kernel = composite_yuv_affine_kernel_; break;
     case Entry::Affine: kernel = composite_affine_kernel_; break;
+    case Entry::Yuva: kernel = composite_yuva_kernel_; break;
+    case Entry::YuvaRgb: kernel = composite_yuva_rgb_kernel_; break;
+    case Entry::YuvaFilter: kernel = composite_yuva_filter_kernel_; break;
+    case Entry::Flatten: kernel = composite_flatten_kernel_; break;
+    case Entry::FlattenLean: kernel = composite_flatten_lean_kernel_; break;
     }
-    // 128x8 luma tiles per block; gridDim.z spans the planes.
-    if (AVP_CHECK_CU(cuLaunchKernel(kernel,
-                                    (canvas_w + 32 * AVP_RECT_PX - 1) / (32 * AVP_RECT_PX), (canvas_h + 7) / 8,
-                                    planes, 32, 8, 1, (unsigned(n) + 31) / 32 * sizeof(unsigned int), stream, args, nullptr)))
-        throw Error("cuda_rect_overlay: composite launch failed");
+    // 128x8 luma tiles per block; gridDim.z spans the planes, except for the entries whose rows
+    // interleave them (cuda_rect_table.h), and for the flatten pair, one kernel per plane.
+    const bool interleaved = avp::mixer::interleavedGrid(entry), per_plane = avp::mixer::perPlaneGrid(entry);
+    for (CUfunction function : {kernel, per_plane ? composite_flatten_chroma_kernel_ : nullptr}) {
+        if (function && AVP_CHECK_CU(cuLaunchKernel(function,
+                                                 (canvas_w + 32 * AVP_RECT_PX - 1) / (32 * AVP_RECT_PX),
+                                                 interleaved ? avp_rect_interleaved_rows(canvas_h, sub_y) : (canvas_h + 7) / 8,
+                                                 interleaved || per_plane ? 1 : planes, 32, 8, 1,
+                                                 (unsigned(n) + 31) / 32 * sizeof(unsigned int), stream, args, nullptr)))
+            throw Error("cuda_rect_overlay: composite launch failed");
+    }
 }
 
-void CudaRectDraw::draw(CUstream stream, const std::vector<DrawOp> &ops, AVFrame *canvas, const AVFrame *color_src) {
+void CudaRectDraw::draw(CUstream stream, const std::vector<DrawOp> &whole_ops, AVFrame *canvas, const AVFrame *color_src) {
     ensureKernels();
+    if (canvas_.alpha_out) throw Error("cuda_rect_overlay: an alpha canvas is drawn by drawFlatten()");
+    std::vector<DrawOp> split;
+    const std::vector<DrawOp> &ops = splitAlphaLayers(whole_ops, split) ? split : whole_ops;
     TableKinds kinds;
     const int n = fillTable(stream, ops, canvas, kinds);
     if (n > 0) {
-        if (AVP_CHECK_CU(cuMemcpyHtoDAsync(table_device_, table_host_, sizeof(AvpRectLayer) * n, stream)))
+        // The slot after the layers, empty: the one entry that reads it (an alpha layer under a
+        // filter or transformed) then draws an ordinary canvas. Tables without an alpha layer are
+        // uploaded as they always were.
+        table_host_[n] = AvpRectLayer{};
+        if (AVP_CHECK_CU(cuMemcpyHtoDAsync(table_device_, table_host_, sizeof(AvpRectLayer) * (size_t(n) + kinds.yuva), stream)))
             throw Error("cuda_rect_overlay: rect table upload failed");
         tableQueued(stream);
     }
@@ -550,11 +859,14 @@ bool CudaRectDraw::baseCoversCanvas(const DrawOp &op, const AVFrame *base) const
            tableFilter(L) == AVP_RECT_FILTER_BILINEAR;
 }
 
-bool CudaRectDraw::drawOver(CUstream stream, const std::vector<DrawOp> &ops, AVFrame *canvas, const AVFrame *color_src,
+bool CudaRectDraw::drawOver(CUstream stream, const std::vector<DrawOp> &whole_ops, AVFrame *canvas, const AVFrame *color_src,
                             const AVFrame *base) {
     const AVPixelFormat sw_fmt = canvas_.sw_fmt;
     const int planes = av_pix_fmt_count_planes(sw_fmt);
-    if (planes != 2 || !base || !base->data[0] || !base->data[1]) return false;
+    if (planes != 2 || canvas_.alpha_out || !base || !base->data[0] || !base->data[1]) return false;
+    // A key that is a flattened scene covers what its graphics cover, not its whole frame.
+    std::vector<DrawOp> split;
+    const std::vector<DrawOp> &ops = splitAlphaLayers(whole_ops, split) ? split : whole_ops;
     // A transformed layer's viewport would need its map shifted (viewportLayer): one launch instead.
     if (std::any_of(ops.begin(), ops.end(), [](const DrawOp &op) { return op.src && op.transform; })) return false;
     // The base is the bottom layer and is an exact copy of its frame: the same format, the whole
@@ -577,9 +889,8 @@ bool CudaRectDraw::drawOver(CUstream stream, const std::vector<DrawOp> &ops, AVF
     mergeViewports(views);
     long long covered = 0;
     for (const RectViewport &view : views) covered += (long long)view.w * view.h;
-    // Past this the copy and the extra launches cost what one launch over the canvas does.
-    if (views.size() > kMaxViewports || covered * 100 > (long long)kMaxViewportPercent * canvas_.width * canvas_.height)
-        return false;
+    // Past this the copy costs what one launch over the canvas does.
+    if (covered * 100 > (long long)kMaxViewportPercent * canvas_.width * canvas_.height) return false;
 
     ensureKernels();
     TableKinds kinds;
@@ -587,6 +898,11 @@ bool CudaRectDraw::drawOver(CUstream stream, const std::vector<DrawOp> &ops, AVF
     const int n = fillTable(stream, ops, canvas, kinds);   // also orders this stream after every producer
     // A layer left out may be the base this path copies from: draw the whole canvas instead.
     if (bad_sources_ != bad_before) return false;
+    // A table with an alpha layer is drawn by entries that can leave the tiles only the base
+    // reaches (AvpRectAlphaOut::keep): one launch over the copy, however many rectangles. The
+    // others take a launch per rectangle, and past a few of them one launch over the canvas.
+    const bool one_launch = kinds.yuva;
+    if (!one_launch && views.size() > max_viewports_) return false;
     const AVPixFmtDescriptor *cd = av_pix_fmt_desc_get(sw_fmt);
     const int sub_x = cd->log2_chroma_w, sub_y = cd->log2_chroma_h;
     for (int p = 0; p < planes; ++p) {
@@ -603,24 +919,156 @@ bool CudaRectDraw::drawOver(CUstream stream, const std::vector<DrawOp> &ops, AVF
         if (AVP_CHECK_CU(cuMemcpy2DAsync(&copy, stream)))
             throw Error("cuda_rect_overlay: cannot copy the base frame");
     }
-    for (size_t v = 0; v < views.size(); ++v) {
-        AvpRectLayer *host = table_host_ + size_t(max_layers_) * (v + 1);
-        const CUdeviceptr device = table_device_ + sizeof(AvpRectLayer) * size_t(max_layers_) * (v + 1);
-        for (int i = 0; i < n; ++i) host[i] = viewportLayer(table_host_[i], views[v], sub_x, sub_y);
-        if (AVP_CHECK_CU(cuMemcpyHtoDAsync(device, host, sizeof(AvpRectLayer) * n, stream)))
+    if (one_launch) {
+        AvpRectAlphaOut slot{};
+        slot.keep = 2;   // layer 0 is the base, which the copy above put on the canvas
+        table_host_[n] = AvpRectLayer{};
+        std::memcpy(&table_host_[n], &slot, sizeof(slot));
+        uploadAndLaunch(stream, kinds, 0, n, canvas, color_src, {0, 0, canvas_.width, canvas_.height});
+    }
+    for (size_t v = 0; !one_launch && v < views.size(); ++v) {
+        AvpRectLayer *host = table_host_ + tableStride() * (v + 1);
+        const CUdeviceptr device = table_device_ + sizeof(AvpRectLayer) * tableStride() * (v + 1);
+        // Only the layers that reach this rectangle: with many keys, each viewport's table stays
+        // as small as what it draws (the kernel would cull the others per tile anyway).
+        const RectViewport &view = views[v];
+        int m = 0;
+        for (int i = 0; i < n; ++i) {
+            const AvpRectLayer &L = table_host_[i];
+            if (L.dx[0] < view.x + view.w && view.x < L.dx[0] + L.dw[0] && L.dy[0] < view.y + view.h && view.y < L.dy[0] + L.dh[0])
+                host[m++] = viewportLayer(L, view, sub_x, sub_y);
+        }
+        host[m] = AvpRectLayer{};   // as in draw()
+        if (AVP_CHECK_CU(cuMemcpyHtoDAsync(device, host, sizeof(AvpRectLayer) * (size_t(m) + kinds.yuva), stream)))
             throw Error("cuda_rect_overlay: rect table upload failed");
         tableQueued(stream);
-        launch(stream, kinds, device, n, canvas, color_src, views[v]);
+        launch(stream, kinds, device, m, canvas, color_src, view);
         tableQueued(stream);
     }
     if (views != over_views_) {
         over_views_ = views;
         std::ostringstream text;
         for (const RectViewport &view : views) text << " " << view.w << "x" << view.h << "+" << view.x << "+" << view.y;
-        logstream << "cuda_rect_overlay: drawing over the base in " << views.size() << " rectangle(s), "
+        logstream << "cuda_rect_overlay: drawing over the base in " << views.size() << " rectangle(s)"
+                  << (one_launch ? " by one launch, " : ", ")
                   << covered * 100 / ((long long)canvas_.width * canvas_.height) << " % of the canvas:" << text.str();
     }
     return true;
+}
+
+// One launch whose table carries the slot after its layers (AvpRectAlphaOut): the `n` entries
+// staged at entry `first` and that slot, then the launch over `view`.
+void CudaRectDraw::uploadAndLaunch(CUstream stream, const TableKinds &kinds, size_t first, int n, AVFrame *canvas,
+                                   const AVFrame *color_src, const RectViewport &view) {
+    const CUdeviceptr device = table_device_ + sizeof(AvpRectLayer) * first;
+    if (AVP_CHECK_CU(cuMemcpyHtoDAsync(device, table_host_ + first, sizeof(AvpRectLayer) * (size_t(n) + 1), stream)))
+        throw Error("cuda_rect_overlay: rect table upload failed");
+    tableQueued(stream);
+    launch(stream, kinds, device, n, canvas, color_src, view);
+    tableQueued(stream);
+}
+
+std::vector<RectViewport> CudaRectDraw::drawFlatten(CUstream stream, const std::vector<DrawOp> &whole_ops, AVFrame *canvas,
+                                                    const AVFrame *color_src, std::vector<RectViewport> &held) {
+    YuvaPlanes alpha;
+    if (!canvas_.alpha_out || !yuvaPlanes(canvas, &alpha))
+        throw Error("cuda_rect_overlay: drawFlatten() needs an alpha canvas and a frame with alpha planes");
+    ensureKernels();
+    // A nested alpha layer placed 1:1 is cut to its rectangles here too, so these cover less.
+    std::vector<DrawOp> split;
+    const std::vector<DrawOp> &ops = splitAlphaLayers(whole_ops, split) ? split : whole_ops;
+    const RectViewport whole{0, 0, canvas_.width, canvas_.height};
+    // A blended member that spans half the canvas or more (a full-frame clip or page that shows a
+    // lower third) is culled by the occupancy of its alpha, reduced here on every draw; a tick whose
+    // members stand is not drawn at all. A smaller member gains less than its reduction and the
+    // writing of every tile below cost.
+    std::vector<std::pair<const AVFrame *, AlphaOccupancy>> culling;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const DrawOp &op = ops[i];
+        const LayerSpec &L = op.layer;
+        const AVFrame *src = op.src ? op.src->raw() : nullptr;
+        const int64_t w = L.dst_w > 0 ? L.dst_w : L.crop_w, h = L.dst_w > 0 ? L.dst_h : L.crop_h;
+        if (!src || !L.blend || op.transform || 2 * w * h < int64_t(canvas_.width) * canvas_.height ||
+            std::any_of(culling.begin(), culling.end(), [&](const auto &held_map) { return held_map.first == src; }))
+            continue;
+        if (const AlphaOccupancy occ = occupancy(stream, i, src); occ.map) culling.emplace_back(src, occ);
+    }
+    TableKinds kinds;
+    kinds.alpha_out = true;
+    std::vector<size_t> drawn;
+    std::swap(occupancy_, culling);
+    int n = 0;
+    try {
+        n = fillTable(stream, ops, canvas, kinds, &drawn);
+    } catch (...) {
+        std::swap(occupancy_, culling);
+        throw;
+    }
+    std::swap(occupancy_, culling);
+    // Where each layer the table holds may write: outside these the buffer is clear once this draw
+    // is done. Only those: a layer fillTable left out (a frame it cannot draw) writes nothing, so its
+    // place must be cleared like any other this draw leaves, or the pool buffer's older picture
+    // would show there.
+    std::vector<RectViewport> rects;
+    for (size_t index : drawn) {
+        const LayerSpec &L = ops[index].layer;   // a transformed layer's dst is its bounds (resolveDrawOps)
+        const bool sized = L.dst_w > 0;
+        const RectViewport view = alignViewport(L.dst_x, L.dst_y, sized ? L.dst_w : L.crop_w, sized ? L.dst_h : L.crop_h,
+                                                canvas_.width, canvas_.height);
+        if (!view.empty()) rects.push_back(view);
+    }
+    // A tile whose layers the occupancy culled counts as not reached, and would keep what the
+    // buffer's last use left there, which the clearing below takes for redrawn: a draw with culled
+    // members writes every tile instead.
+    bool culled = false;
+    for (int i = 0; i < n; ++i) culled = culled || table_host_[i].occ;
+    const AVPixFmtDescriptor *cd = av_pix_fmt_desc_get(canvas_.sw_fmt);
+    const int sub_x = cd->log2_chroma_w, sub_y = cd->log2_chroma_h, bytes = sampleBytes(canvas_.sw_fmt);
+    // Where the flatten entry writes A and Ac for a launch over `view`: at its origin, like the colour planes.
+    const auto alphaSlot = [&](AvpRectLayer &slot, const RectViewport &view, int keep) {
+        AvpRectAlphaOut out{};
+        out.dst[0] = alpha.a + (unsigned long long)view.y * alpha.a_pitch + (unsigned long long)view.x * bytes;
+        out.dst[1] = alpha.ac + (unsigned long long)(view.y >> sub_y) * alpha.ac_pitch + (unsigned long long)(view.x >> sub_x) * bytes;
+        out.pitch[0] = alpha.a_pitch;
+        out.pitch[1] = alpha.ac_pitch;
+        out.keep = keep;
+        slot = AvpRectLayer{};
+        std::memcpy(&slot, &out, sizeof(out));
+    };
+    // What this buffer still shows from its last use where no layer writes now. A layer's tiles
+    // are written whole, so what one of this draw's rectangles holds needs no clearing.
+    std::vector<RectViewport> stale;
+    for (const RectViewport &old : held) {
+        const bool redrawn = std::any_of(rects.begin(), rects.end(), [&](const RectViewport &v) {
+            return v.x <= old.x && v.y <= old.y && v.x + v.w >= old.x + old.w && v.y + v.h >= old.y + old.h;
+        });
+        if (!redrawn && !old.empty()) stale.push_back(old);
+    }
+    // One launch over the canvas draws every layer; the tiles no layer reaches it leaves, clear as
+    // they are (AvpRectAlphaOut::keep). A launch per rectangle cost more: the device runs them
+    // one after another, each as long as its slowest tile (doc/mixer.md). With more
+    // to clear than a few rectangles, or with culled members, the one launch writes every tile instead.
+    const bool write_all = culled || stale.size() > max_viewports_;
+    if (write_all) stale.clear();
+    const size_t clear_slots = tableStride() * (1 + max_viewports_);
+    // Every table is staged before the first upload is queued: an upload reads the staging when the
+    // stream reaches it. A launch without layers leaves black and alpha 0: the clear, by the lean entry.
+    for (size_t c = 0; c < stale.size(); ++c) alphaSlot(table_host_[clear_slots + c], stale[c], 0);
+    alphaSlot(table_host_[n], whole, write_all ? 0 : 1);
+    TableKinds clearing;
+    clearing.alpha_out = true;
+    for (size_t c = 0; c < stale.size(); ++c) uploadAndLaunch(stream, clearing, clear_slots + c, 0, canvas, color_src, stale[c]);
+    if (n > 0 || write_all) uploadAndLaunch(stream, kinds, 0, n, canvas, color_src, whole);
+    // The buffer's rectangles stay one per layer: merged, a layer that moved inside the merged
+    // box would leave its old place undrawn and uncleared.
+    held = rects.size() > kMaxHeldRects ? std::vector<RectViewport>{whole} : rects;
+    // What consumers are told (kAlphaRectsKey) must not overlap, and few rectangles keep their tables small.
+    mergeViewports(rects);
+    long long covered = 0;
+    for (const RectViewport &view : rects) covered += (long long)view.w * view.h;
+    if (rects.size() > max_viewports_ || covered * 100 > (long long)kMaxViewportPercent * canvas_.width * canvas_.height)
+        rects = {whole};
+    return rects;
 }
 
 }

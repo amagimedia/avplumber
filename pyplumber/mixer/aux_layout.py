@@ -3,9 +3,9 @@
 mixer_pvw_follow node sets for them. Code finds cells by role, never by position or count."""
 from __future__ import annotations
 
-from .config import ConfigError, scene_layers
+from .config import ConfigError, layer_filter, scene_layers
 from .control import source_mask_param
-from . import thumbnail
+from . import scene_refs, thumbnail
 
 PRESETS = ("pgm_pvw_grid", "source_pages")
 ROLES = {"pvw": (), "pgm": (), "slot": ("slot",), "source": ("source",)}   # role: its keys besides the rect
@@ -81,14 +81,18 @@ def parse_layout(cfg, spec):
     preset = spec.get("preset") if isinstance(spec, dict) else None
     if preset == "pgm_pvw_grid" and set(spec) == {"preset"}:
         return {"preset": preset}
-    if preset == thumbnail.PRESET and set(spec) <= {"preset", "page", "size"}:
+    if preset == thumbnail.PRESET and set(spec) <= {"preset", "page", "size", "linear_light"}:
         page = spec.get("page", 0)
         if not (_integer(page) and 0 <= page < thumbnail.BANKS):
             raise ConfigError(f"source_thumbnails page must be 0 to {thumbnail.BANKS - 1}")
+        if type(spec.get("linear_light", False)) is not bool:
+            raise ConfigError("source_thumbnails linear_light must be true or false")
+        # Like size, named only when it is not the default, so a stored bank compares equal.
+        linear_light = {"linear_light": True} if spec.get("linear_light") else {}
         if "size" not in spec:
-            return {"preset": preset, "page": page}
+            return {"preset": preset, "page": page, **linear_light}
         try:
-            return {"preset": preset, "page": page, "size": thumbnail.check_size(spec["size"])}
+            return {"preset": preset, "page": page, "size": thumbnail.check_size(spec["size"]), **linear_light}
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
     if preset == "source_pages" and set(spec) <= {"preset", "page"}:
@@ -113,7 +117,7 @@ def layout_cells(cfg, spec, page=0):
     if spec["preset"] == "pgm_pvw_grid":
         return grid_cells(cfg)
     if spec["preset"] == thumbnail.PRESET:
-        return thumbnail.cells(cfg, spec.get("page", 0), thumbnail.size_of(spec))
+        return thumbnail.cells(cfg, spec.get("page", 0), thumbnail.size_of(spec), spec.get("linear_light", False))
     grid = page_grid(cfg)
     first = page * len(grid)
     return [{"role": "source", "source": first + i, **rect} for i, rect in enumerate(grid[:len(cfg.sources) - first])]
@@ -131,7 +135,8 @@ PROGRAM_SENTINEL = "program"  # AUX pgm cell → one id meaning the program mix,
 
 
 def _scene_source_ids(cfg, scene):
-    """Logical Source.id values drawn by *scene* (aliases stripped to the physical source id)."""
+    """Logical Source.id values drawn by *scene* (aliases stripped to the physical source id; a
+    flattened scene by its slot's pad)."""
     return list(dict.fromkeys(name.split("#", 1)[0] for name in scene_layers(cfg, scene)))
 
 
@@ -161,14 +166,15 @@ def _layout(layers):
 
 
 def _tile(index, rect, z, cfg=None):
-    """Input *index* contained in *rect*: a face sheet's camera picture (the reference its source
+    """Input (pad) *index* contained in *rect*: a face sheet's camera picture (the reference its source
     declares), else its whole frame. Bilinear unless the cell asks for a filter: thumbnail banks
-    do (thumbnail.cells). An area or multisample layer moves the whole bus to the compositor's
-    filter entry, which made 18 extra AUX at 60 fps run the L4 at its power cap (2026-11-17), so
-    monitoring pages stay bilinear."""
+    do (thumbnail.cells), and for its average in linear light when they are set to. An area or
+    multisample layer moves the whole bus to the compositor's filter entry, which made 18 extra
+    AUX at 60 fps run the L4 at its power cap (2026-11-17), so monitoring pages stay bilinear."""
     layer = {"input": index, "dst_x": rect["x"], "dst_y": rect["y"], "dst_w": rect["w"], "dst_h": rect["h"],
-             "fit": "contain", "z": z, **({"filter": rect["filter"], "samples": 8} if rect.get("filter") else {})}
-    source = cfg.sources[index] if cfg is not None and index < len(cfg.sources) else None
+             "fit": "contain", "z": z, **layer_filter(rect.get("filter", "")),
+             **({"linear_light": True} if rect.get("linear_light") else {})}
+    source = cfg.pad_source(index) if cfg is not None and index < cfg.pad_count else None
     reference = (source.picture or {}).get("reference") if source is not None else None
     if reference:
         layer["crop"] = {k: reference[k] for k in ("x", "y", "w", "h")}
@@ -176,25 +182,37 @@ def _tile(index, rect, z, cfg=None):
 
 
 def _cell_layers(cfg, scene, cell, first_z):
-    """One layer per scene item, drawn into *cell*, z from *first_z* in item order."""
-    indices = {s.id: i for i, s in enumerate(cfg.sources)}
-    return [{**layer, "input": indices[name.split("#", 1)[0]], "z": first_z + z,
+    """One layer per scene item, drawn into *cell*, z from *first_z* in item order. Bilinear
+    whatever filter the item asks of program and preview, for the reason _tile gives."""
+    filter_keys = layer_filter("auto").keys()
+    return [{**{k: v for k, v in layer.items() if k not in filter_keys},
+             "input": cfg.pad_index(name), "z": first_z + z,
              "tile": {k: cell[k] for k in RECT},
              "scene_canvas": {"w": cfg.canvas_w, "h": cfg.canvas_h}}
             for z, (name, layer) in enumerate(scene_layers(cfg, scene).items())]
 
 
-def _reserved(cfg):
-    """z values each pvw cell reserves: the largest scene's item count."""
-    return max(len(s.items) for s in cfg.scenes)
+def _scene_layer_count(show, scene):
+    """Layers *scene* draws, the scenes drawn inside it included, from the unsized expansion: no
+    source size needed, so it holds before config.with_probed_sizes."""
+    return len(scene_refs.leaf_sources(show, scene))
+
+
+def _reserved(cfg, show=None):
+    """z values each pvw cell reserves: the largest scene's layer count. *show* is
+    scene_refs.of(cfg) when the caller has built it already."""
+    show = show or scene_refs.of(cfg)
+    return max(_scene_layer_count(show, s) for s in cfg.scenes)
 
 
 def pvw_layouts(cfg, cells):
     """Every scene's layers in each pvw cell, keyed by scene id: what the follower draws for that
     preview, below base_composition(). Empty layouts when no cell draws the preview."""
     pvw = [c for c in cells if c["role"] == "pvw"]
+    # Once per call: it expands every scene, so per scene and cell it made this quadratic.
+    reserved = _reserved(cfg)
     return {scene.id: _layout([layer for k, cell in enumerate(pvw)
-                               for layer in _cell_layers(cfg, scene, cell, k * _reserved(cfg))])
+                               for layer in _cell_layers(cfg, scene, cell, k * reserved)])
             for scene in cfg.scenes}
 
 
@@ -207,15 +225,26 @@ def base_composition(cfg, cells, scenes):
     layers = []
     for cell in [c for c in cells if c["role"] in ("slot", "source")] + [c for c in cells if c["role"] == "pgm"]:
         if cell["role"] != "slot":
-            layers.append(_tile(len(cfg.sources) if cell["role"] == "pgm" else cell["source"], cell, first + len(layers), cfg))
+            layers.append(_tile(cfg.pad_count if cell["role"] == "pgm" else cfg.pad_index(cfg.sources[cell["source"]].id),
+                                cell, first + len(layers), cfg))
         elif scenes[cell["slot"]]:
             layers.extend(_cell_layers(cfg, definitions[scenes[cell["slot"]]], cell, first + len(layers)))
     return _layout(layers)
 
 
 def layer_count(cfg, cells, scenes):
-    """Layers of the largest composition the follower sets: the largest scene in every pvw cell, then the base."""
-    return _reserved(cfg) * count(cells, "pvw") + len(base_composition(cfg, cells, scenes)["layers"])
+    """Layers of the largest composition the follower sets: the largest scene in every pvw cell,
+    then the base (one per source and pgm cell, an assigned slot's scene in its own).
+
+    Counted, not built: check_assignments runs inside config.parse, before the videos are probed,
+    and building the layers (base_composition) refuses what needs their sizes (a cover item, a
+    contain layer in a box an inline scene scales unevenly). The count may exceed the built
+    layers by one a contain fit rounds to nothing, never fall short; _reserved relies on the same
+    bound, so do not switch it to base_composition."""
+    show = scene_refs.of(cfg)
+    base = sum(1 if c["role"] != "slot" else _scene_layer_count(show, show.scenes[scenes[c["slot"]]])
+               for c in cells if c["role"] in ("source", "pgm") or (c["role"] == "slot" and scenes[c["slot"]]))
+    return _reserved(cfg, show) * count(cells, "pvw") + base
 
 
 def check_assignments(cfg, cells, scenes, max_layers):

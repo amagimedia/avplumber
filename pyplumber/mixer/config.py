@@ -11,26 +11,51 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import json
+import logging
 import math
 import re
 import shutil
 import subprocess
-from dataclasses import asdict, dataclass, fields, replace
+import copy
+from dataclasses import asdict, dataclass, field, fields, replace
+from functools import cached_property
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple
 
 from pyplumber.composition.motion import DEFAULT_FADE_CURVE, FADE_CURVES as FADE_CURVES, MOVE_UNMATCHED, validate_curve
 from pyplumber.composition.nodes import MAX_INPUTS as MAX_SOURCES
 
-from .color import Color, declared_color, default_codec, rendition_color, OPERATORS, TRANSFER_TAGS, YUV_FORMATS
+if TYPE_CHECKING:
+    from .flatten import Flattened   # flatten imports this module
+
+from .color import (Color, declared_color, default_codec, rendition_color, SEMIPLANAR_FORMATS, OPERATORS, TEN_BIT_FORMATS,
+                    TRANSFER_TAGS, YUV_FORMATS)
 
 FITS = ("stretch", "contain", "cover")
+# A compositor layer's resampling filter: the names parseFilterFromJson accepts
+# (src/mixer/primitives/compositor_layers.hpp). The compositor draws a layer that names none bilinear.
+SCALE_FILTERS = ("auto", "bilinear", "bicubic", "multisample", "area")
+
+
+def layer_filter(name: str) -> Dict[str, Any]:
+    """The compositor layer keys for filter *name*: none for "" (bilinear), else the filter with 4
+    multisample samples (multisample, or auto between 2:1 and 4:1). Any layer that resamples beyond
+    bilinear moves its whole bus to the compositor's slower filter entry. Four samples on a 2x2 grid
+    cover a 4:1 footprint as area does and stay on the lean entry: grid_16 on an RTX 5080 took
+    0.057 ms per 1080p canvas with 4, 0.135 ms with 8 (the full entry), 0.021 ms bilinear."""
+    return {"filter": name, "samples": 4} if name else {}
+
+
 TRANSITIONS = ("cut", "fade", "wipe", "move")
+# How deep scenes may sit inside scenes (an item naming a scene, scene_refs.py): a scene with no
+# such item has depth 0. Each level multiplies the layers a deep chain can add to one compositor.
+DEFAULT_SCENE_MAX_DEPTH = 4
+SCENE_MAX_DEPTH_LIMIT = 8
 # Compositor/transition working formats: the semiplanar family only. NV12 is the
 # 8-bit default; P010/P210 are 10-bit 4:2:0/4:2:2. Planar layouts are excluded on
 # purpose: the compositor cannot promote 8-bit sources or draw the RGBA wipe
 # onto them, so they only fail later.
-WORKING_FORMATS = ("nv12", "p010le", "p210le")
+WORKING_FORMATS = SEMIPLANAR_FORMATS
 # How nv12/p010 sources reach the GPU: FFmpeg hwupload after pacing (the library default),
 # patched hwupload_cuda's pinned staging on a private stream (opt-in; the setup recipe selects it),
 # or one raw_video_file_cuda node that reads each picture into page-locked memory and uploads it
@@ -106,7 +131,10 @@ DEFAULT_MAX_COMPOSITOR_LAYERS = 640
 DEFAULT_FADE_SECONDS = 0.5
 DEFAULT_TRANSITION = "cut"
 FEEDS = ("dirty", "clean")
-MAX_DSK_KEYS = 4          # the downstream keyer stays one small pass: program + up to four keys
+# Downstream keys: no fixed number. What limits them is their cost (key_budget.py) and the keyer's
+# layers: the program, one per key slot and the fade to black within its 256 (max_layers).
+MAX_DSK_SLOTS = 254
+DEFAULT_DSK_SLOTS = 16    # dsk.max_keys unless the show has more keys
 MAX_KEY_FADE_SECONDS = 10.0   # mixer_keyer rejects fade_inputs duration_ms above 10000
 MAX_DPB_SIZE = 16             # H.264/HEVC allow at most 16 reference frames
 # A CUarray decoder's pool (decode_storage "cuarray"): NVDEC registers at most 32 surfaces, and
@@ -215,7 +243,7 @@ class Rect:
 # What a raw source's frames are stored as on the GPU; a decoded file's storage is known only per frame.
 # NDI's packed 4:2:2 is converted to NV12 on the CPU and uploaded.
 RAW_STORAGE = {"v210": "p210le", "mxl": "p210le", "nv12": "nv12", "p010": "p010le", "ndi": "nv12"}
-TRANSFORM_FORMATS = ("nv12", "p010le", "p210le")   # the canvases cuda_transform draws a video source on
+TRANSFORM_FORMATS = SEMIPLANAR_FORMATS   # the canvases cuda_transform draws a video source on
 
 
 class SourceTransform(NamedTuple):
@@ -226,6 +254,133 @@ class SourceTransform(NamedTuple):
     sw_format: str
     fit: str = "contain"
     crop: Optional[Tuple[int, int, int, int]] = None
+
+
+# Kinds whose frames carry alpha by construction: browser pages, and flattened scenes ("scene", a
+# combo of alpha layers). Other kinds have alpha only when declared (Source.alpha).
+ALPHA_KINDS = ("browser", "scene")
+
+ALPHA_MODES = ("auto", "straight", "premultiplied")
+ALPHA_LAYOUTS = ("native", "key_fill")
+ALPHA_KEY_RANGES = ("auto", "full", "limited")
+ALPHA_PAIRINGS = ("auto", "pts", "latest")
+ALPHA_LAYERS = ("auto", "bgra", "yuva")   # canvas.alpha_layer: what alpha inputs are stored as on the GPU
+MAX_ALPHA_DECODE_THREADS = 16
+ALPHA_DECODE_THREADS = 4           # decode_threads 0: this many, fewer on a host whose CPUs the alpha sources share
+
+
+def resolve_alpha_layer(name: str, working_format: str) -> str:
+    """canvas.alpha_layer as the show uses it. "auto": "yuva" on a 10-bit canvas (p010le, p210le),
+    "bgra" on an 8-bit one. 8-bit premultiplied bgra keyed on a 10-bit canvas lands up to 2 codes
+    from the source (8-bit graphics) or 3.5 (ProRes 4444), the alpha layer within one
+    (tests/cuda/test_alpha_key_accuracy.cu); on 8-bit canvases both are within one code and bgra
+    keeps the approved look and its chroma at the source's resolution."""
+    if name != "auto":
+        return name
+    return "yuva" if working_format in TEN_BIT_FORMATS else "bgra"
+
+
+# One picture, by its file name: decoded and sent to the GPU once, then held (alpha.still "auto").
+STILL_SUFFIXES = (".png", ".tga", ".tif", ".tiff", ".webp", ".bmp", ".jpg", ".jpeg", ".avif", ".exr", ".dpx")
+
+
+@dataclass(frozen=True)
+class AlphaSpec:
+    """A source's "alpha" object: how its alpha reaches the mixer. ``"alpha": true`` is every default."""
+    # How the frames' colour relates to their alpha. auto: as each frame's own tag says, straight
+    # without one (what decoders and NDI deliver).
+    mode: str = "auto"
+    # native: the decoder's or sender's own alpha. key_fill: this source is the fill and `key` the
+    # key, a second input of the same kind.
+    layout: str = "native"
+    key: Any = None
+    key_range: str = "auto"         # key_fill: how the key's luma maps to alpha
+    pairing: str = "auto"           # key_fill: fill and key frames matched by pts (files) or latest (live feeds)
+    decoder: str = "auto"           # an FFmpeg decoder by name, for a codec whose default one drops alpha
+    decode_threads: int = 0         # libavcodec threads of a CPU decoder; 0 = alpha_decode_threads()
+    still: bool = False             # one picture: decoded and uploaded once, then the same GPU frame is repeated
+    # The Y'CbCr matrix and range the source declares (FFmpeg's names), for the GPU conversion of a
+    # file that carries no tags of its own. The Source's own colour stays SDR graphics.
+    colorspace: str = ""
+    color_range: str = ""
+
+
+_ALPHA_KEYS = ("mode", "layout", "key", "key_range", "pairing", "decoder", "decode_threads", "still")
+# Y'CbCr matrices and ranges an alpha source may declare, as FFmpeg names them.
+_ALPHA_MATRICES = ("bt709", "smpte170m", "bt470bg", "smpte240m", "bt2020nc")
+_ALPHA_RANGES = {"tv": "tv", "limited": "tv", "mpeg": "tv", "pc": "pc", "full": "pc", "jpeg": "pc"}
+
+
+def is_sequence_path(path: str) -> bool:
+    """Whether *path* names numbered pictures by a printf pattern (FFmpeg's image2: ``logo_%04d.png``)."""
+    return bool(re.search(r"%0?\d*d", path))
+
+
+def _parse_alpha(s: Dict[str, Any], kind: str) -> Optional[AlphaSpec]:
+    """A source's ``alpha`` (true, or an object of AlphaSpec's fields) and the matrix and range it
+    declares; None without alpha. Raises ValueError, as the colour checks beside it do."""
+    alpha = s.get("alpha", False)
+    if alpha is False:
+        return None
+    if alpha is not True and not isinstance(alpha, dict) or kind not in ("video", "ndi", "mxl"):
+        raise ValueError("alpha must be true or an object, and only applies to kinds video, ndi and mxl "
+                         "(a browser page has alpha as it is)")
+    a = {} if alpha is True else alpha
+    unknown = sorted(set(a) - set(_ALPHA_KEYS))
+    if unknown:
+        raise ValueError(f"alpha: unknown keys {', '.join(unknown)}")
+    for key, allowed in (("mode", ALPHA_MODES), ("layout", ALPHA_LAYOUTS), ("key_range", ALPHA_KEY_RANGES),
+                         ("pairing", ALPHA_PAIRINGS)):
+        if a.get(key, allowed[0]) not in allowed:
+            raise ValueError(f"alpha.{key} must be one of {', '.join(allowed)}")
+    layout = a.get("layout", "native")
+    if ("key" in a) != (layout == "key_fill"):
+        raise ValueError("alpha.key (the key input, of the fill's kind) goes with alpha.layout key_fill, and only with it")
+    if kind == "mxl":
+        raise ValueError("an mxl flow carries no alpha, and a key and fill pair of mxl flows is not supported")
+    path = str(s.get("path", ""))
+    if layout == "key_fill":
+        # Two files a GPU decodes; a pair of live feeds (NDI, MXL) has no graph yet.
+        if kind != "video":
+            raise ValueError(f"alpha.layout key_fill takes two video files; a key and fill pair of {kind} feeds is not supported")
+        if not isinstance(a["key"], str) or not a["key"]:
+            raise ValueError("alpha.key must be the path of the key's file")
+        if is_sequence_path(path) or is_sequence_path(a["key"]) or s.get("decode_storage", "cuda") != "cuda":
+            raise ValueError("a key and fill pair is two video files decoded with decode_storage cuda (no image sequences)")
+        if any(a.get(key, default) != default for key, default in (("decoder", "auto"), ("decode_threads", 0), ("still", "auto"))):
+            raise ValueError("alpha.decoder, alpha.decode_threads and alpha.still do not apply to a key and fill pair: a GPU decodes both")
+    decoder, threads, still = a.get("decoder", "auto"), a.get("decode_threads", 0), a.get("still", "auto")
+    if not isinstance(decoder, str) or not re.fullmatch(r"[a-z0-9_-]+", decoder) or decoder != "auto" and kind != "video":
+        raise ValueError("alpha.decoder must be auto or an FFmpeg decoder name, on a video source")
+    if type(threads) is not int or not 0 <= threads <= MAX_ALPHA_DECODE_THREADS or threads and kind != "video":
+        raise ValueError(f"alpha.decode_threads must be 0 (automatic) to {MAX_ALPHA_DECODE_THREADS}, on a video source")
+    if still not in ("auto", True, False) or still is True and kind != "video":
+        raise ValueError("alpha.still must be auto, true or false, and true only on a video source")
+    sequence = kind == "video" and is_sequence_path(path)
+    if still is True and sequence:
+        raise ValueError(f"alpha.still does not go with an image sequence ({path}): name one picture")
+    if still == "auto":
+        still = kind == "video" and not sequence and path.lower().endswith(STILL_SUFFIXES)
+    # An alpha source is SDR graphics; what it may declare is how its Y'CbCr is to be read.
+    if s.get("color", "sdr") != "sdr" or s.get("color_trc", "bt709") != "bt709" or s.get("color_primaries", "bt709") != "bt709":
+        raise ValueError("alpha input supports SDR only")
+    matrix, color_range = s.get("colorspace", ""), s.get("color_range", "")
+    if matrix and matrix not in _ALPHA_MATRICES or color_range and color_range not in _ALPHA_RANGES:
+        raise ValueError(f"an alpha source's colorspace is one of {', '.join(_ALPHA_MATRICES)} and its color_range "
+                         f"one of {', '.join(_ALPHA_RANGES)}")
+    return AlphaSpec(mode=a.get("mode", "auto"), layout=layout, key=a.get("key"), key_range=a.get("key_range", "auto"),
+                     pairing=a.get("pairing", "auto"), decoder=decoder, decode_threads=threads, still=bool(still),
+                     colorspace=matrix, color_range=_ALPHA_RANGES.get(color_range, ""))
+
+
+def alpha_decode_threads(source: "Source", sources, cpus: int) -> int:
+    """libavcodec threads for a CPU-decoded alpha *source* of a show with *sources* on *cpus* CPUs:
+    as declared, else ALPHA_DECODE_THREADS, fewer when the show's CPU decoders would together want
+    more than the host has."""
+    if source.alpha_params.decode_threads:
+        return source.alpha_params.decode_threads
+    decoders = sum(s.cpu_decoded and not s.alpha_params.still for s in sources) or 1
+    return max(1, min(ALPHA_DECODE_THREADS, cpus // decoders))
 
 
 @dataclass(frozen=True)
@@ -262,12 +417,14 @@ class Source:
     capture_cadence: str = "continuous"  # browser: "on_change" permits intentional static holds
     has_audio: bool = False        # demux/decode an audio track alongside video (kind "video" or "ndi")
     extra_ips: str = ""            # ndi: addresses (comma-separated) to find the source at besides mDNS
-    # Video with an alpha channel (QuickTime Animation, ProRes 4444, PNG...): decoded on the CPU to
-    # straight RGBA and uploaded, the way wipe clips are, then composited as packed RGB like a
-    # browser page, so a scene item with blend draws it over what is beneath. SDR only.
+    # Video with an alpha channel (QuickTime Animation, ProRes 4444, PNG, VP8/VP9 WebM through
+    # libvpx: inputs.ALPHA_CODEC_MAP...): decoded on the CPU to straight RGBA and uploaded, the way
+    # wipe clips are, then composited as packed RGB like a browser page, so a scene item with blend
+    # draws it over what is beneath. SDR only.
     # NDI from a sender with alpha (graphics): its BGRA frames go to the GPU as they are and are
     # composited the same way, also as a downstream key.
     alpha: bool = False
+    alpha_spec: Optional[AlphaSpec] = None   # set exactly when alpha
     # Layer zoom (avplumber layer_zoom.hpp): where the source's picture is 1:1 on its frames, the
     # metadata key of its per-frame framings and which framing layers (by input) map it.
     picture: Optional[Dict[str, Any]] = None
@@ -285,6 +442,42 @@ class Source:
     def color(self):
         tags = {k: getattr(self, k) for k in ("color_trc", "color_primaries", "colorspace", "color_range")}
         return Color.parse(tags) if any(tags.values()) else None
+
+    @property
+    def alpha_params(self) -> AlphaSpec:
+        """alpha_spec, for a source with alpha (alpha_spec is set exactly when alpha): its type without None."""
+        if self.alpha_spec is None:
+            raise AttributeError(f"source {self.id!r} has no alpha")
+        return self.alpha_spec
+
+    @property
+    def has_alpha(self) -> bool:
+        """Whether the source can be drawn with its alpha: a key, a blended item, a combo member.
+        The one predicate for that; nothing else infers alpha from the kind."""
+        return self.kind in ALPHA_KINDS or self.alpha
+
+    @property
+    def alpha_label(self) -> str:
+        """What kind of alpha input this is, for badges and pickers; "" without alpha."""
+        if not self.has_alpha:
+            return ""
+        if self.kind in ("browser", "scene", "ndi"):
+            return {"browser": "web"}.get(self.kind, self.kind)
+        spec = self.alpha_spec or AlphaSpec()
+        return "k+f" if spec.layout == "key_fill" else "still" if spec.still else "seq" if is_sequence_path(self.location) else "clip"
+
+    @property
+    def alpha_layout(self) -> str:
+        """settings.alpha_sources "layout": flattened, key_fill, still, seq or native; "" without alpha."""
+        if not self.has_alpha:
+            return ""
+        label = self.alpha_label
+        return {"scene": "flattened", "k+f": "key_fill", "still": "still", "seq": "seq"}.get(label, "native")
+
+    @property
+    def cpu_decoded(self) -> bool:
+        """A video file whose alpha no GPU decoder keeps: libavcodec decodes it on the CPU."""
+        return self.kind == "video" and self.alpha and self.alpha_params.layout == "native"
 
 
 @dataclass(frozen=True)
@@ -343,35 +536,42 @@ class Wipe:
         return self.name or self.id
 
 
-@dataclass(frozen=True)
-class Item:
-    source: str
-    dst: Rect
-    fit: str = "contain"
-    crop: Optional[Rect] = None
-    blend: bool = False           # honour source alpha, e.g. transparent browser graphics
-    rotation: float = 0.0         # degrees, clockwise, about `pivot` (the box's centre when None)
-    pivot: Optional[Tuple[float, float]] = None   # scene-canvas pixels
-    debug: bool = False           # draw the compositor's debug overlay over this item, from its source's metadata
-    flip_h: bool = False          # mirrored left to right in its box, before the rotation
-    flip_v: bool = False          # mirrored top to bottom (both flips: a half turn)
+# The layer model (items of scenes, keys and combos) lives in layer_model.py; these names stay
+# importable from here.
+from .layer_model import Item, cover_crop, item_layer, parse_item   # noqa: E402,F401
 
 
 @dataclass(frozen=True)
 class Scene:
     id: str
     items: Tuple[Item, ...]
+    # Rendered once per tick into an alpha layer of its own size and used under its id wherever a
+    # source is expected (flatten.py). Also set by a downstream key that names the scene.
+    flatten: bool = False
+    size: Optional[Tuple[int, int]] = None   # of that layer; None: the items' bounds
+    pin: str = ""                            # flatten.PINS, for the on-demand rendering to come
+    label: str = ""
+    description: str = ""                    # what its items are, for an operator: shown, never parsed
 
 
 @dataclass(frozen=True)
 class DskKey:
-    """One downstream key: a source with alpha (a browser page, or an alpha video or NDI source)
-    drawn over the finished program."""
+    """One downstream key: a layer of a source with alpha (a browser page, an alpha clip or NDI
+    source, a flattened scene) drawn over the finished program, placed and transformed like any
+    scene item (layer_model.Item, always blended). The keyer composes only the rectangles its
+    keys cover, so a key costs what it covers."""
     id: str
-    source: str
-    dst: Rect
-    on: bool = False
-    bounded: bool = False   # compose only this key's rectangle while every visible key allows it
+    item: Item
+    on: bool = False        # on air at start (the key's envelope; the item itself is always drawn)
+    label: str = ""         # the Keys panel's name; "" names it by its id
+
+    @property
+    def source(self) -> str:
+        return self.item.source
+
+    @property
+    def dst(self) -> Rect:
+        return self.item.dst
 
 
 @dataclass(frozen=True)
@@ -394,6 +594,30 @@ class AuxBusConfig:
     label: str = ""                      # the control page's name for it; "" names it by its preset or id
 
 
+# A flattened scene's frames reach the scene slots, the AUX buses and the keyer on a flatten slot's
+# pad (FlattenSlot), named slot_pad(k). Source and scene ids never start with the prefix.
+RESERVED_PREFIX = "~"
+DEFAULT_FLATTEN_SPARE = 0   # canvas.flatten_spare: slots built free, for scenes flattened while the show runs
+MAX_FAN_OUT = 32            # one_to_many: destinations of one source's fan-out
+
+
+def slot_pad(k: int) -> str:
+    return f"{RESERVED_PREFIX}flat{k}"
+
+
+@dataclass(frozen=True)
+class FlattenSlot:
+    """Where a flattened scene's frames come from: a pad on both scene slots, every AUX bus and the
+    keyer, with its fan-out, built at start whether or not a scene is flattened into it, so a scene
+    flattened while the show runs has somewhere to arrive. Only its flatten node (flatten.py) comes
+    and goes with the scene. Every source with alpha feeds every slot (one subscription each, off
+    while nothing draws it); other sources feed only the slots of scenes flattened at start that
+    draw them, so a camera's fan-out gains nothing from slots it is not in."""
+    scene: str = ""                 # the flattened scene it draws; "" while free
+    inputs: Tuple[str, ...] = ()    # the declared sources its flatten node can draw
+    aliases: int = 1                # its pads per scene slot: uses of its scene in one scene, at start
+
+
 @dataclass(frozen=True)
 class MixerConfig:
     canvas_w: int
@@ -414,6 +638,7 @@ class MixerConfig:
     working_format: str = "nv12"   # canvas.working_format: compositor/transition sw_format
     raw_upload: str = "hwupload"   # canvas.raw_upload: one of RAW_UPLOADS
     mxl_reader: str = "native"     # canvas.mxl_reader: one of MXL_READERS
+    alpha_layer: str = "bgra"      # canvas.alpha_layer resolved (resolve_alpha_layer): "bgra" or "yuva"
     input_routing: str = "input"   # canvas.input_routing: one of INPUT_ROUTINGS
     latency_ms: Optional[float] = None   # canvas.latency_ms: playout buffer, default default_latency_ms(fps)
     input_poll_ms: Optional[int] = None  # canvas.input_poll_ms: how often a program compositor looks for frames
@@ -423,15 +648,27 @@ class MixerConfig:
     raw_pool_frames: Optional[int] = None        # canvas.raw_pool_frames: device frames per direct/resident raw or native MXL source
     decoder_pool_budget_mib: Optional[int] = None  # canvas.decoder_pool_budget_mib: all CUarray decoder pools together
     decoder_park_limit: Optional[int] = None       # canvas.decoder_park_limit: closed CUarray decoders kept, not destroyed
+    pinned_frames_budget_mib: Optional[int] = None  # canvas.pinned_frames_budget_mib: page-locked memory of alpha clips' decoders
     out_color: Color = Color()     # canvas color contract; renditions convert from it and signal it (VUI)
     wipe_color: str = ""          # optional explicit override for all alpha wipe clips
     aux_buses: Tuple[AuxBusConfig, ...] = ()
     dsk_keys: Tuple[DskKey, ...] = ()
     dsk_fade_seconds: float = DEFAULT_DSK_FADE_SECONDS   # what a key change fades over unless the command says; 0 cuts
     dsk_fade_curve: str = DEFAULT_FADE_CURVE
+    dsk_max_keys: int = 0                 # key slots the show may use; 0 without keys
+    dsk_sources: Tuple[str, ...] = ()     # the keyer's pool: every source a key may draw, in input order
+    dsk_budget: Any = None                # key_budget.Estimate of the keys, all on
     browser_frame_queue: Optional[int] = None
     max_compositor_layers: int = DEFAULT_MAX_COMPOSITOR_LAYERS
     audio: Any = None   # audio_processors.AudioSection: routing and extras for audio_mixer's own channels
+    # One per flattened scene; a built one is also a source of kind "scene" in `sources`.
+    flattened: Tuple[Flattened, ...] = ()
+    scene_max_depth: int = DEFAULT_SCENE_MAX_DEPTH   # canvas.scene_max_depth (scene_refs.py)
+    # The flatten slots built at start: the built flattened scenes in show order, then
+    # canvas.flatten_spare free ones. A live edit keeps a scene in its slot (parse's `slots`).
+    flatten_slots: Tuple[FlattenSlot, ...] = ()
+    # The document parsed, which a live scene edit (live_scenes.py) edits and parses again.
+    document: Optional[Dict[str, Any]] = field(default=None, compare=False, hash=False, repr=False)
 
     def __post_init__(self):
         if type(self.max_compositor_layers) is not int or not 1 <= self.max_compositor_layers <= 2_147_483_647:
@@ -443,6 +680,54 @@ class MixerConfig:
 
     def source(self, id: str) -> Source:
         return next(s for s in self.sources if s.id == id)
+
+    def source_or_none(self, id: str) -> Optional[Source]:
+        return next((s for s in self.sources if s.id == id), None)
+
+    # --- pads: what the compositors' inputs are ------------------------------------------------
+    # The scene slots, AUX buses and the keyer have one pad (input) per declared source, then one
+    # per flatten slot; a built flattened scene arrives on its slot's pad, named slot_pad(k).
+
+    @cached_property
+    def declared_sources(self) -> Tuple[Source, ...]:
+        """The sources of the document, without the flattened scenes."""
+        return tuple(s for s in self.sources if s.kind != "scene")
+
+    @cached_property
+    def _pads(self) -> Dict[str, Tuple[str, int]]:
+        pads = {s.id: (s.id, i) for i, s in enumerate(self.declared_sources)}
+        n = len(pads)
+        pads.update({slot.scene: (slot_pad(k), n + k) for k, slot in enumerate(self.flatten_slots) if slot.scene})
+        pads.update({slot_pad(k): (slot_pad(k), n + k) for k in range(len(self.flatten_slots))})
+        return pads
+
+    def slot_of(self, scene_id: str) -> Optional[int]:
+        """The flatten slot of built flattened scene *scene_id*, None for anything else."""
+        return next((k for k, slot in enumerate(self.flatten_slots) if slot.scene == scene_id), None)
+
+    def pad_of(self, source_id: str) -> str:
+        """The mixer source (pad) name *source_id* is drawn from: its own id, or a flattened scene's slot pad."""
+        return self._pads[source_id][0]
+
+    def pad_index(self, source_id: str) -> int:
+        """The input of an AUX bus (and of a flatten node, for a declared source) that *source_id* is:
+        a source id, a built flattened scene's id, a pad name or an alias of one ("id#2")."""
+        return self._pads[source_id.split("#", 1)[0]][1]
+
+    @property
+    def pad_count(self) -> int:
+        return len(self.declared_sources) + len(self.flatten_slots)
+
+    def pad_names(self) -> List[str]:
+        return [*(s.id for s in self.declared_sources), *(slot_pad(k) for k in range(len(self.flatten_slots)))]
+
+    def pad_source(self, index: int) -> Optional[Source]:
+        """The source drawn on pad *index*: a declared source, the flattened scene in a slot, or None for a free slot."""
+        declared = self.declared_sources
+        if index < len(declared):
+            return declared[index]
+        scene = self.flatten_slots[index - len(declared)].scene
+        return self.source(scene) if scene else None
 
     @property
     def audio_rendition(self) -> Optional[str]:
@@ -464,7 +749,8 @@ class MixerConfig:
             "h265" if "hevc" in codec(r) else "h264"
             for r in self.renditions if r.target == "janus" and r.feed == "dirty"))
         keys = {"dsk_keys": [{"id": k.id, "source": k.source} for k in self.dsk_keys],
-                "dsk_fade_seconds": self.dsk_fade_seconds, "dsk_fade_curve": self.dsk_fade_curve} if self.dsk_keys else {}
+                "dsk_fade_seconds": self.dsk_fade_seconds, "dsk_fade_curve": self.dsk_fade_curve,
+                **self.dsk_settings()} if self.dsk_keys else {}
         # The keyer splits off the clean feed, so it exists only with keys.
         from .janus import janus_mountpoint_id
         from .audio_processors import processors_settings
@@ -491,15 +777,25 @@ class MixerConfig:
                       **({"group": "Thumbnails", "width": r.width, "height": r.height}
                          if b.layout.get("preset") == "source_thumbnails" else {})}
                      for b in self.aux_buses for r in b.renditions if r.target == "janus"]
-        aliases = self.alias_counts
+        aliases, upstream = self.alias_counts, scene_keys(self)
         return {"source_count": len(self.sources), "browser_frame_queue": self.browser_frame_queue,
                 "preview_codecs": preview_codecs, **({"program_outputs": programs} if programs else {}),
+                # "transfer": the canvas colour (sdr, hlg or pq), apart from the working format's bit depth.
                 "canvas": {"width": self.canvas_w, "height": self.canvas_h, "fps": rate_number(self.fps),
-                           "working_format": self.working_format},
-                "source_counts": {kind: sum(s.kind == kind for s in self.sources) for kind in _SOURCE_KEYS},
-                # [source id, kind] per compositor input, in the order of the inputs: each source once
-                # per alias (application.py builds them so); telemetry deduplicates physical source IDs.
-                "inputs": [[s.id, s.kind] for s in self.sources for _ in range(aliases[s.id])],
+                           "working_format": self.working_format, "transfer": self.out_color.transfer},
+                # "alpha" counts across the kinds: every source that can be keyed or blended.
+                "source_counts": {**{kind: sum(s.kind == kind for s in self.sources) for kind in _SOURCE_KEYS},
+                                  "alpha": sum(s.has_alpha for s in self.sources)},
+                # Every source with alpha, in config order: what key and layer pickers offer and
+                # badges mark. A source's pixel format is known only once it runs (mixer.alpha_status).
+                "alpha_sources": [{"id": s.id, "kind": s.kind, "alpha_label": s.alpha_label, "layout": s.alpha_layout,
+                                   "label": s.id, "width": s.width, "height": s.height, "on_demand": False}
+                                  for s in self.sources if s.has_alpha],
+                # [source id, kind] per compositor input, in the order of the inputs: each declared source
+                # once per alias, then each flatten slot's pads with the scene in it ("" while free;
+                # application.py builds them so); telemetry deduplicates physical source IDs.
+                "inputs": [*([s.id, s.kind] for s in self.declared_sources for _ in range(aliases[s.id])),
+                           *([slot.scene, "scene"] for slot in self.flatten_slots for _ in range(slot.aliases))],
                 "audio_sources": [s.id for s in self.sources if s.has_audio],
                 **({"audio_processors": processors_settings(self.audio.channels)}
                    if self.audio and any(ch.processors for ch in self.audio.channels) else {}),
@@ -513,17 +809,63 @@ class MixerConfig:
                 "transition": self.transition,
                 "wipe_file": default.path if default else "", "default_wipe": self.default_wipe,
                 "wipes": wipes, **keys,
+                **({"scene_keys": upstream} if upstream else {}),
                 **({"aux_buses": [b.id for b in self.aux_buses]} if self.aux_buses else {}),
-                **({"preview_outputs": previews} if previews else {})}
+                **({"preview_outputs": previews} if previews else {}),
+                **({"scene_info": info} if (info := self.scene_info()) else {})}
+
+    def scene_info(self) -> Dict[str, Dict[str, Any]]:
+        """Per scene with a label, a description, flatten or scenes inside or around it: what a
+        control surface shows about it, with its items (``id`` where it has one, ``source``) in
+        draw order. Scenes with none of these are left out, so a show of plain generated scenes
+        adds nothing to the settings every page polls."""
+        scene_ids = {sc.id for sc in self.scenes}
+        flat = {sc.id: sc.flatten for sc in self.scenes}
+        uses = {sc.id: list(dict.fromkeys(item.source for item in sc.items if item.source in scene_ids)) for sc in self.scenes}
+        keyed = {}
+        for key in self.dsk_keys:
+            keyed.setdefault(key.source, []).append(key.id)
+        info = {}
+        for sc in self.scenes:
+            used_by = [other for other, children in uses.items() if sc.id in children]
+            entry = {**({"label": sc.label} if sc.label else {}), **({"description": sc.description} if sc.description else {}),
+                     **({"flatten": True} if sc.flatten else {}),
+                     # A key naming a scene flattens it: the toggle shows that it cannot be turned off.
+                     **({"keyed_by": keyed[sc.id]} if sc.id in keyed else {}),
+                     **({"uses": [{"scene": c, "flattened": flat[c]} for c in uses[sc.id]]} if uses[sc.id] else {}),
+                     **({"used_by": used_by} if used_by else {})}
+            if entry:
+                info[sc.id] = {**entry, "items": [{**({"id": item.id} if item.id else {}), "source": item.source}
+                                                  for item in sc.items]}
+        return info
+
+    def dsk_settings(self) -> Dict[str, Any]:
+        """What a Keys panel needs beyond the keys: how many it may have, the sources a key may be
+        switched to (the keyer's pool), the estimated cost, and per kind the pool sources no scene
+        draws (the key-only sources, counted once beside the scenes' sources)."""
+        used = {item.source for scene in self.scenes for item in scene.items}
+        pool = [self.source(i) for i in self.dsk_sources]
+        only: Dict[str, int] = {}
+        for s in pool:
+            if s.id not in used:
+                only[s.kind] = only.get(s.kind, 0) + 1
+        return {"dsk_max_keys": self.dsk_max_keys,
+                "dsk_sources": [{"id": s.id, "kind": s.kind, "alpha_label": s.alpha_label, "label": s.id,
+                                 "width": s.width, "height": s.height, "on_demand": False} for s in pool],
+                "dsk_only_sources": only,
+                **({"dsk_budget": self.dsk_budget.settings()} if self.dsk_budget else {})}
 
     @property
     def alias_counts(self) -> Dict[str, int]:
-        """Highest number of times each source appears within one scene."""
+        """Highest number of times each source appears within one scene, scenes drawn inline in
+        it included."""
+        from . import scene_refs
+        show = scene_refs.of(self)
         counts = {s.id: 1 for s in self.sources}
         for scene in self.scenes:
             seen: Dict[str, int] = {}
-            for item in scene.items:
-                seen[item.source] = seen.get(item.source, 0) + 1
+            for source in scene_refs.leaf_sources(show, scene):
+                seen[source] = seen.get(source, 0) + 1
             for source, n in seen.items():
                 counts[source] = max(counts[source], n)
         return counts
@@ -674,18 +1016,19 @@ def _parse_source(s: Dict[str, Any], where: str, fps: int) -> Source:
     extra_ips = s.get("extra_ips", "")
     if not isinstance(extra_ips, str) or extra_ips and kind != "ndi":
         raise ConfigError(f"{where}: extra_ips must be a string of comma-separated addresses on an ndi source")
-    alpha = s.get("alpha", False)
-    if not isinstance(alpha, bool) or alpha and kind not in ("video", "ndi"):
-        raise ConfigError(f"{where}: alpha must be a boolean, and only applies to kinds video and ndi")
-    if alpha and (source_filter or "transform" in s or storage != "cuda" or decoded_format or deinterlace):
-        raise ConfigError(f"{where}: an alpha source is packed RGB from the CPU: no filter, transform, "
-                          "cuarray storage, decoded_format or deinterlace")
     try:
-        color = declared_color(s)
-        if alpha and color not in (None, Color()):
-            raise ValueError("alpha input supports SDR only")
-        if alpha:
-            color = Color()     # RGB frames carry no colour tags for the packed-RGB stage to read
+        alpha_spec = _parse_alpha(s, kind)
+    except ValueError as e:
+        raise ConfigError(f"{where}: {e}") from e
+    alpha = alpha_spec is not None
+    if alpha and (source_filter or "transform" in s or storage != "cuda" or decoded_format or deinterlace):
+        raise ConfigError(f"{where}: an alpha source goes to the GPU as its decoder made it and is converted "
+                          "there: no filter, transform, cuarray storage, decoded_format or deinterlace "
+                          "(any of them would drop its alpha)")
+    try:
+        # An alpha source's frames are SDR graphics once converted; its declared matrix and range
+        # are the conversion's (alpha_spec), not tags of the frames the compositor reads.
+        color = Color() if alpha else declared_color(s)
         if kind != "video" and color is None:
             raise ValueError("raw input has no color metadata; declare an explicit color setting")
         if kind == "browser" and color != Color():
@@ -701,13 +1044,15 @@ def _parse_source(s: Dict[str, Any], where: str, fps: int) -> Source:
         raise ConfigError(f"{where}: {e}") from e
     picture = _parse_picture(s["picture"], s, where) if "picture" in s else None
     location = _mxl_flow(s, where) if kind == "mxl" else str(s["name"]) if kind == "ndi" else str(s.get("url", s.get("path")))
+    # Numbered pictures carry no rate: an image sequence plays at its declared fps, the canvas's by default.
+    timed = kind == "browser" or alpha and kind == "video" and is_sequence_path(location)
     return Source(sid, kind, location, width=int(s.get("width", 0)), picture=picture,
-                  height=int(s.get("height", 0)), fps=parse_rate(s.get("fps", fps), f"{where}.fps") if kind == "browser" else 0,
+                  height=int(s.get("height", 0)), fps=parse_rate(s.get("fps", fps), f"{where}.fps") if timed else 0,
                   # A live flow or NDI source never ends: it restarts its group when it stalls instead (inputs.py).
                   loop=bool(s.get("loop", True)) and kind not in ("mxl", "ndi"),
                   capture_cadence=cadence, hold_last_frame=hold_last_frame, filter_graph=source_filter,
                   filter_output_format=filter_format, decode_storage=storage, extra_hw_frames=extra,
-                  has_audio=has_audio, deinterlace=deinterlace, alpha=alpha, extra_ips=extra_ips,
+                  has_audio=has_audio, deinterlace=deinterlace, alpha=alpha, alpha_spec=alpha_spec, extra_ips=extra_ips,
                   decoded_format=decoded_format,
                   transform=_parse_source_transform(s["transform"], kind, where) if "transform" in s else None,
                   **(color.tags if color else {}))
@@ -822,7 +1167,9 @@ def _optional_canvas_count(canvas: dict, key: str, minimum: int, unit: str) -> O
     return value
 
 
-def parse(doc: Dict[str, Any]) -> MixerConfig:
+def parse(doc: Dict[str, Any], *, slots: Optional[Tuple[FlattenSlot, ...]] = None) -> MixerConfig:
+    """The show *doc*, validated. *slots*: the flatten slots of the running show it edits
+    (live_scenes.py), which keep their scenes; a show that starts builds its own."""
     for key in ("canvas", "sources", "scenes"):
         if key not in doc:
             raise ConfigError(f"missing '{key}'")
@@ -844,9 +1191,19 @@ def parse(doc: Dict[str, Any]) -> MixerConfig:
     mxl_reader = canvas.get("mxl_reader", "native")
     if mxl_reader not in MXL_READERS:
         raise ConfigError(f"canvas.mxl_reader must be one of {', '.join(MXL_READERS)}")
+    alpha_layer = canvas.get("alpha_layer", "auto")
+    if alpha_layer not in ALPHA_LAYERS:
+        raise ConfigError(f"canvas.alpha_layer must be one of {', '.join(ALPHA_LAYERS)}")
+    alpha_layer = resolve_alpha_layer(alpha_layer, working_format)
     input_routing = canvas.get("input_routing", "input")
     if input_routing not in INPUT_ROUTINGS:
         raise ConfigError(f"canvas.input_routing must be one of {', '.join(INPUT_ROUTINGS)}")
+    flatten_spare = canvas.get("flatten_spare", DEFAULT_FLATTEN_SPARE)
+    if type(flatten_spare) is not int or not 0 <= flatten_spare <= 8:
+        raise ConfigError("canvas.flatten_spare must be a whole number from 0 to 8")
+    scene_max_depth = canvas.get("scene_max_depth", DEFAULT_SCENE_MAX_DEPTH)
+    if type(scene_max_depth) is not int or not 1 <= scene_max_depth <= SCENE_MAX_DEPTH_LIMIT:
+        raise ConfigError(f"canvas.scene_max_depth must be a whole number from 1 to {SCENE_MAX_DEPTH_LIMIT}")
     latency_ms = canvas.get("latency_ms")
     if latency_ms is not None:
         try:
@@ -863,6 +1220,7 @@ def parse(doc: Dict[str, Any]) -> MixerConfig:
     decoded_frames_ahead = _optional_canvas_count(canvas, "decoded_frames_ahead", 1, "frames")
     decoder_pool_budget_mib = _optional_canvas_count(canvas, "decoder_pool_budget_mib", 1, "MiB")
     decoder_park_limit = _optional_canvas_count(canvas, "decoder_park_limit", 1, "decoders")
+    pinned_frames_budget_mib = _optional_canvas_count(canvas, "pinned_frames_budget_mib", 1, "MiB")
     input_poll_ms = _optional_canvas_count(canvas, "input_poll_ms", 0, "milliseconds")
     aux_input_poll_ms = _optional_canvas_count(canvas, "aux_input_poll_ms", 0, "milliseconds")
     try:
@@ -877,6 +1235,8 @@ def parse(doc: Dict[str, Any]) -> MixerConfig:
         where = f"sources[{i}]"
         sources.append(_parse_source(s, where, fps))
         _unique(sources, where)
+        if sources[-1].id.startswith(RESERVED_PREFIX):
+            raise ConfigError(f"{where}: an id must not start with '{RESERVED_PREFIX}' (the mixer names its own pads so)")
         key = (sources[-1].kind, sources[-1].location)
         independent = s.get("independent", False)
         if not isinstance(independent, bool):
@@ -890,9 +1250,6 @@ def parse(doc: Dict[str, Any]) -> MixerConfig:
         sources = [replace(s, park_limit=decoder_park_limit) if s.decode_storage == "cuarray" else s for s in sources]
     if not sources:
         raise ConfigError("sources must not be empty")
-    if len(sources) > MAX_SOURCES:
-        raise ConfigError(f"at most {MAX_SOURCES} sources per show: each is a compositor pad "
-                          f"and the pad mask is {MAX_SOURCES} bits")
 
     renditions: List[Rendition] = []
     for i, r in enumerate(doc.get("renditions", [])):
@@ -913,34 +1270,21 @@ def parse(doc: Dict[str, Any]) -> MixerConfig:
                                    ids={w.id for w in wipes}))
 
     ids = {s.id: s for s in sources}
-    scenes: List[Scene] = []
-    for i, sc in enumerate(doc["scenes"]):
-        where = f"scenes[{i}]"
-        if "id" not in sc or not isinstance(sc.get("items"), list) or not sc["items"]:
-            raise ConfigError(f"{where}: id and a non-empty items list required")
-        items: List[Item] = []
-        for j, it in enumerate(sc["items"]):
-            iw = f"{where}.items[{j}]"
-            if it.get("source") not in ids:
-                raise ConfigError(f"{iw}: unknown source '{it.get('source')}'")
-            fit = it.get("fit", "contain")
-            if fit not in FITS:
-                raise ConfigError(f"{iw}: fit must be one of {FITS}")
-            crop = _rect(it["crop"], iw + ".crop") if "crop" in it else None
-            blend = it.get("blend", False)
-            if not isinstance(blend, bool):
-                raise ConfigError(f"{iw}: blend must be a boolean")
-            rotation, pivot = _rotation(it, iw)
-            debug = it.get("debug", False)
-            if not isinstance(debug, bool):
-                raise ConfigError(f"{iw}: debug must be a boolean")
-            flips = {key: it.get(key, False) for key in ("flip_h", "flip_v")}
-            if not all(isinstance(v, bool) for v in flips.values()):
-                raise ConfigError(f"{iw}: flip_h and flip_v must be booleans")
-            items.append(Item(str(it["source"]), _rect(it["dst"], iw + ".dst"), fit, crop, blend, rotation, pivot, debug,
-                              **flips))
-        scenes.append(Scene(protocol_name(str(sc["id"]), f"{where}: id"), tuple(items)))
-        _unique(scenes, where, "scene id")
+    dsk_doc = doc.get("dsk", {})
+    keyed = {k.get("source") for k in dsk_doc.get("keys", []) if isinstance(k, dict)} if isinstance(dsk_doc, dict) and \
+        isinstance(dsk_doc.get("keys", []), list) else set()
+    # A scene the keyer's pool names explicitly is built too, so a key can be switched to it live.
+    if isinstance(dsk_doc, dict) and isinstance(dsk_doc.get("sources"), list):
+        keyed |= {s for s in dsk_doc["sources"] if isinstance(s, str)}
+    scenes, flattened = _parse_scenes(doc["scenes"], ids, keyed, (canvas_w, canvas_h, working_format), fps, latency_ms,
+                                      scene_max_depth, alpha_layer)
+    declared = [s for s in ids.values() if s.kind != "scene"]
+    flatten_slots = _flatten_slots(flattened, declared, flatten_spare, slots)
+    # The flattened scenes that are built, after the declared sources, in the order of their slots.
+    sources = [*declared, *(ids[slot.scene] for slot in flatten_slots if slot.scene)]
+    if len(declared) + len(flatten_slots) > MAX_SOURCES:
+        raise ConfigError(f"at most {MAX_SOURCES} sources per show, flatten slots included (canvas.flatten_spare and "
+                          f"the flattened scenes): each is a compositor pad and the pad mask is {MAX_SOURCES} bits")
     if not scenes:
         raise ConfigError("scenes must not be empty")
 
@@ -954,44 +1298,216 @@ def parse(doc: Dict[str, Any]) -> MixerConfig:
                        browser_frame_queue=doc.get("browser_frame_queue", earlier_browser_ring_size(doc.get("browser_ring_size"))),
                        max_compositor_layers=doc.get("max_compositor_layers", DEFAULT_MAX_COMPOSITOR_LAYERS),
                        initial_scene=initial, working_format=working_format, raw_upload=raw_upload, mxl_reader=mxl_reader,
-                       input_routing=input_routing,
+                       alpha_layer=alpha_layer, input_routing=input_routing,
                        latency_ms=latency_ms, input_poll_ms=input_poll_ms, aux_input_poll_ms=aux_input_poll_ms,
                        source_fan_out=source_fan_out, decoded_frames_ahead=decoded_frames_ahead,
                        raw_pool_frames=raw_pool_frames, decoder_pool_budget_mib=decoder_pool_budget_mib,
-                       decoder_park_limit=decoder_park_limit, out_color=out_color,
-                       wipe_color=wipe_color, **_parse_control(doc.get("control", {}), wipes))
+                       decoder_park_limit=decoder_park_limit, pinned_frames_budget_mib=pinned_frames_budget_mib,
+                       out_color=out_color, flattened=flattened,
+                       scene_max_depth=scene_max_depth, wipe_color=wipe_color, flatten_slots=flatten_slots,
+                       document=copy.deepcopy(doc),
+                       **_parse_control(doc.get("control", {}), wipes))
+    if slots is None:   # a slot's pads: the uses of its scene in one scene
+        aliases = cfg.alias_counts
+        cfg = replace(cfg, flatten_slots=tuple(replace(slot, aliases=aliases[slot.scene] if slot.scene else 1)
+                                               for slot in flatten_slots))
+    from . import scene_refs
+    scene_refs.check_budgets(cfg)
     from .audio_processors import parse_audio   # it raises this module's ConfigError
-    return replace(cfg, aux_buses=parse_aux_buses(doc.get("aux_buses", []), cfg),
-                   audio=parse_audio(doc.get("audio")),
-                   **_parse_dsk(doc.get("dsk", {}), ids, canvas_w, canvas_h))
+    cfg = replace(cfg, aux_buses=parse_aux_buses(doc.get("aux_buses", []), cfg),
+                  audio=parse_audio(doc.get("audio")),
+                  **_parse_dsk(doc.get("dsk", {}), ids, (canvas_w, canvas_h, working_format), fps,
+                               {f.id: f for f in flattened if f.built}, {sc.id: sc for sc in scenes}, alpha_layer))
+    _check_fan_out(cfg)
+    return cfg
 
 
-def _parse_dsk(dsk: Any, sources: Dict[str, Source], canvas_w: int, canvas_h: int) -> Dict[str, Any]:
+def _flatten_slots(flattened, declared, spare: int, given: Optional[Tuple[FlattenSlot, ...]]) -> Tuple[FlattenSlot, ...]:
+    """The flatten slots (FlattenSlot) for the built flattened scenes. A show that starts (*given*
+    None) gets one per built scene, in show order, each fed every source with alpha and the
+    scene's members, then *spare* free ones fed the sources with alpha. A live edit keeps *given*:
+    a scene stays in its slot, one no longer built frees its slot, and one newly built takes the
+    first free slot that is fed all it draws."""
+    built = [f for f in flattened if f.built]
+    alpha = tuple(s.id for s in declared if s.has_alpha)
+    if given is None:
+        return (*(FlattenSlot(f.id, tuple(dict.fromkeys([*alpha, *f.members]))) for f in built),
+                *(FlattenSlot("", alpha) for _ in range(spare)))
+    keep = {f.id for f in built}
+    slots = [slot if slot.scene in keep else replace(slot, scene="") for slot in given]
+    for f in built:
+        k = next((k for k, slot in enumerate(slots) if slot.scene == f.id), None)
+        if k is not None:
+            missing = [m for m in f.members if m not in slots[k].inputs]
+            if missing:
+                raise ConfigError(f"flattened scene '{f.id}' would draw '{missing[0]}', which its flatten slot does not take "
+                                  "while the show runs: a slot takes every source with alpha, and other sources only "
+                                  "when the scene is flattened at start")
+            continue
+        free = [k for k, slot in enumerate(slots) if not slot.scene]
+        fed = [k for k in free if set(f.members) <= set(slots[k].inputs)]
+        if not fed:
+            if not free:
+                raise ConfigError(f"flattened scene '{f.id}' needs a flatten slot and all {len(slots)} are taken "
+                                  "(canvas.flatten_spare builds free ones at start)")
+            missing = next(m for m in f.members if m not in slots[free[0]].inputs)
+            raise ConfigError(f"flattened scene '{f.id}' draws '{missing}', which no free flatten slot takes while the show "
+                              "runs: a slot takes every source with alpha, and other sources only when the scene is "
+                              "flattened at start")
+        slots[fed[0]] = replace(slots[fed[0]], scene=f.id)
+    return tuple(slots)
+
+
+def _check_fan_out(cfg: MixerConfig) -> None:
+    """Every source's fan-out has its two scene slots, one subscription per AUX bus, the keyer's
+    when the keyer may draw it, and one per flatten slot it feeds: at most MAX_FAN_OUT."""
+    pool = set(cfg.dsk_sources)
+    for source in cfg.declared_sources:
+        slots = sum(source.id in slot.inputs for slot in cfg.flatten_slots)
+        n = 2 + len(cfg.aux_buses) + (source.id in pool) + slots
+        if n > MAX_FAN_OUT:
+            raise ConfigError(f"source '{source.id}' would hand its frames to {n} places (two scene slots, "
+                              f"{len(cfg.aux_buses)} AUX buses, {slots} flatten slots{', the keyer' if source.id in pool else ''}); "
+                              f"a fan-out has at most {MAX_FAN_OUT}: lower canvas.flatten_spare or the AUX buses")
+
+
+def _parse_scenes(docs: Any, ids: Dict[str, Source], keyed, canvas: Tuple[int, int, str], fps, latency_ms,
+                  max_depth: int = DEFAULT_SCENE_MAX_DEPTH, alpha_layer: str = "bgra"):
+    """The show's scenes and its flattened scenes (flatten.Flattened). A flattened scene that a
+    key or another scene uses joins *ids* as a source of kind "scene" under its own id, so that
+    everything that takes a source takes it. *keyed*: what the downstream keys name as sources;
+    naming a scene turns its flattening on. An item may name a scene that is not flattened: its
+    items are drawn inline (scene_refs.py). *max_depth*: canvas.scene_max_depth."""
+    from . import flatten as flat   # it raises this module's ConfigError
+    from . import scene_refs
+    if not isinstance(docs, list):
+        raise ConfigError("scenes must be a list")
+    names: List[str] = []
+    for i, sc in enumerate(docs):
+        if not isinstance(sc, dict) or "id" not in sc or not isinstance(sc.get("items"), list) or not sc["items"]:
+            raise ConfigError(f"scenes[{i}]: id and a non-empty items list required")
+        names.append(protocol_name(str(sc["id"]), f"scenes[{i}]: id"))
+        if names[-1].startswith(RESERVED_PREFIX):
+            raise ConfigError(f"scenes[{i}]: an id must not start with '{RESERVED_PREFIX}' (the mixer names its own pads so)")
+        if names[-1] in names[:-1]:
+            raise ConfigError(f"scenes[{i}]: duplicate scene id '{names[-1]}'")
+        if not isinstance(sc.get("flatten", False), bool):
+            raise ConfigError(f"scenes[{i}]: flatten must be a boolean")
+    uses = scene_refs.uses(docs, names, ids)
+    flat_ids = {name for name, sc in zip(names, docs) if sc.get("flatten", False) or (name in keyed and name not in ids)}
+    for name in sorted(flat_ids & set(ids)):
+        raise ConfigError(f"scene '{name}' is flattened, which makes its id a source id, and a source is called that already")
+    levels = scene_refs.check(uses, flat_ids, max_depth=max_depth)
+    used_by_items = {other for used in uses.values() for other in used}
+    referenced = set(keyed) | used_by_items
+    parsed: Dict[str, Scene] = {}
+    flattened: Dict[str, Flattened] = {}
+    placed: Dict[str, Rect] = {}   # a used scene's canvas on the program's: where an item without a box draws it
+    # Scenes drawn inline, as items place them: never sources (no pad, no input, no picker entry).
+    inline: Dict[str, Source] = {}
+    show = scene_refs.Show(parsed, ids, canvas)
+
+    def parse_scene(i: int) -> Scene:
+        sc, where = docs[i], f"scenes[{i}]"
+        for j, it in enumerate(sc["items"]):
+            if isinstance(it, dict) and it.get("source") in uses[names[i]]:
+                # A scene is drawn for its alpha, inline or flattened alike, so that switching its
+                # flatten never changes what is valid; debug reads one source's metadata.
+                if it.get("blend", True) is not True or it.get("debug", False):
+                    raise ConfigError(f"{where}.items[{j}]: an item of scene '{it['source']}' blends and has no debug "
+                                      "(give the scene an opaque background item instead)")
+        items = [parse_item(it, f"{where}.items[{j}]", {**ids, **inline}, canvas=canvas, placements=placed,
+                            alpha_layer=alpha_layer)
+                 for j, it in enumerate(sc["items"])]
+        named = [item.id for item in items if item.id]
+        if len(set(named)) != len(named):
+            raise ConfigError(f"{where}: item ids must be unique within the scene")
+        pin, label, description = sc.get("pin", ""), sc.get("label", ""), sc.get("description", "")
+        if pin not in flat.PINS or not isinstance(label, str) or not isinstance(description, str):
+            raise ConfigError(f"{where}: pin must be one of {flat.PINS[1:]}, label and description strings")
+        size = sc.get("size")
+        if size is not None and (names[i] in flat_ids or names[i] in used_by_items):
+            size = flat.declared_size(size, f"scene '{names[i]}'")
+        return Scene(names[i], tuple(items), names[i] in flat_ids, tuple(size) if isinstance(size, list) else size, pin, label,
+                     description)
+
+    # Children first: the size of a scene, which an item placing it needs, comes from its own items.
+    for name in scene_refs.children_first(names, uses):
+        i = names.index(name)
+        parsed[name] = parse_scene(i)
+        if name in flat_ids:
+            flattened[name] = flat.derive(show, parsed[name], size=parsed[name].size, canvas=canvas[:2], fps=fps,
+                                          latency_ms=latency_ms, level=levels[name], built=name in referenced)
+            if flattened[name].built:
+                ids[name] = Source(name, "scene", name, flattened[name].width, flattened[name].height)
+                placed[name] = Rect(*flattened[name].origin, flattened[name].width, flattened[name].height)
+        elif name in used_by_items:
+            placed[name] = show.frame(parsed[name])
+            inline[name] = Source(name, "scene", name, placed[name].w, placed[name].h)
+    return [parsed[n] for n in names], tuple(flattened[n] for n in names if n in flattened)
+
+
+_DSK_KEY_FIELDS = ("id", "on", "label", "bounded")   # a key's own; the rest is its layer (layer_model.parse_item)
+
+
+def _parse_dsk(dsk: Any, sources: Dict[str, Source], canvas: Tuple[int, int, str], fps,
+               flattened: Optional[Dict[str, Flattened]] = None, scenes=None,
+               alpha_layer: str = "bgra") -> Dict[str, Any]:
     """Keys are ordinary sources, so scenes may use them too; each one here is
     alpha-blended over the finished program, above transitions and wipes.
-    Returns the MixerConfig dsk_* fields."""
+    A key is a layer of the shared model with every option a scene item has; it defaults to the
+    whole canvas, stretched (a flattened scene: where it was authored, 1:1). The keyer's pool,
+    `sources`, is what keys may be switched to while the show runs: every source with alpha
+    unless the show names them. Returns the MixerConfig dsk_* fields."""
+    from . import key_budget   # it raises this module's ConfigError
     if not isinstance(dsk, dict) or not isinstance(dsk.get("keys", []), list):
         raise ConfigError("dsk must be an object with a keys list")
+    flattened = flattened or {}
+    canvas_w, canvas_h = canvas[:2]
+    placements = {sid: Rect(*f.origin, f.width, f.height) for sid, f in flattened.items()}
+    placements.update({sid: Rect(0, 0, canvas_w, canvas_h) for sid in sources if sid not in placements})
     keys: List[DskKey] = []
     for i, k in enumerate(dsk.get("keys", [])):
         where = f"dsk.keys[{i}]"
         if not isinstance(k, dict) or "id" not in k:
             raise ConfigError(f"{where}: id required")
         source = sources.get(k.get("source"))
-        if source is None or source.kind != "browser" and not source.alpha:
-            raise ConfigError(f"{where}: source must be a browser source or one with alpha (keys need its alpha)")
-        on = k.get("on", False)
-        if not isinstance(on, bool):
-            raise ConfigError(f"{where}: on must be a boolean")
-        bounded = k.get("bounded", False)
-        if not isinstance(bounded, bool):
+        if source is None or not source.has_alpha:
+            raise ConfigError(f"{where}: source must have alpha (a browser page, a flattened scene, or a source with alpha)")
+        on, label = k.get("on", False), k.get("label", "")
+        if not isinstance(on, bool) or not isinstance(label, str):
+            raise ConfigError(f"{where}: on must be a boolean and label a string")
+        if not isinstance(k.get("bounded", True), bool):   # accepted, and every key is bounded now
             raise ConfigError(f"{where}: bounded must be a boolean")
-        dst = _rect(k["dst"], where + ".dst") if "dst" in k else Rect(0, 0, canvas_w, canvas_h)
-        keys.append(DskKey(str(k["id"]), source.id, dst, on, bounded))
+        layer = {name: value for name, value in k.items() if name not in _DSK_KEY_FIELDS}
+        # A key drew its whole source stretched over its rectangle before keys had a fit.
+        layer.setdefault("fit", "stretch")
+        item = parse_item(layer, where, sources, canvas=canvas, force_blend=True, placements=placements,
+                          alpha_layer=alpha_layer)
+        keys.append(DskKey(str(k["id"]), item, on, label))
         _unique(keys, where)
-    if len(keys) > MAX_DSK_KEYS:
-        raise ConfigError(f"dsk: at most {MAX_DSK_KEYS} keys")
-    return {"dsk_keys": tuple(keys),
+    named = dsk.get("sources")
+    if named is not None and (not isinstance(named, list) or any(not isinstance(s, str) for s in named)):
+        raise ConfigError("dsk.sources must be a list of source ids")
+    for sid in named or ():
+        if sid not in sources or not sources[sid].has_alpha:
+            raise ConfigError(f"dsk.sources: '{sid}' is not a source with alpha")
+    pool = list(dict.fromkeys([*(named if named is not None else [s.id for s in sources.values() if s.has_alpha]),
+                               *(k.source for k in keys)]))
+    max_keys = dsk.get("max_keys", max(DEFAULT_DSK_SLOTS, len(keys)))
+    if type(max_keys) is not int or not len(keys) <= max_keys <= MAX_DSK_SLOTS:
+        raise ConfigError(f"dsk.max_keys must be an integer from the number of keys ({len(keys)}) to {MAX_DSK_SLOTS}")
+    gpu_factor, budget_ms = dsk.get("gpu_factor", key_budget.DEFAULT_GPU_FACTOR), dsk.get("budget_ms")
+    if not _finite_number(gpu_factor) or gpu_factor <= 0 or budget_ms is not None and (not _finite_number(budget_ms) or budget_ms <= 0):
+        raise ConfigError("dsk.gpu_factor and dsk.budget_ms must be positive numbers")
+    shares = {sid: key_budget.content_share((scenes or {})[sid], f) for sid, f in flattened.items() if sid in (scenes or {})}
+    budget = key_budget.estimate(keys, sources, canvas_w, canvas_h, fps, shares=shares, alpha_layer=alpha_layer,
+                                 gpu_factor=float(gpu_factor), budget_ms=budget_ms)
+    warning = key_budget.check(budget, len(keys))
+    if warning:
+        logging.getLogger("mixer").warning("%s", warning)
+    return {"dsk_keys": tuple(keys), "dsk_max_keys": max_keys if keys else 0, "dsk_sources": tuple(pool) if keys else (),
+            "dsk_budget": budget if keys else None,
             "dsk_fade_seconds": key_fade_seconds(dsk.get("fade_seconds", DEFAULT_DSK_FADE_SECONDS), "dsk.fade_seconds"),
             "dsk_fade_curve": fade_curve(dsk.get("fade_curve", DEFAULT_FADE_CURVE), "dsk.fade_curve")}
 
@@ -1076,9 +1592,9 @@ def parse_aux_buses(values, cfg):
         for spec in (parse_layout(cfg, spec) for spec in offered):
             if not any(same_kind(spec, known) for known in layouts):
                 layouts.append(spec)
-        if len(cfg.sources) + draws_program(cfg, layouts) > MAX_SOURCES:
-            raise ConfigError("an aux bus needs one pad per unique source, plus PGM when a layout draws it; "
-                              f"limit is {MAX_SOURCES}")
+        if cfg.pad_count + draws_program(cfg, layouts) > MAX_SOURCES:
+            raise ConfigError("an aux bus needs one pad per unique source and flatten slot, plus PGM when a layout "
+                              f"draws it; limit is {MAX_SOURCES}")
         max_layers = obj.get("max_layers", cfg.max_compositor_layers)
         if type(max_layers) is not int or not 1 <= max_layers <= 2_147_483_647:
             raise ConfigError(f"aux {bid}: max_layers must be a positive 32-bit integer")
@@ -1097,8 +1613,8 @@ def parse_aux_buses(values, cfg):
         r = _parse_rendition({"codec": "h264_nvenc", "color": "sdr", "dpb_size": 1, **renditions[0]},
                              f"aux {bid}", cfg.canvas_w, cfg.canvas_h, fps)
         expected = (*thumbnail.size_of(layouts[0]), thumbnail.FPS) if thumbnails else (cfg.canvas_w, cfg.canvas_h, fps)
-        if thumbnails and (r.codec != "h264_nvenc" or r.profile != "baseline" or getattr(r, "audio_port", 0)):
-            raise ConfigError("thumbnail banks require silent H.264 baseline video")
+        if thumbnails and (r.codec != "h264_nvenc" or r.profile not in thumbnail.PROFILES or getattr(r, "audio_port", 0)):
+            raise ConfigError(f"thumbnail banks require silent H.264 video, profile one of {thumbnail.PROFILES}")
         if (r.target not in ("janus", "mxl") or r.codec not in ("h264_nvenc", "hevc_nvenc", "v210") or r.color != "sdr" or
                 (r.width, r.height, r.fps) != expected):
             raise ConfigError("aux rendition must be SDR H.264 or HEVC to Janus, or v210 to MXL, at canvas size and the aux frame rate")
@@ -1189,13 +1705,29 @@ def decode_load(sources, probe=None) -> Dict[str, Any]:
     """What the GPU decoders do for a show: each "video" source decodes every frame of its file at the
     file's own rate (raw and browser sources decode nothing). {"count", "fps", "mpix_s", "by_codec":
     [{"codec", "sources", "fps"}, most sources first]}, from one probe of each source's stream (*probe*,
-    probe_video_stream by default); one that fails raises, so no total ever leaves a source out."""
+    probe_video_stream by default); one that fails raises, so no total ever leaves a source out.
+    Alpha files, which libavcodec decodes on the CPU, are not in it: they are "cpu_decode", the same
+    four keys, when the show has any."""
     probe = probe or probe_video_stream
+    # A still is decoded once, when the show starts: no load.
+    files = [s for s in sources if s.kind == "video" and not (s.alpha and s.alpha_params.still)]
+    paths = [s.location for s in files]
+    # A key and fill pair is two files, each with a GPU decoder of its own.
+    keyed = [s for s in files if s.alpha and s.alpha_params.layout == "key_fill"]
+    files, paths = files + keyed, paths + [s.alpha_params.key for s in keyed]
     with ThreadPoolExecutor(PROBE_WORKERS) as pool:
-        streams = list(pool.map(probe, [s.location for s in sources if s.kind == "video"]))
-    return {"count": len(streams), "fps": round(sum(s["fps"] for s in streams), 2),
-            "mpix_s": round(sum(s["width"] * s["height"] * s["fps"] for s in streams) / 1e6, 2),
-            "by_codec": _by_codec(((s["codec"], s["fps"]) for s in streams), "sources")}
+        probed = list(pool.map(probe, paths))
+    # An image sequence plays at its source's rate, not at the one a probe assumes for pictures.
+    probed = [{**stream, "fps": float(s.fps)} if s.fps else stream for s, stream in zip(files, probed)]
+
+    def load(cpu: bool) -> Dict[str, Any]:
+        streams = [stream for s, stream in zip(files, probed) if s.cpu_decoded == cpu]
+        return {"count": len(streams), "fps": round(sum(s["fps"] for s in streams), 2),
+                "mpix_s": round(sum(s["width"] * s["height"] * s["fps"] for s in streams) / 1e6, 2),
+                "by_codec": _by_codec(((s["codec"], s["fps"]) for s in streams), "sources")}
+    # Alpha files are decoded by libavcodec on the CPU (no NVDEC session, no decode surface): a
+    # load of its own, present when the show has any.
+    return {**load(False), **({"cpu_decode": load(True)} if any(s.cpu_decoded for s in files) else {})}
 
 
 def encode_by_codec(renditions, working_format: str) -> List[Dict[str, Any]]:
@@ -1222,46 +1754,24 @@ def with_probed_sizes(cfg: MixerConfig, probe=probe_video_size) -> MixerConfig:
     return replace(cfg, sources=sources)
 
 
-def cover_crop(src_w: int, src_h: int, dst: Rect, crop: Optional[Rect]) -> Rect:
-    """The centred region of the (cropped) source with the box's aspect."""
-    base = crop or Rect(0, 0, src_w, src_h)
-    if base.w * dst.h > base.h * dst.w:           # source wider than the box: trim the sides
-        w = max(2, (base.h * dst.w // dst.h) & ~1)
-        return Rect(base.x + (base.w - w) // 2, base.y, w, base.h)
-    h = max(2, (base.w * dst.h // dst.w) & ~1)    # taller: trim top and bottom
-    return Rect(base.x, base.y + (base.h - h) // 2, base.w, h)
+def scene_keys(cfg: MixerConfig) -> Dict[str, List[Dict[str, Any]]]:
+    """The upstream keys of each scene that has any: its items that blend a source with alpha, in
+    draw order (``z``). A key's on/off belongs to its scene (mixer.item), so one without an ``id``
+    is listed but cannot be switched. An item that names a scene drawn inline (scene_refs.py) is no
+    source of the show: it is labelled "scene", as a flattened scene is."""
+    keys: Dict[str, List[Dict[str, Any]]] = {}
+    labels = {s.id: s.alpha_label for s in cfg.sources}
+    for scene in cfg.scenes:
+        rows = [{"id": item.id, "source": item.source, "alpha_label": labels.get(item.source, "scene"),
+                 "on": item.on, "opacity": item.opacity, "z": z}
+                for z, item in enumerate(scene.items) if item.blend]
+        if rows:
+            keys[scene.id] = rows
+    return keys
 
 
 def scene_layers(cfg: MixerConfig, scene: Scene) -> Dict[str, Dict[str, Any]]:
-    """Compositor layers keyed by mixer source name; item order is z-order."""
-    layers: Dict[str, Dict[str, Any]] = {}
-    seen: Dict[str, int] = {}
-    for z, item in enumerate(scene.items):
-        seen[item.source] = seen.get(item.source, 0) + 1
-        name = alias_name(item.source, seen[item.source])
-        layer: Dict[str, Any] = {"dst_x": item.dst.x, "dst_y": item.dst.y,
-                                 "dst_w": item.dst.w, "dst_h": item.dst.h, "z": z}
-        if item.blend:
-            layer["blend"] = True
-        crop = item.crop
-        if item.fit == "cover":
-            src = cfg.source(item.source)
-            if not (src.width and src.height):
-                raise ConfigError(f"scene '{scene.id}': cover of '{src.id}' needs its size (see with_probed_sizes)")
-            crop = cover_crop(src.width, src.height, item.dst, crop)
-            layer["fit"] = "stretch"
-        else:
-            layer["fit"] = item.fit
-        if crop is not None:
-            layer["crop"] = {"x": crop.x, "y": crop.y, "w": crop.w, "h": crop.h}
-        if item.rotation:   # only when set: unrotated compositions keep their JSON and revision
-            layer["rotation_deg"] = item.rotation
-            if item.pivot is not None:
-                layer["pivot_x"], layer["pivot_y"] = item.pivot
-        if item.debug:      # only when set, like rotation
-            layer["debug"] = True
-        for key in ("flip_h", "flip_v"):
-            if getattr(item, key):
-                layer[key] = True
-        layers[name] = layer
-    return layers
+    """Compositor layers keyed by mixer source name; item order is z-order, and the items of a
+    scene drawn inline take its item's place (scene_refs.py)."""
+    from . import scene_refs
+    return scene_refs.scene_layers(scene_refs.of(cfg), scene)

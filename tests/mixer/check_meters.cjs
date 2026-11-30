@@ -60,12 +60,14 @@ const {launch, openPage, bigShow} = require('./page_fixture.cjs');
       ['lat', 'Lat', '90 ms'], ['gpu-gpu', 'GPU', '49%'], ['gpu-enc', 'Enc', '75%'], ['gpu-dec', 'Dec', '66%'],
       ['gpu-vram', 'VRAM', '18.0/24.0 GB'], ['power', 'Power', '50/72 W'], ['wipe-cache', 'Wipes', '0.2/0.6 GB'],
       ['load', 'Load', '12.0/16'], ['cpu', 'CPU', '55%'], ['thread', 'Thread', '40%']]);
-    // The counts are short in the strip and whole in their tip.
+    // The counts are short in the strip and whole in their tip; the canvas is beside PROGRAM, whole in its title.
     assert.equal(await page.locator('#counts .txt').textContent(),
-      '192 sources · 2 scenes · 120 NVDEC · 40 browser · 32 raw 4:2:0 · 1080p30 SDR');
+      '192 sources · 2 scenes · 120 NVDEC · 40 browser · 32 raw 4:2:0');
     assert.equal(await tipTitle('counts'), 'Mixer setup');
     assert.deepEqual(await rows('#counts-tip table'), [[['', ''], ['Sources', '192'], ['Scenes', '2'], ['NVDEC', '120'],
-      ['browser', '40'], ['raw 4:2:0', '32'], ['Canvas', '1920×1080 · 30p · SDR 4:2:0']]]);
+      ['browser', '40'], ['raw 4:2:0', '32'], ['Canvas', '1920×1080p30 · 8-bit 4:2:0 SDR']]]);
+    assert.deepEqual(await page.locator('#pgm-format').evaluate((f) => [f.textContent, f.title]),
+                     ['1080p30 · 8-bit 4:2:0 SDR', 'Canvas 1920×1080p30 · 8-bit 4:2:0 SDR']);
     assert.equal(await tipTitle('power'), 'Power efficiency');
     assert.deepEqual(await values('power'), ['3.84', '1555.2', '31.10', '$0.00625']);
     assert.equal(await tipTitle('gpu-vram'), 'VRAM');
@@ -214,7 +216,7 @@ const {launch, openPage, bigShow} = require('./page_fixture.cjs');
     assert.equal(await menu.locator('[role="option"]').count(), 31, 'program plus every AUX');
     assert.deepEqual(await menu.locator('.grp').allTextContents(), ['Program', 'Monitoring']);
     assert(await menu.evaluate(e => e.scrollHeight > e.clientHeight), 'long output list scrolls');
-    assert.equal(await menu.locator('[aria-selected="true"]').textContent(), 'ProgramH.264 · 1920×1080p30 SDR 4:2:0',
+    assert.equal(await menu.locator('[aria-selected="true"]').textContent(), 'ProgramH.264 · 1920×1080p30 · 8-bit 4:2:0 SDR',
       'each output over its details; the one shown is selected');
     await page.keyboard.press('End');
     assert.match(await page.locator(':focus').textContent(), /Aux 29/);
@@ -594,7 +596,8 @@ const {launch, openPage, bigShow} = require('./page_fixture.cjs');
     await showsTags([['15f', true], ['1:15', true]]);
     await page.evaluate(() => restFocus());
     const take = n => page.locator(`#keys .key:nth-child(${n}) .take`);
-    assert.match(await take(2).getAttribute('title'), /^Title · take off air at 1:15 · Shift: cut/);
+    // The key's tip (a hover over its name) says what a click does.
+    assert.match(await page.locator('#keys .key:nth-child(2) > .tip').textContent(), /^2 · Title.*Taketake off air at 1:15 · Shift: cut/);
     await Promise.all([sent(), take(2).click()]);
     const click = commands.splice(0)[0];
     assert(click.key === 'title' && !('fade_seconds' in click) && click.curve, 'a click takes the key at its own rate');
@@ -765,8 +768,10 @@ const {launch, openPage, bigShow} = require('./page_fixture.cjs');
     await count(1);
     await count(2);
     assert.deepEqual(await viewerOuts(), [first, other], '1 then 2 brings back the hidden output');
-    // The Signal flow tab and the graph view are gone, and nothing asks for the graph's port.
-    assert.equal(await page.locator('#tab-graph, #graph, #graph-link, #graph-open').count(), 0);
+    // The Signal flow tab and the graph view are gone, and nothing asks for the graph's port. The header's Graph link
+    // opens the external graph viewer (config.graph_url, test_webui.py) and stays hidden without one.
+    assert.equal(await page.locator('#tab-graph, #graph, #graph-open').count(), 0);
+    assert.equal(await page.locator('#graph-link').isHidden(), true);
     assert.deepEqual(requests.filter(url => url.includes(':22222')), []);
     assert.deepEqual(errors, []);
     await tbarUnderJitter(browser);

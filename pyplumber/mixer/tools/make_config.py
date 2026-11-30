@@ -35,7 +35,8 @@ def scene_documents(source_ids, width, height):
     return [{"id": scene.name, "items": [
         {"source": source_ids[p.source_index],
          "dst": {"x": round(p.x * sx), "y": round(p.y * sy),
-                 "w": round(p.width * sx), "h": round(p.height * sy)}, "fit": "contain"}
+                 "w": round(p.width * sx), "h": round(p.height * sy)}, "fit": "contain",
+         **({"filter": scene.scale_filter} if scene.scale_filter else {})}
         for p in scene.placements]} for scene in layouts.all_scenes(len(source_ids))]
 
 
