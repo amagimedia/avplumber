@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -10,6 +11,10 @@
 #include "../avutils.hpp"
 #include "../timeline.hpp"
 #include <avcpp/codeccontext.h>
+#if defined(HAVE_CUDA) && HAVE_CUDA
+// Before anything that includes libavutil/hwcontext_cuda.h: the CUDA loader's header comes first.
+#include "../pinned_frame_memory.hpp"
+#endif
 #include "../cuda_array_format.hpp"
 #include "../decoder_surfaces.hpp"
 #include "../hwaccel.hpp"
@@ -27,7 +32,11 @@ template<typename Child, typename DecoderContext, typename OutputFrame> class De
     public IReturnsObjects {
 protected:
     using Clock = std::chrono::steady_clock;
+    /// AVCodecContext::get_buffer2 as a callable: where a decoder's software frames are allocated.
+    using FrameBuffers = std::function<int(AVCodecContext *, AVFrame *, int)>;
     av::Codec codec_;
+    // Empty: libavcodec's own buffers. Declared before dec_, whose frames it must outlive.
+    FrameBuffers frame_buffers_;
     DecoderContext dec_;
     std::recursive_mutex mutex_;
     std::shared_ptr<IStreamsInput> input_hold_;
@@ -490,9 +499,10 @@ protected:
 #endif
     }
 public:
-    template<typename ...Ts> Decoder(std::unique_ptr<Source<av::Packet>> &&source, std::unique_ptr<Sink<OutputFrame>> &&sink, av::Stream &stream, const std::string codec_name, av::Dictionary options, std::string pixel_format, std::shared_ptr<HWAccelDevice> hwaccel, bool reinterpret = false):
+    template<typename ...Ts> Decoder(std::unique_ptr<Source<av::Packet>> &&source, std::unique_ptr<Sink<OutputFrame>> &&sink, av::Stream &stream, const std::string codec_name, av::Dictionary options, std::string pixel_format, std::shared_ptr<HWAccelDevice> hwaccel, bool reinterpret = false, FrameBuffers frame_buffers = {}):
         NodeSISO<av::Packet, OutputFrame>(std::move(source), std::move(sink)),
         codec_(codecFromName(codec_name)),
+        frame_buffers_(std::move(frame_buffers)),
         hwaccel_(hwaccel)
     {
         if (stream.direction() == av::Direction::Decoding) {
@@ -593,6 +603,13 @@ public:
             };
         }
 
+        if (frame_buffers_) {
+            // Asked from libavcodec's frame threads too, several at a time.
+            dec_.raw()->opaque = this;
+            dec_.raw()->get_buffer2 = [](AVCodecContext *cc, AVFrame *frame, int flags) {
+                return static_cast<Decoder *>(cc->opaque)->frame_buffers_(cc, frame, flags);
+            };
+        }
         if (avp::cuda::isArrayFormat(pixel_format_)) {
             const char *flags = options.get("hwaccel_flags");
             if (flags && std::string(flags).find("unsafe_output") != std::string::npos) {
@@ -921,7 +938,28 @@ public:
         // geometry and format come from options (video_size, pixel_format) when the decoder opens.
         const bool reinterpret = codec_name == "rawvideo" && cpar.codec_type == AVMEDIA_TYPE_VIDEO &&
                                  cpar.codec_id != AV_CODEC_ID_RAWVIDEO;
-        std::shared_ptr<Child> r = std::make_shared<Child>(src_edge->makeSource(), dst_edge->makeSink(), md->source_stream, codec_name, options, pixel_format, hwaccel, reinterpret);
+        // pinned_frames: software frames in page-locked host memory of the hwaccel's device, which
+        // a consumer (host_to_cuda) then hands to the GPU without copying them. The device is named
+        // by `hwaccel` whether or not it decodes this codec. true, or {"blocks", "budget_mib", "name"}.
+        FrameBuffers frame_buffers;
+        const Parameters pinned = params.value("pinned_frames", Parameters(false));
+        if (pinned.is_object() || (pinned.is_boolean() && pinned.get<bool>())) {
+#if defined(HAVE_CUDA) && HAVE_CUDA
+            if (!params.count("hwaccel")) throw Error("decoder: pinned_frames needs hwaccel, the CUDA device that will read the frames");
+            const std::string device = params["hwaccel"];
+            const Parameters settings = pinned.is_object() ? pinned : Parameters::object();
+            auto memory = InstanceSharedObjects<avp::PinnedFrameMemory>::get(nci.instance, device);
+            if (settings.count("budget_mib")) memory->askBudget(settings["budget_mib"].get<size_t>() << 20);
+            const std::string name = settings.value("name", params.value("name", in_codec + " decoder"));
+            auto pool = std::make_shared<avp::PinnedFramePool>(memory, InstanceSharedObjects<HWAccelDevice>::get(nci.instance, device),
+                                                              name, settings.value("blocks", 0));
+            pool->prepare(&cpar);
+            frame_buffers = [pool](AVCodecContext *cc, AVFrame *frame, int flags) { return pool->getBuffer(cc, frame, flags); };
+#else
+            throw Error("decoder: pinned_frames needs a HAVE_CUDA=1 build");
+#endif
+        }
+        std::shared_ptr<Child> r = std::make_shared<Child>(src_edge->makeSource(), dst_edge->makeSink(), md->source_stream, codec_name, options, pixel_format, hwaccel, reinterpret, std::move(frame_buffers));
         if (params.count("flush_magic")) {
             r->flush_magic_ = params["flush_magic"];
         }

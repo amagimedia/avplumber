@@ -308,8 +308,7 @@ def test_return_to_current_program_reaches_backend_during_pending_cut():
     asyncio.run(exercise())
 
 
-@pytest.mark.asyncio
-async def test_direct_is_on_by_default_and_mixer_settings_apply():
+def test_direct_is_on_by_default_and_mixer_settings_apply():
     class SettingsConnection(FakeConnection):
         async def command(self, command):
             if command.startswith("mixer.settings"):
@@ -318,16 +317,19 @@ async def test_direct_is_on_by_default_and_mixer_settings_apply():
                                    "wipe_file": "/media/w.mov"})
             return await super().command(command)
 
-    app = MixerTui("127.0.0.1", 7777, "mixer", fade_duration=0.5, wipe_file="")
-    assert app.direct_mode is True and app.default_transition == "cut"
-    app.connection = SettingsConnection()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        assert app.direct_mode is False
-        assert app.query_one("#fade_duration").value == "1.5"
-        assert app.query_one("#direct_transition").value == "wipe"
-        assert app.query_one("#wipe_file").value == "/media/w.mov"
-        assert str(app.query_one("#direct").label) == "Direct: OFF"
+    async def exercise():
+        app = MixerTui("127.0.0.1", 7777, "mixer", fade_duration=0.5, wipe_file="")
+        assert app.direct_mode is True and app.default_transition == "cut"
+        app.connection = SettingsConnection()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert app.direct_mode is False
+            assert app.query_one("#fade_duration").value == "1.5"
+            assert app.query_one("#direct_transition").value == "wipe"
+            assert app.query_one("#wipe_file").value == "/media/w.mov"
+            assert str(app.query_one("#direct").label) == "Direct: OFF"
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("color", [None, "#ffffff"])

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <string>
 
 namespace avp::mixer {
 
@@ -49,5 +50,10 @@ public:
         send(); // only a nonblocking enqueue; no GPU work or waits under this lock
     }
 };
+
+/// The subscription that says whether a scene slot takes the frames of the source whose fan-out
+/// node is `fan_out`. No frame goes through it: the orchestrator enables it with the slots'
+/// routes, and a producer that works on demand (a flattened scene) reads it.
+inline std::string slotDemandName(const std::string &fan_out) { return fan_out + "_slots"; }
 
 }

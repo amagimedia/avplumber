@@ -354,7 +354,7 @@ def test_preparation_progress_counts_cached_and_generated_assets(tmp_path, monke
     cached.write_bytes(b"cached")
     jobs = {cached: lambda _: pytest.fail("must reuse cached media"),
             generated: lambda path: path.write_bytes(b"generated")}
-    monkeypatch.setattr("demos.mixer.prepare_demo.plan", lambda *args: ({"sources": [], "scenes": []}, jobs, {}))
+    monkeypatch.setattr("demos.mixer.prepare_demo.plan", lambda *args, **kwargs: ({"sources": [], "scenes": []}, jobs, {}))
     monkeypatch.setattr("demos.mixer.prepare_demo.shutil.which", lambda name: name)
     updates = []
     prepare({}, tmp_path, progress=lambda done, total: updates.append((done, total)))
@@ -477,7 +477,7 @@ def test_hlg_pattern_is_built_once_per_variant_and_removed_after_the_run(tmp_pat
         prepare_demo.render_hlg(out, 96, 64, 4, 1, 0, "hevc_nvenc", "ffmpeg", "d", patterns, 3000)
         raise ValueError("encoder failed")
 
-    monkeypatch.setattr(prepare_demo, "plan", lambda *args: ({}, {tmp_path / "assets" / "d.mp4": failing_job}, {}))
+    monkeypatch.setattr(prepare_demo, "plan", lambda *args, **kwargs: ({}, {tmp_path / "assets" / "d.mp4": failing_job}, {}))
     monkeypatch.setattr(prepare_demo.shutil, "which", lambda name: name)
     with pytest.raises(ValueError, match="encoder failed"):
         prepare_demo.prepare({}, tmp_path)

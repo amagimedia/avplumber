@@ -21,9 +21,11 @@ NumPy and FFmpeg with NVENC. `--runtime-media-dir /media` writes container paths
 | `layouts` | Layout names and relative shares of scenes |
 | `seed` | Reproduces scene selection and geometry |
 | `canvas` | Dimensions, rate, format and color; see [config](config.md#canvas) |
-| `generation` | `seconds` (default 2), optional source `width` and `height` |
+| `generation` | `seconds` (default 2), optional source `width` and `height`; `short`: quarter-length graphics pack loops |
 | `alpha_background` | Allocated video source used behind transparent pages |
 | `renditions`, `clean_rendition`, `aux_buses`, `dsk` | Output/key settings copied into the show |
+| `graphics_pack` | `{"gallery": true \| false}` adds the [broadcast graphics pack](../../mixer_alpha/README.md) (11 file graphics with alpha as sources, 7 keys, 11 scenes, 12 with the format gallery's 16 more sources, and a stinger wipe) over the first six sources without alpha; landscape 8-bit 4:2:0 (`nv12`) canvases only. Its package and ticker keys start on unless `dsk` lists pages. Omitted or `false`: no pack. Setup's **Broadcast graphics pack** toggle |
+| `scene_edits` | Per scene id, the edits the web UI's Scene card applied live and Setup keeps for a restart; the planner applies them before the show is parsed (`pyplumber/mixer/scene_edits.py`): `flatten` (true/false), `added` (`[{"id", "source": <scene or source id>, "place": "full" \| "lower_third" \| "ticker" \| "top_left" \| "top_right" \| "bottom_left" \| "bottom_right" \| "custom", "box"?: {x, y, w, h}, "on"?}]`) and `removed` (item ids). `full` puts a scene where it was authored, 1:1, and a source over the canvas. An edit of a scene the show no longer has is dropped |
 | `browser_frame_queue` | Ordinary capture's outstanding-frame limit: 1–9, default 9. Formerly `browser_ring_size`, still read. See [configuration](config.md) |
 
 Largest-remainder rounding makes the weighted allocations sum to the total;
@@ -90,6 +92,9 @@ repeated file reads after the first pass.
 Layouts: `fullscreen`, `grid_2`, `grid_4`, `grid_8`, `grid_16`, `grid_32`,
 `grid_64`, `pip`, `random`, `alpha_overlay`. Grid orientation follows the canvas;
 later items draw above earlier ones. Alpha layouts require video and browser inputs.
+Grid items ask for `"filter": "area"`: every source pixel under a cell counts, so
+shrunk cells do not alias (a 2:1 or enlarged cell is one bilinear tap); the other
+layouts draw bilinear.
 
 ## Movie inputs
 

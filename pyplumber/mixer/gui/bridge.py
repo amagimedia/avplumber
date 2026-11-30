@@ -253,6 +253,28 @@ class MixerBridge:
     def status(self, timeout: float | None = None) -> dict:
         return json.loads(self.command(f"mixer.status {self.mixer}", timeout) or "{}")
 
+    # --- scene edits while the show runs (pyplumber/mixer/live_scenes.py) ---------------------
+
+    def scene_edit(self, request: dict) -> dict:
+        """mixer.scene_edit: the edit planned and being applied, or the mixer's refusal (AvpProtocolError)."""
+        try:
+            return json.loads(self.command("mixer.scene_edit " + json.dumps(request)) or "{}")
+        finally:
+            self.show_changed()
+
+    def scene_edit_status(self) -> dict:
+        return json.loads(self.command("mixer.scene_edit_status") or "{}")
+
+    def scene_edit_options(self, request: dict) -> dict:
+        return json.loads(self.command("mixer.scene_edit_options " + json.dumps(request)) or "{}")
+
+    def show_changed(self) -> None:
+        """What a show fixes when it is built changed while it runs (a scene edit): the next state
+        asks for the settings again instead of the copy kept for STATIC_TTL_S."""
+        with self._state_lock:
+            self._static = None
+            self._changed_at = time.monotonic()
+
     def state(self, timeout: float | None = None) -> dict:
         """Everything the page redraws from, in one poll. Polls within STATE_TTL_S of each
         other share one reply, and a poll arriving while another is in flight waits for it,
@@ -318,6 +340,13 @@ class MixerBridge:
                                   if bus.get("id") in static["aux_layouts"] else bus for bus in buses]
         if state["settings"].get("dsk_keys"):
             state.update(self.keys(timeout))
+        if state["settings"].get("scene_keys") or (state["settings"].get("live_scenes") or {}).get("revision"):
+            # Upstream keys' on, opacity and level per scene, which the same scene shows on every bus.
+            state["scene_keys"] = json.loads(self.command("mixer.scene_keys_status", timeout) or "{}")
+            # Its revision counts the scene edits applied while the show runs: one made through
+            # another page or the TUI changed the settings kept here, which are fetched again.
+            if state["scene_keys"].get("revision", 0) != (state["settings"].get("live_scenes") or {}).get("revision", 0):
+                self._static = None
         if state["settings"].get("audio_sources"):
             state["audio_gain"] = self.audio_gain(timeout)
         if state["settings"].get("audio_processors"):
@@ -325,12 +354,12 @@ class MixerBridge:
         return state
 
     def take(self, request: dict):
-        """Returns the mixer's answer to an aux, aux_layout, aux_page or dsk command; for a take, whether it was sent
+        """Returns the mixer's answer to an aux, aux_layout, aux_page, dsk or item command; for a take, whether it was sent
         (False when a newer program take superseded it unsent)."""
         command = request.get("command")
         if command == "lever":
             return self.lever(request)
-        if command in ("dsk", "ftb", "audio_gain", "audio_processor", *AUX_COMMANDS):
+        if command in ("dsk", "ftb", "item", "audio_gain", "audio_processor", *AUX_COMMANDS):
             payload = {k: v for k, v in request.items() if k != "command"}
             try:
                 result = json.loads(self.command(f"mixer.{command} " + json.dumps(payload)) or "{}")

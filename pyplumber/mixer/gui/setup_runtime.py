@@ -22,7 +22,7 @@ from ..dmabuf_inputs import BrowserStartupUnsettled
 from ..thumbnail import encode_options, is_thumbnail, reserve_buses
 from pyplumber.mixer.tools.extra_aux import aux_encode, extra_buses
 import pyplumber.mixer.tools.janus_mountpoints as janus_mountpoints
-from pyplumber.mixer.color import default_codec
+from pyplumber.mixer.color import TEN_BIT_FORMATS, default_codec
 from pyplumber.mixer.control import AvpProtocolError
 from pyplumber.mixer.aux_layout import parse_layout
 from pyplumber.mixer.config import ConfigError, aux_fps, aux_label, parse, parse_aux_buses, rate_json, rate_weight
@@ -65,8 +65,8 @@ def extra_aux_limit(profile, cfg, encodes, *, reserve_clean=False):
     Applications may reserve a clean program even while it is disabled.
     """
     nvenc = profile["nvenc"]
-    mode = for_mode(profile, 8 if cfg.working_format == "nv12" else 10,
-                    "422" if cfg.working_format == "p210le" else "420")
+    mode = for_mode(profile, 10 if cfg.working_format in TEN_BIT_FORMATS else 8,
+                    "422" if cfg.working_format in ("p210le", "nv16") else "420")
     # 29.97 and 59.94 are weighed as 30 and 60 (config.rate_weight), as the profiles measured them.
     def share(width, height, fps, codec, preset):
         return rate_weight(fps) * width * height / (1920 * 1080) * nvenc["pct_per_fps"]["hevc" if "hevc" in codec else "h264"][preset]
@@ -195,7 +195,8 @@ class SetupRuntime:
                 self.phase, self.message = "error", f"Mixer exited ({self.process.returncode}). Apply to retry."
             return dict(phase=self.phase, message=" ".join(filter(None, (self.message, self.janus_error))),
                         settings=self.settings, revision=self.revision, instance_type=self.instance_type,
-                        profile=self.profile, aux_buses=self.aux_buses, janus_api=bool(self.janus_api))
+                        profile=self.profile, aux_buses=self.aux_buses, janus_api=bool(self.janus_api),
+                        scene_edits=self.scene_edits())
 
     def _status(self, phase, message):
         with self.lock:
@@ -256,11 +257,18 @@ class SetupRuntime:
         # An adopted explicit show can declare the same setup metadata as a generated recipe.
         stored = json.loads(self.recipe_path.read_text()) if self.recipe_path.exists() else previous
         own, extra = _split_aux((previous or stored).get("aux_buses", []), stored)
+        self._list_aux(own)
+        self.extra_ports = _ports(extra)
+        return previous, own, extra
+
+    def _list_aux(self, own):
         self.aux_buses = [{"id": b["id"], "label": aux_label(b["id"], b.get("label", ""), b.get("layout")),
                            "full_rate": b.get("full_rate", False),
                            **({"thumbnail": True} if is_thumbnail(b) else {})} for b in own]
-        self.extra_ports = _ports(extra)
-        return previous, own, extra
+
+    def own_aux_buses(self, own, recipe):
+        """The instance's own buses a setup of *recipe* keeps; an application may add or drop some."""
+        return own
 
     def _preserve_aux(self, recipe, show):
         """Keep instance outputs while replacing the generic sources and scenes: each bus keeps its
@@ -268,6 +276,7 @@ class SetupRuntime:
         at its encode settings. The setup's extra buses follow the own ones: as many as asked for, within
         the NVENC budget, which the show's encodes must fit without them."""
         previous, own, extra = self._previous_show()
+        own = self.own_aux_buses(own, recipe)
         if "max_compositor_layers" in previous:
             recipe["max_compositor_layers"] = show["max_compositor_layers"] = previous["max_compositor_layers"]
         wanted, encodes = recipe["setup"]["extra_aux"], recipe["setup"]["encodes"]
@@ -276,6 +285,7 @@ class SetupRuntime:
             reserved = reserve_buses({**show, "aux_buses": own + extra}, len(extra),
                                       encode_options(recipe["source_thumbnails"]))
             own = [b for b in own if not is_thumbnail(b)] + [b for b in reserved if is_thumbnail(b)]
+        self._list_aux(own)
         for bus in own:
             if is_thumbnail(bus):
                 continue
@@ -347,6 +357,66 @@ class SetupRuntime:
                 if bus is not None and any(bus.get(k) != v for k, v in fields.items()):
                     bus.update(fields)
                     write_atomic(path, json.dumps(doc, indent=2) + "\n")
+
+    def edit_scene(self, scene_id, flatten=None, add=None, remove=None):
+        """An operator's edit of scene *scene_id*, applied to the running show live and then kept:
+        *flatten* (a boolean), *add* ({"source": a scene or a source with alpha of the show, "place",
+        "box"?, "id"?, "on"?}) or *remove* (an item id). The edit is first planned as a restart would
+        take it (the saved recipe's ``scene_edits`` with it, through the planner); the mixer then
+        applies it (mixer.scene_edit, pyplumber/mixer/live_scenes.py) or refuses it with the reason.
+        Only once the mixer reports it applied are the recipe and the show file written, so a later
+        restart builds the same show; a refusal or a failure keeps nothing (ValueError with the
+        reason). Returns {"scene", "edits": the scene's stored edits, "applied", "warnings"}."""
+        from pyplumber.mixer import scene_edits
+        op = {k: v for k, v in (("flatten", flatten), ("add", add), ("remove", remove)) if v is not None}
+        if len(op) != 1:
+            raise ValueError("A scene edit is one of flatten, add or remove")
+        with self.lock:
+            self._check_idle()
+            if not self.recipe_path.exists() or not self.config_path.exists():
+                raise ValueError("Scene edits need a show made by Setup: apply a setup first")
+            recipe = json.loads(self.recipe_path.read_text())
+            show = json.loads(self.config_path.read_text())   # the running show, earlier edits in it
+            edits = scene_edits.apply_op(recipe.get("scene_edits", {}), scene_id, op, show)
+            entry = (edits.get(scene_id, {}).get("added") or [None])[-1] if "add" in op else None
+            candidate = {**recipe, "scene_edits": edits}
+            self.plan(candidate)   # raises the parser's error, which names the scenes on its path
+            live = {"scene": scene_id, **op}
+            if entry is not None:   # the id the stored edit gives the item, so a restart names it alike
+                live["add"] = {**op["add"], "id": entry["id"]}
+            result = self._apply_live(live)
+            write_atomic(self.recipe_path, json.dumps(candidate, indent=2) + "\n")
+            op = {k: v for k, v in live.items() if k != "scene"}
+            write_atomic(self.config_path, json.dumps(scene_edits.edited(show, scene_id, op), indent=2) + "\n")
+            return {"scene": scene_id, "edits": edits[scene_id], "applied": True, **result}
+
+    def _apply_live(self, request, timeout=8.0):
+        """mixer.scene_edit *request* on the running mixer, waited for until it lands; raises
+        ValueError with the mixer's reason when it is refused or fails (nothing changed then)."""
+        from pyplumber.mixer.control import AvpProtocolError
+        try:
+            reply = self.bridge.scene_edit(request)
+        except AvpProtocolError as exc:
+            raise ValueError(str(exc).split("ConfigError: ", 1)[-1]) from None
+        deadline = time.monotonic() + timeout
+        while True:
+            status = self.bridge.scene_edit_status()
+            last = status.get("last") or {}
+            if last.get("edit") == reply.get("edit") and last.get("state") != "applying":
+                break
+            if time.monotonic() > deadline:
+                raise ValueError("The mixer did not apply the edit in time; nothing was kept")
+            time.sleep(0.05)
+        self.bridge.show_changed()
+        if last["state"] != "applied":
+            raise ValueError(last.get("error") or "The mixer could not apply the edit; nothing changed")
+        return {"revision": status.get("revision", 0), "warnings": last.get("warnings", [])}
+
+    def scene_edits(self):
+        """The saved recipe's scene edits: what a restart of the show keeps (the running show has them)."""
+        with suppress(OSError, ValueError):
+            return json.loads(self.recipe_path.read_text()).get("scene_edits", {})
+        return {}
 
     # Beside the show's settings, not in them: an Apply rewrites the show file.
     def source_banks(self):
@@ -529,7 +599,9 @@ class SetupRuntime:
                     expected.update(f"janus_{o['rendition']}_encoded" for o in outputs.get("program_outputs", [])[1:])
                     expected.update(f"janus_{o['rendition']}_encoded" for o in outputs.get("preview_outputs", [])
                                     if o["bus"].startswith("clean_"))
-                    expected.update(f"aux_{bid}_encoded" for bid in outputs.get("aux_buses", []))
+                    # A bus shown on its local monitor only (MixerOptions.local_aux_previews) has no encoder.
+                    expected.update({f"aux_{bid}_encoded" for bid in outputs.get("aux_buses", [])}
+                                    & {q["name"] for q in queues})
                     encoded = {q["name"] for q in queues if q["enqueued_total"] > 0}
                     ready = expected <= encoded
                     last_problem = "waiting for encoded output"

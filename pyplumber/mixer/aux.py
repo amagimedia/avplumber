@@ -11,6 +11,7 @@ from ..node import InternalNode
 from .aux_layout import (base_composition, base_sources, check_assignments, count, draws_program, layout_cells,
                          page_count, page_grid, parse_layout, pvw_layouts, pvw_sources)
 from .config import ConfigError, rate_number, rate_pair
+from .color import Color
 from . import thumbnail
 
 
@@ -51,7 +52,8 @@ class AuxBus:
         self.node_name = f"{self.prefix}_comp"
         self.follower = f"{self.prefix}_pvw"
         self.hwaccel = f"{self.prefix}_gpu"
-        self.edges = [f"{self.prefix}_source_{i}" for i in range(len(cfg.sources))]
+        # One input per pad: per declared source, then per flatten slot (config.MixerConfig.pad_names).
+        self.edges = [f"{self.prefix}_source_{i}" for i in range(cfg.pad_count)]
         # The finished program reaches the bus a frame after the sources it is made of. Matching it
         # back (default_pgm_delay_frames) keeps every other input at the normal latency.
         self.pgm_edge = f"{self.prefix}_pgm" if draws_program(cfg, bus.layouts) else None
@@ -59,11 +61,12 @@ class AuxBus:
         self.output_edge = f"{self.prefix}_out"
         self.lock = threading.Lock()
         self.listener, self.error, self.follower_status = None, "", {}
+        self.local = False   # shown on its local monitor only, without an encoder
         self.layout, self.scenes = bus.layout, list(bus.scenes)
         self.checked_at = time.monotonic()
         self.revision = uuid.uuid4().hex
-        for source, edge in zip(cfg.sources, self.edges):
-            mixer.add_aux_destination(source.id, edge)
+        for pad, edge in zip(cfg.pad_names(), self.edges):
+            mixer.add_aux_destination(pad, edge)
 
     def inputs(self):
         return [*self.edges, self.pgm_edge] if self.pgm_edge else self.edges
@@ -144,11 +147,19 @@ class AuxBus:
                 "graph": self.mixer.backend.conversion("sdr", storage, source=self.cfg.out_color,
                                           source_format=self.cfg.working_format, tonemap=r.tonemap or "clip"),
             }))
+        monitor_dir = getattr(options, "dmabuf_monitor_dir", "")
+        # Watched in the desktop app only: the bus needs no encoder, Janus stream or RTCP listener.
+        local = self.local = bool(monitor_dir and getattr(options, "local_aux_previews", False) and r.target == "janus")
+        if monitor_dir:
+            from .dmabuf_outputs import tap_monitor
+            converted = tap_monitor(self.avp, self.api, self.mixer.backend, monitor_dir,
+                                    "aux_" + self.bus.id, converted, Color.parse("sdr"),
+                                    storage, self.group, self.hwaccel, through=not local)
         if r.target == "mxl":
             from .application import _build_record_output
             _build_record_output(self.avp, self.api, converted, r, codec=r.codec, enc_format=storage, color={},
                                  prefix=self.prefix, group=self.group, failure_mode="off")
-        self.listener = None if r.target == "mxl" else build_janus_output(
+        self.listener = None if local or r.target == "mxl" else build_janus_output(
             self.avp, self.api, converted,
             JanusVideoConfig(host=options.janus_host, video_port=r.port,
                              bitrate_kbps=r.bitrate_kbps, ssrc=options.janus_video_ssrc + r.port,
@@ -197,6 +208,17 @@ class AuxBus:
             if node == self.follower:
                 self.follower_status = {"error": str(exc)}
             return None
+
+    def rebind(self, cfg):
+        """The show as a live scene edit left it (live_scenes.py): every scene's preview layers and
+        the slots' layers again, under a new revision. Its pads are the same (one per declared
+        source and flatten slot, fixed at build). Returns the revision sent."""
+        with self.lock:
+            self.cfg, self.error = cfg, ""
+            if self.layout.get("preset") == "source_pages":   # a page may have gone with a flattened scene
+                self.layout = {**self.layout, "page": min(self.layout["page"], page_count(cfg) - 1)}
+            self._send()
+            return self.revision
 
     def _send(self):
         """The current layout under a new revision to the follower."""

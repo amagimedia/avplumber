@@ -101,6 +101,14 @@ int main() {
     assert(configured[0].crop_x == 16 && configured[0].filter.mode == ScaleFilter::Multisample && configured[0].filter.samples == 8);
     applyLayerMetadata(configured, R"({"0":{"dst_w":80,"dst_h":44,"filter":"bicubic"}})");
     assert(configured[0].filter.mode == ScaleFilter::Bicubic && configured[0].filter.samples == 8);
+    // linear_light is off unless a layer asks for it, kept like the other settings, and described
+    // only where it applies: under the filters that average taps.
+    auto lit = parseLayersArray(Parameters::parse(R"([{"input":0,"dst_w":80,"dst_h":44,"filter":"auto","linear_light":true}])"));
+    assert(!defaults.linear_light && lit[0].filter.linear_light && !(lit[0].filter == automatic[0].filter));
+    assert(describeDrawOps(resolveDrawOps(sources, lit, 640, 360, AV_PIX_FMT_NV12)).find("area linear-light") != std::string::npos);
+    applyLayerMetadata(lit, R"({"0":{"dst_w":640,"dst_h":360}})");
+    assert(lit[0].filter.linear_light && averagesTaps(ScaleFilter::Multisample) && !averagesTaps(ScaleFilter::Bicubic));
+    assert(describeDrawOps(resolveDrawOps(sources, lit, 640, 360, AV_PIX_FMT_NV12)).find("linear-light") == std::string::npos);
     // Values outside the settings' ranges are errors.
     for (const char *bad : {R"([{"filter":"lanczos"}])", R"([{"samples":6}])", R"([{"bicubic_above":0.5}])",
                             R"([{"multisample_above":0}])", R"([{"filter":3}])"}) {

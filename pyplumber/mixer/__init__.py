@@ -5,7 +5,14 @@ and Janus output, on top of the pyplumber engine API.
 ``pyplumber.mixer.control`` and the other pure-Python helpers work without it.
 """
 
+from typing import TYPE_CHECKING
+
 from .models import MixerScene, MixerSource
+
+if TYPE_CHECKING:   # what __getattr__ imports when first used, named for type checkers
+    from .application import MixerApplication, MixerOptions, SourceContext, build_application, run_application
+    from .graph import MixerGraphBuilder
+    from .source import SourceMove, source_compositor
 
 __all__ = ["MixerGraphBuilder", "MixerScene", "MixerSource", "MixerOptions", "MixerApplication",
            "SourceContext", "build_application", "run_application", "SourceMove", "source_compositor"]

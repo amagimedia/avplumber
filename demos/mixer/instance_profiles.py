@@ -40,7 +40,7 @@ INSTANCE_PROFILES = {
         # above which the GPU-side SDR-to-HLG work saturates NVDEC, and 61 of 75 at 60, where 64 ran
         # out of GPU compute. HLG 4:2:2 costs more GPU per source: 55 at 60 fps keeps the margin of
         # 61 at 4:2:0 (61 and 57 ran at GPU p95 92-96%); 81 at 25/30 fps is not measured (90 passed).
-        "mode_share": {"8:420": 1.0, "10:420": 0.82, "10:422": 0.74},
+        "mode_share": {"8:420": 1.0, "8:422": 0.74, "10:420": 0.82, "10:422": 0.74},
         # SDR + HLG decodes: about 1100 decoded frames/s keeps NVDEC near 90% (40 streams at 25 fps
         # measured 81%), at most 40 streams.
         "nvdec_decodes": {25: 40, 30: 36, 50: 22, 60: 18},
@@ -83,7 +83,7 @@ INSTANCE_PROFILES = {
         # the limit (46% idle), and 100 at 60 (41, 40, 19; CPU 47% idle) less the decode below.
         "sources": {25: 170, 30: 170, 50: 110, 60: 99},
         # The 10-bit canvases have their own limits (mode_limits), not a share of the SDR total.
-        "mode_share": {"8:420": 1.0, "10:420": 1.0, "10:422": 1.0},
+        "mode_share": {"8:420": 1.0, "8:422": 1.0, "10:420": 1.0, "10:422": 1.0},
         # H.264: 83 decodes at 30 fps ran NVDEC at 88-89%; 41 at 60 fps ran it at 91% beside 15 and
         # beside 19 uploads, so 40.
         "nvdec_decodes": {25: 83, 30: 83, 50: 48, 60: 40},
@@ -143,6 +143,10 @@ INSTANCE_PROFILES = {
     },
 }
 
+# Until NV16 capacity is measured, use the P210 limits for the same chroma sampling.
+l4_modes = INSTANCE_PROFILES[InstanceType.NVIDIA_L4]["mode_limits"]
+l4_modes["8:422"] = deepcopy(l4_modes["10:422"])
+
 # Opt-in measured HEVC fixtures and fixed CUarray pools; the linear
 # profiles retain their decoder contracts and capacities.
 INSTANCE_PROFILES[InstanceType.NVIDIA_L4_CUARRAY] = deepcopy(INSTANCE_PROFILES[InstanceType.NVIDIA_L4])
@@ -191,6 +195,14 @@ for limits in geforce["mode_limits"].values():
     limits.pop("nvenc_max_outputs")
 INSTANCE_PROFILES[InstanceType.GEFORCE] = geforce
 
+# Alpha clips (ProRes 4444, QuickTime Animation...) are decoded by libavcodec on the host's CPUs,
+# four threads a clip, beside the show: by rate, how many Setup offers, on every canvas (no mode_limits
+# entry: the decode does not depend on the canvas format, the GPU's conversion is a small share). Conservative
+# figures, not yet measured beside a full show on these instances; a desktop has the cores for twice as many.
+for _type, _profile in INSTANCE_PROFILES.items():
+    _profile["alpha_clips"] = ({25: 4, 30: 4, 50: 2, 60: 2} if _type is InstanceType.GEFORCE
+                               else {25: 2, 30: 2, 50: 1, 60: 1})
+
 # Reference points for a GPU without measurements: Turing and Ampere scale from the T4, Ada and
 # newer from the L4 with CUarray decode, by their NVDEC and NVENC counts (gpu_spec, from NVIDIA's
 # support matrix) and the VRAM free at start, and never above the reference. The T4's peak memory
@@ -227,6 +239,8 @@ def geforce_profile(spec):
         profile["canvas"]["decoder_pool_budget_mib"] = int(profile["canvas"]["decoder_pool_budget_mib"] * shares["memory"])
     profile["nvenc"]["budget_pct"] = round(profile["nvenc"]["budget_pct"] * shares["encode"])
     profile["nvenc"]["max_outputs"] = 12
+    # The desktop's CPUs decode the alpha clips, whatever the GPU: its own figures, not the reference instance's.
+    profile["alpha_clips"] = dict(INSTANCE_PROFILES[InstanceType.GEFORCE]["alpha_clips"])
     profile["reference_profile"] = reference.value
     profile["scaled_from"] = {"name": spec.name, "nvdec": spec.nvdec, "nvenc": spec.nvenc,
                               "free_mib": spec.free_mib, "known": spec.known, "reference": reference.value,

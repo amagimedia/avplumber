@@ -122,6 +122,17 @@ class FakeMixer:
     def add_scene(self, name, sources, *, routes=None):
         self.scenes[name] = {"sources": sources, "routes": routes}
 
+    def add_flatten_slot(self, names, inputs, fed):
+        self.flatten_slots = getattr(self, "flatten_slots", [])
+        self.flatten_slots.append({"names": names, "inputs": inputs, "fed": set(fed), "scene": None})
+        return len(self.flatten_slots) - 1
+
+    def set_flatten_scene(self, k, name, layers, **parameters):
+        self.flatten_slots[k]["scene"] = (name, layers, parameters)
+
+    def flattened_on_demand(self, source):
+        return True
+
     def set_initial_scene(self, name, slot):
         self.initial_scene = (name, slot)
 
@@ -168,7 +179,7 @@ def fake_api():
         "FilterAudio": "filter_audio", "FilterVideo": "filter_video",
         "ResampleAudioForwardChannels": "resample_audio_forward_channels",
         "ForceFPS": "force_fps", "ForceKeyFrame": "force_key_frame", "Input": "input", "InputRec": "input_rec",
-        "IpcDmabufSource": "ipc_dmabuf_source", "MixerCompositor": "mixer_compositor", "MixerKeyer": "mixer_keyer", "MixerDelivery": "mixer_delivery",
+        "IpcDmabufSink": "ipc_dmabuf_sink", "IpcDmabufSource": "ipc_dmabuf_source", "MixerCompositor": "mixer_compositor", "MixerKeyer": "mixer_keyer", "MixerDelivery": "mixer_delivery",
         "Mux": "mux", "MuxNb": "mux_nb", "OutputNb": "output_nb", "OneToMany": "one_to_many", "Output": "output", "PreheatVideoRouter": "preheat_video_router",
         "RawVideoFileCuda": "raw_video_file_cuda", "Realtime": "realtime", "RepeatLastFrame": "repeat_last_frame",
         "ResampleAudio": "resample_audio",
@@ -411,7 +422,7 @@ def test_large_catalogue_keeps_paging_without_geometry_filters():
     assert mixer.scenes["grid_16_page_4"]["routes"] == {"source_0": 64}
 
 
-@pytest.mark.parametrize("working_format,storage", [("nv12", "nv12"), ("p010le", "p010le"), ("p210le", "p010le")])
+@pytest.mark.parametrize("working_format,storage", [("nv12", "nv12"), ("nv16", "nv12"), ("p010le", "p010le"), ("p210le", "p010le")])
 def test_a_large_catalogue_is_normalized_in_the_decoders_storage_at_the_working_depth(working_format, storage):
     # 4:2:0 as NVDEC decodes it: a source already at the canonical size is passed on undrawn, and
     # the routed slots' color graphs make 4:2:2 only for the slots that are on screen.
@@ -1185,6 +1196,7 @@ def test_settings_carry_the_encode_load_of_clean_and_dirty_renditions(tmp_path, 
     monkeypatch.setattr(mc, "probe_video_stream", lambda _path: {"codec": "hevc", "width": 1920, "height": 1080, "fps": 30.0})
     app, _ = _dsk_app(tmp_path, monkeypatch, renditions, canvas={**CONFIG["canvas"], "working_format": "p210le", "color": "hlg"})
     settings = json.loads(app.avp.commands_registered["mixer.settings"](""))
+    assert (settings["canvas"]["working_format"], settings["canvas"]["transfer"]) == ("p210le", "hlg")
     assert settings["encode_by_codec"] == [{"codec": "h264", "sessions": 2, "fps": 90}, {"codec": "hevc", "sessions": 1, "fps": 60}]
     assert settings["decode"] == {"count": 1, "fps": 30.0, "mpix_s": 62.21, "by_codec": [{"codec": "hevc", "sources": 1, "fps": 30.0}]}
 
@@ -1239,7 +1251,9 @@ def test_scene_blend_rejects_non_boolean_values(value):
 
 
 @pytest.mark.parametrize("blend", [False, True])
-def test_browser_alpha_preservation_follows_scene_blending(tmp_path, monkeypatch, blend):
+def test_a_browser_page_keeps_its_alpha_whether_a_scene_blends_it_or_not(tmp_path, monkeypatch, blend):
+    """Every page keeps its premultiplied alpha, so a key or a layer can take it later without a new
+    graph; only an item with blend draws it."""
     from pyplumber.mixer import dmabuf_inputs
     (tmp_path / "page.sock").touch()
     monkeypatch.setattr(dmabuf_inputs, "rest_request", fake_browser_rest)
@@ -1250,8 +1264,8 @@ def test_browser_alpha_preservation_follows_scene_blending(tmp_path, monkeypatch
     app = build_application(GraphOptions(config=str(path), output="p.mp4", dmabuf_socket_dir=str(tmp_path)),
                             api=fake_api())
     nodes = {n.parameters.get("name"): n.parameters for n in app.avp.nodes}
-    assert nodes["input_1_to_cuda"]["drop_alpha"] is not blend
-    assert dict(FakeMixer.instances[-1].sources)["page"]["premultiplied_alpha"] is blend
+    assert nodes["input_1_to_cuda"]["drop_alpha"] is False
+    assert dict(FakeMixer.instances[-1].sources)["page"]["premultiplied_alpha"] is True
     layer = FakeMixer.instances[-1].scenes["overlay"]["sources"]["page"]
     assert layer.get("blend", False) is blend
 
@@ -1403,16 +1417,21 @@ def test_config_builds_one_chain_per_source_with_alias_fanout(tmp_path, monkeypa
     assert json.loads(application.avp.commands_registered["mixer.settings"]("")) == {
         "source_count": 2, "browser_frame_queue": 6,
         "preview_codecs": [],
-        "canvas": {"width": 1920, "height": 1080, "fps": 60, "working_format": "nv12"},
-        "source_counts": {"video": 1, "browser": 1, "mxl": 0, "ndi": 0, "v210": 0, "nv12": 0, "p010": 0}, "hdr_video": 0,
+        "canvas": {"width": 1920, "height": 1080, "fps": 60, "working_format": "nv12", "transfer": "sdr"},
+        "source_counts": {"video": 1, "browser": 1, "mxl": 0, "ndi": 0, "v210": 0, "nv12": 0, "p010": 0, "alpha": 1}, "hdr_video": 0,
+        "alpha_sources": [{"id": "page", "kind": "browser", "alpha_label": "web", "layout": "native", "label": "page",
+                           "width": 1920, "height": 1080, "on_demand": False}],
         "inputs": [["cam", "video"], ["cam", "video"], ["page", "browser"]],
+        "live_scenes": {"revision": 0, "slots": 0, "free": 0},
         "audio_sources": [],
         "direct": False, "fade_seconds": 0.8, "fade_curve": "linear", "fade_color": None, "move_unmatched": "fade", "transition": "cut",
         "wipe_file": "/media/swoosh.mov",
         "default_wipe": "swoosh",
         "wipes": [{"id": "swoosh", "name": "swoosh", "path": "/media/swoosh.mov",
                    "duration_seconds": 0.0}],
-        "encode_by_codec": [{"codec": "h264", "sessions": 1, "fps": 60}]}
+        "encode_by_codec": [{"codec": "h264", "sessions": 1, "fps": 60}],
+        # The page blends by default: listed with the scene's keys, even as its bottom layer.
+        "scene_keys": {"pip": [{"id": "", "source": "page", "alpha_label": "web", "on": True, "opacity": 1.0, "z": 0}]}}
     # The settings name the compositor's inputs in the order the graph registered them.
     inputs = json.loads(application.avp.commands_registered["mixer.settings"](""))["inputs"]
     assert [source for source, _ in inputs] == [name.partition("#")[0] for name, _ in mixer.sources]
@@ -1427,7 +1446,7 @@ def test_example_configuration_uses_placeholder_locations_and_valid_layers():
     for source in cfg.sources:
         if source.kind == "browser":
             assert source.location == f"https://<host>/{source.id}"
-        else:
+        elif source.kind != "scene":   # a flattened scene is rendered here: it names no place
             assert source.location.startswith("<path>/")
     assert all(w.path.startswith("<path>/") for w in cfg.wipes)
     cfg = mc.with_probed_sizes(cfg, probe=lambda _location: (1920, 1080))
@@ -2232,20 +2251,22 @@ def test_dsk_keys_the_program_after_the_mixer_with_one_small_program_clocked_pas
     app, nodes = _dsk_app(tmp_path, monkeypatch, [{"id": "sdr", "port": 5004}])
     keyer = nodes["dsk_comp"]
     assert keyer["type"] == "mixer_keyer"
-    # The last input is the fade to black: nothing feeds it; the keyer holds a black frame there.
-    assert keyer["src"] == ["mixer_final_out", "dsk_key_bug", "dsk_key_strap", "dsk_ftb"]
-    assert keyer["subscriptions"] == ["", "dsk_key_bug", "dsk_key_strap", ""]
-    assert keyer["ftb_input"] == 3 and keyer["mixer"] == "mixer"
-    assert [(edge, size) for edge, size in app.avp.edges.plans if edge.startswith("dsk_key_")] == [
-        ("dsk_key_bug", 2), ("dsk_key_strap", 2)]
+    # One input per source of the keyer's pool (here the page both keys share), then the fade
+    # to black: nothing feeds it; the keyer holds a black frame there.
+    assert keyer["src"] == ["mixer_final_out", "dsk_src_0", "dsk_ftb"]
+    assert keyer["subscriptions"] == ["", "dsk_src_0", ""]
+    assert keyer["ftb_input"] == 2 and keyer["ftb_layer"] == 3 and keyer["mixer"] == "mixer"
+    assert keyer["key_sources"] == [1, 1]   # both keys draw the page's one input
+    assert [(edge, size) for edge, size in app.avp.edges.plans if edge.startswith("dsk_")] == [("dsk_src_0", 2)]
     assert keyer["clock_input"] == 0 and "latency_ms" not in keyer
     assert keyer["max_layers"] == 4 and keyer["metadata_key"] == "dsk_layers_v1"
-    assert keyer["layers"][3] == {"input": 3, "dst_x": 0, "dst_y": 0, "dst_w": 1920, "dst_h": 1080, "z": 3, "blend": True}
+    assert keyer["layers"][3] == {"input": 2, "dst_x": 0, "dst_y": 0, "dst_w": 1920, "dst_h": 1080, "z": 3, "blend": True}
     assert keyer["layers"][0] == {"dst_x": 0, "dst_y": 0, "dst_w": 1920, "dst_h": 1080}
-    assert keyer["layers"][1] == {"input": 1, "dst_x": 1700, "dst_y": 40, "dst_w": 160, "dst_h": 90, "z": 1, "blend": True}
+    assert keyer["layers"][1] == {"input": 1, "dst_x": 1700, "dst_y": 40, "dst_w": 160, "dst_h": 90, "z": 1, "blend": True,
+                                  "fit": "stretch"}
     assert keyer["layers"][2]["dst_w"] == 1920 and keyer["layers"][2]["blend"] is True
-    assert keyer["active_inputs"] == 0b011   # program plus the key declared on
-    assert FakeMixer.instances[-1].aux_routes == [("page", "dsk_key_bug"), ("page", "dsk_key_strap")]
+    assert keyer["active_inputs"] == 0b011   # program plus the key declared on (mask bits are layers)
+    assert FakeMixer.instances[-1].aux_routes == [("page", "dsk_src_0")]
     # Keys need their alpha even when no scene blends the page.
     assert nodes["input_1_to_cuda"]["drop_alpha"] is False
     # No clean rendition: no split, the only encoder reads the keyed program.
@@ -2253,12 +2274,13 @@ def test_dsk_keys_the_program_after_the_mixer_with_one_small_program_clocked_pas
     assert nodes["scale_sdr"]["src"] == "program_measured"
 
 
-def test_dsk_composes_the_whole_canvas_unless_a_key_says_its_rectangle_is_enough(tmp_path, monkeypatch):
+def test_dsk_composes_every_key_within_its_rectangle(tmp_path, monkeypatch):
     _, nodes = _dsk_app(tmp_path, monkeypatch, [{"id": "sdr", "port": 5004}])
-    assert nodes["dsk_comp"]["bounded_keys"] == []
+    assert nodes["dsk_comp"]["bounded_keys"] is True and nodes["dsk_comp"]["max_viewports"] == 3
+    # The old per-key opt-in is accepted and changes nothing.
     keys = [{**key, "bounded": i == 1} for i, key in enumerate(DSK_KEYS["keys"])]
     _, nodes = _dsk_app(tmp_path, monkeypatch, [{"id": "sdr", "port": 5004}], dsk={**DSK_KEYS, "keys": keys})
-    assert nodes["dsk_comp"]["bounded_keys"] == [2]   # the second key's input; input 0 is the program
+    assert nodes["dsk_comp"]["bounded_keys"] is True
 
 
 def test_dsk_clean_and_dirty_renditions_each_keep_sdr_and_hdr(tmp_path, monkeypatch):
@@ -2481,8 +2503,8 @@ def test_mixer_fade_rejects_an_unknown_curve():
 
 
 @pytest.mark.parametrize("dsk,message", [
-    ({"keys": [{"id": "k", "source": "cam"}]}, "browser source"),
-    ({"keys": [{"id": f"k{i}", "source": "page"} for i in range(5)]}, "at most 4 keys"),
+    ({"keys": [{"id": "k", "source": "cam"}]}, "source must have alpha"),
+    ({"keys": [{"id": f"k{i}", "source": "page"} for i in range(5)], "budget_ms": 0.5}, "estimated at"),
     ({"keys": [{"id": "k", "source": "page"}, {"id": "k", "source": "page"}]}, "duplicate"),
     ({"keys": [{"id": "k", "source": "page", "on": 1}]}, "on must be a boolean"),
     ({"keys": [{"id": "k", "source": "page", "bounded": "lower"}]}, "bounded must be a boolean"),
@@ -2505,7 +2527,7 @@ def test_a_source_with_alpha_is_a_dsk_key_and_one_without_is_not(graphics):
         return mixer_config.parse({**CONFIG, "sources": [*CONFIG["sources"], {"id": "gfx", **graphics, "alpha": alpha}],
                                    "dsk": {"keys": [{"id": "k", "source": "gfx"}]}})
     assert keyed(True).dsk_keys[0].source == "gfx"
-    with pytest.raises(mixer_config.ConfigError, match="one with alpha"):
+    with pytest.raises(mixer_config.ConfigError, match="source must have alpha"):
         keyed(False)
 
 

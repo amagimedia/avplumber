@@ -207,6 +207,15 @@ public:
                             const std::string& route_output_label_a,
                             const std::string& route_output_label_b);
     void defineScene(const std::string& name, const SceneDefinition& def);
+    /// Bring the scenes named, already redefined with mixer.scene, to the slots that hold them, live
+    /// (mixer_selector "recompose"): the program slot stages the scene's new composition and switches
+    /// at the first tick its new inputs are warm, or keeps the old one after `timeout_ms` (the state
+    /// says "failed"); a PVW slot the redefinition left cold is loaded again. Refused while a take
+    /// involves the scene or a zoom glides on air. The program side's outcome is MixerState::recompose.
+    void recomposeScenes(const std::vector<std::string>& names, int64_t timeout_ms);
+    /// Program frames on the selector: completes a pending recompose on the first frame of its
+    /// revision, fails it at its deadline. Caller holds state_->mutex.
+    void followRecompose(const std::vector<const av::VideoFrame*>& frames);
     void initializeRoutedRoutes();
 
     void preview(const std::string& scene_name);

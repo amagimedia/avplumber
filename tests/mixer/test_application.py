@@ -28,6 +28,59 @@ def show(storage="cuda", **source_changes):
     })
 
 
+def test_local_monitor_taps_program_before_encoding(tmp_path):
+    app = build_application(show(), MixerOptions(dmabuf_monitor_dir=str(tmp_path)), api=fake_api())
+    nodes = {n.parameters["name"]: n.parameters for n in app.avp.nodes}
+    tap, sink = nodes["monitor_program_tap"], nodes["monitor_program"]
+    assert tap["src"] == "program_measured" and tap["outputs"] == 1
+    primary, monitor = tap["dst"]
+    assert tap["subscribed_outputs"] == {monitor: monitor}
+    assert sink["subscription"] == monitor and sink["socket"] == str(tmp_path / "program.sock")
+    assert any(n.get("src") == primary for n in nodes.values())
+    assert sink["type"] == "ipc_dmabuf_sink"
+
+
+def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boundary, tmp_path):
+    """The desktop app's AUX monitor is the bus's only reader; without the option or a monitor directory it is encoded."""
+    class Engine(NativeEngine):
+        def addNode(self, node, **kwargs):
+            super().addNode(node)
+
+        def registerControlCommand(self, *args):
+            pass
+
+    cfg = show()
+    cfg = replace(cfg, aux_buses=config.parse_aux_buses([{
+        "id": "mv", "renditions": [{"id": "monitor", "port": 5012}]}], cfg))
+    def build(**options):
+        api = fake_api()
+        api.AVPlumber, api.MixerGraphBuilder = Engine, native_boundary[1]
+        app = build_application(cfg, MixerOptions(**options), api=api)
+        return app, app.avp.nodes
+    app, local = build(dmabuf_monitor_dir=str(tmp_path), local_aux_previews=True)
+    bus = next(iter(app.aux_buses))
+    assert bus.listener is None and bus.local
+    sink = local["monitor_aux_mv"]
+    assert sink["src"] == bus.output_edge and "subscription" not in sink and "monitor_aux_mv_tap" not in local
+    assert not [name for name in local if name.startswith("aux_mv") and "enc" in name]
+    assert "monitor_program_tap" in local and any(n.get("type") == "enc_video" for n in local.values())   # the program is encoded
+    app, encoded = build(dmabuf_monitor_dir=str(tmp_path))
+    assert not next(iter(app.aux_buses)).local and "monitor_aux_mv_tap" in encoded
+    assert set(local) < set(encoded)
+    _, plain = build(local_aux_previews=True)
+    assert set(plain) == {name for name in encoded if not name.startswith("monitor_")}
+
+
+@pytest.mark.parametrize("value, local", [("1", True), ("0", False), ("", False)])
+def test_the_mixer_process_reads_local_aux_previews_from_its_environment(monkeypatch, value, local):
+    """Setup starts `python -m pyplumber.mixer` with its own environment, where desktop.sh puts the flag."""
+    from pyplumber.mixer.cli import parse_args
+    monkeypatch.setenv("MIXER_LOCAL_PREVIEWS", value)
+    monkeypatch.setenv("MIXER_DMABUF_MONITOR_DIR", "/media/.desktop-monitors")
+    options = parse_args(["--input", "a.mp4", "--output", "p.ts"])
+    assert options.local_aux_previews is local and options.dmabuf_monitor_dir == "/media/.desktop-monitors"
+
+
 def test_processed_cuda_ipc_input_uses_final_edge_for_optional_startup(native_boundary):
     options = MixerOptions(cuda_ipc_inputs=(("cam", "/tmp/playout.sock"),))
     app = build_application(show(), options, api=fake_api(),
@@ -75,7 +128,7 @@ assert not any(name.startswith('demos.') for name in sys.modules)
 
 
 @pytest.mark.parametrize("reader", config.MXL_READERS)
-@pytest.mark.parametrize("color, storage", [("sdr", "nv12"), ("hlg", "p210le")])
+@pytest.mark.parametrize("color, storage", [("sdr", "nv12"), ("sdr", "nv16"), ("hlg", "p210le")])
 def test_an_mxl_writer_restart_never_ends_the_program(native_boundary, color, storage, reader):
     """A writer coming back restarts the MXL input group, which then sends an EOF that would end a
     program showing only that source. A format declaration that ignores EOF, restarting with the
@@ -84,7 +137,8 @@ def test_an_mxl_writer_restart_never_ends_the_program(native_boundary, color, st
     The native reader is one node that restarts its group itself; the demuxer chain is the fallback."""
     api = fake_api()
     api.MixerGraphBuilder = native_boundary[1]
-    cfg = config.parse({"canvas": {**CONFIG["canvas"], "mxl_reader": reader},
+    cfg = config.parse({"canvas": {**CONFIG["canvas"], "mxl_reader": reader,
+                                   "working_format": storage if color == "sdr" else "nv12"},
                         "renditions": [{"id": "record", "target": "program.ts"}],
                         "sources": [{"id": "cam", "kind": "mxl", "url": "/dev/shm/mxl", "flow": "f",
                                      "width": 1920, "height": 1080, "color": color}],
@@ -156,9 +210,13 @@ def test_an_alpha_source_reaches_the_canvas_as_straight_rgba(native_boundary):
     app = build_application(show(alpha=True), api=api)
     nodes = {n.parameters["name"]: n.parameters for n in app.avp.nodes}
     assert nodes["decode_0"]["hwaccel_only_for_codecs"] == []
+    # WebM VP8/VP9 alpha is a BlockAdditional stream only libvpx decodes; other codecs keep FFmpeg's default.
+    assert nodes["decode_0"]["codec_map"] == {"vp8": "libvpx", "vp9": "libvpx-vp9"}
+    opaque = {n.parameters["name"]: n.parameters for n in build_application(show(), api=api).avp.nodes}["decode_0"]
+    assert "codec_map" not in opaque and "hwaccel_only_for_codecs" not in opaque
     # Uploaded after the chain's pacing, so seeks still reach the decoder.
     upload = nodes["alpha_upload_0"]
-    assert upload["graph"] == "format=rgba,hwupload_cuda" and upload["hwaccel"] == "mixer_gpu"
+    assert upload["graph"] == "format=rgba,hwupload_cuda=pinned=1" and upload["hwaccel"] == "mixer_gpu"
     assert upload["src"] == "input_0_realtime" and "filter_0" not in nodes
     assert app.input_edges[0] == "input_0_rgba"
     (cam,) = [s for s in app.mixer._sources if s.name == "cam"]
@@ -213,6 +271,7 @@ def test_an_ndi_source_is_received_converted_to_nv12_and_uploaded(native_boundar
     # Its restart while the show starts does not fail the start.
     assert app.live_inputs == ("input_0",)
     assert nodes["decode_0"]["auto_restart"] == "group" and nodes["decode_0"]["hwaccel_only_for_codecs"] == []
+    assert "codec_map" not in nodes["decode_0"]   # NDI frames are wrapped, not decoded
     upload = nodes["ndi_upload_0"]
     assert upload["src"] == "input_0_realtime" and app.input_edges[0] == "input_0_nv12"
     # Unpacked into NV12 by the device, not converted on the CPU: no filter graph.
@@ -225,16 +284,18 @@ def test_an_ndi_source_is_received_converted_to_nv12_and_uploaded(native_boundar
     assert cam.pixel_format == "nv12" and not cam.packed_rgb
     assert "realtime_audio_0" in nodes
     assert upload["storage"] == "nv12" and live["real_pixel_format"] == "nv12"
-    # With alpha (graphics): BGRA on the GPU whatever the sender delivers, straight alpha, composited
-    # as packed RGB like a browser page, the guard declaring that format.
+    # With alpha (graphics): the receiver is asked for BGRA whatever the sender delivers, the device
+    # premultiplies it, and it is composited as packed RGB like a browser page, the guard declaring
+    # that format.
     keyed = build_application(ndi_show({**ndi, "alpha": True}), api=fake_api_with(native_boundary))
     nodes = {n.parameters["name"]: n.parameters for n in keyed.avp.nodes}
-    upload = nodes["ndi_upload_0"]
-    assert (upload["type"], upload["storage"], upload["dst"]) == ("packed_to_cuda", "bgra", "input_0_bgra")
+    assert nodes["input_0"]["options"] == {"wait_sources": "5", "extra_ips": "127.0.0.1", "color_format": "bgra"}
+    upload = nodes["alpha_upload_0"]
+    assert (upload["type"], upload["storage"], upload["dst"]) == ("host_to_cuda", "bgra", "input_0_bgra")
     live = next(n for n in nodes.values() if n.get("dst") == nodes["mixer_otm_cam"]["src"])
     assert live["type"] == "assume_video_format" and live["ignore_eof"] and live["real_pixel_format"] == "bgra"
     (cam,) = [s for s in keyed.mixer._sources if s.name == "cam"]
-    assert cam.packed_rgb and not cam.premultiplied_alpha and cam.pixel_format == "bgra" and not cam.color_tagged
+    assert cam.packed_rgb and cam.premultiplied_alpha and cam.pixel_format == "bgra" and not cam.color_tagged
     for bad, match in (({"color": "hlg"}, "SDR only"), ({"name": None}, "needs name"), ({"width": None}, "width"),
                        ({"extra_ips": 1}, "extra_ips")):
         with pytest.raises(config.ConfigError, match=match):
@@ -252,7 +313,8 @@ def test_config_renditions_do_not_need_cli_output_flags(tmp_path):
     assert app.mixer.parameters["fps"] == (60, 1)
     # The show's settings, with the NVENC load of its outputs; its media cannot be probed here: no decode load.
     assert json.loads(app.avp.commands_registered["mixer.settings"]("")) == {
-        **cfg.settings(), "encode_by_codec": [{"codec": "h264", "sessions": 1, "fps": 60}]}
+        **cfg.settings(), "encode_by_codec": [{"codec": "h264", "sessions": 1, "fps": 60}],
+        "live_scenes": {"revision": 0, "slots": 0, "free": 0}}
     from pyplumber.mixer.cli import GraphOptions, build_application as build_cli
     path = tmp_path / "show.json"
     doc = {**CONFIG, "sources": CONFIG["sources"][:1], "scenes": CONFIG["scenes"][:1],
@@ -821,15 +883,38 @@ def test_managed_browser_start_keeps_outputs_held_on_unstable_graph(monkeypatch,
     assert not engine.at(" reset_counters true")
 
 
-def test_the_v210_unpack_kernels_of_the_node_and_of_the_ffmpeg_patch_are_the_same():
+def test_the_v210_unpack_kernels_of_the_node_and_of_the_ffmpeg_patch_are_the_same(tmp_path):
     """hwupload_cuda=v210_width (FFmpeg patch 0017: the demuxer chain, v210 files) and
     raw_video_file_cuda unpack with the same kernels, kept in two files; a change belongs in both."""
     repo = Path(__file__).resolve().parents[2]
-    patch = (repo / "deps/ffmpeg/9/0017-avfilter-hwupload-cuda-pinned.patch").read_text()
-    hunk = patch.split("+++ b/libavfilter/vf_hwupload_cuda.cu\n")[1].split("\ndiff --git ")[0].splitlines()[1:]
-    assert all(line.startswith("+") for line in hunk)
-    kernels = "\n".join(line[1:] for line in hunk)
+    source = "libavfilter/vf_hwupload_cuda.cu"
+    patches = sorted((repo / "deps/ffmpeg/9").glob("*.patch"))
+    subprocess.run(["git", "apply", f"--include={source}", *patches], cwd=tmp_path, check=True)
+    kernels = (tmp_path / source).read_text()
     start = "#define INLINE"
     # The node's file goes on with the UYVY and RGB unpacks (packed_to_cuda), which the patch does not have.
     node = (repo / "src/nodes/hwaccel/v210_pack.cu").read_text().split("\n// ---- Unpack: UYVY rows")[0]
     assert node[node.index(start):].strip() == kernels[kernels.index(start):].strip()
+
+
+def test_a_config_show_stops_a_source_on_its_compositors_and_offers_its_commands_in_process():
+    app = build_application(show(), api=fake_api())
+    app.avp.commands.clear()
+    row = json.loads(app.avp.commands_registered["mixer.input"](json.dumps({"source": "cam", "op": "stop"})))
+    assert (row["source"], row["state"]) == ("cam", "stopped")
+    lines = [line for text in app.avp.commands for line in text.splitlines()]
+    # The scene draws cam twice: two inputs of each scene slot.
+    assert lines == ["group.stop input_0", *(f"node.object.set mixer_comp_{s} release_input {i}" for s in "ab" for i in (0, 1))]
+    # The show went on air without "idle", whose group did not start: its slot is stopped, so a start starts it.
+    app.avp.commands.clear()
+    app.absent_inputs = app.failed_inputs = (app.input_edges[1],)
+    app._release_absent_inputs()
+    assert [line for text in app.avp.commands for line in text.splitlines()] == [
+        f"node.object.set mixer_comp_{s} release_input 2" for s in "ab"]
+    app.avp.commands.clear()
+    app.avp.commands_registered["mixer.input"](json.dumps({"source": "idle", "op": "start"}))
+    assert app.avp.commands == ["group.start input_1"]
+    # The engine hands back no reply in-process: control() talks to the show's own control server.
+    assert app.control_port == MixerOptions().remote_control_port and app.control().mixer == "mixer"
+    with pytest.raises(RuntimeError, match="remote_control_port"):
+        replace(app, control_port=0).control()

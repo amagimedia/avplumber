@@ -150,10 +150,31 @@ endif
 # file/header names keep the historical .ptx.h and *_ptx symbols because all
 # loaders already pass these bytes to cuModuleLoadDataEx(), which accepts PTX,
 # cubin, and fatbin images.
+#
+# CUDA_FATBIN_PTX_SASS_ARCHS get machine code compiled from that PTX instead of
+# a front-end pass of their own: the code the driver would JIT-compile from it,
+# without the first-start stall (cuda_rect_scale.cu takes ~55 s to JIT on an
+# RTX 5080, until the kernel changes). It costs one ptxas run per kernel and arch.
+# sm_120 serves desktop and workstation Blackwell (RTX 50, RTX PRO); sm_121 runs
+# it too. Other newer GPUs still JIT the PTX. nvcc before 12.8 has no sm_120:
+# build with CUDA_FATBIN_PTX_SASS_ARCHS= there.
 CUDA_MODULE_IMAGE_FORMAT ?= fatbin
 CUDA_FATBIN_ARCHS ?= 75 80 86 89
 CUDA_FATBIN_PTX_ARCH ?= 89
-CUDA_FATBIN_GENCODE_FLAGS = $(foreach arch,$(CUDA_FATBIN_ARCHS),-gencode arch=compute_$(arch),code=sm_$(arch)) -gencode arch=compute_$(CUDA_FATBIN_PTX_ARCH),code=compute_$(CUDA_FATBIN_PTX_ARCH)
+CUDA_FATBIN_PTX_SASS_ARCHS ?= 120
+# CUDA_NATIVE_ARCH (120 for an RTX 50, 89 for an L4, ...): machine code for that GPU alone, for a
+# build that runs where it is built (demos/mixer/desktop.sh); cuda_rect_scale.cu then takes one
+# ptxas run instead of five. The compute_$(CUDA_FATBIN_PTX_ARCH) PTX stays, for a newer GPU.
+ifneq ($(CUDA_NATIVE_ARCH),)
+ifeq ($(shell [ $(CUDA_NATIVE_ARCH) -gt $(CUDA_FATBIN_PTX_ARCH) ] && echo newer),newer)
+CUDA_FATBIN_ARCHS :=
+CUDA_FATBIN_PTX_SASS_ARCHS := $(CUDA_NATIVE_ARCH)
+else
+CUDA_FATBIN_ARCHS := $(CUDA_NATIVE_ARCH)
+CUDA_FATBIN_PTX_SASS_ARCHS :=
+endif
+endif
+CUDA_FATBIN_GENCODE_FLAGS = $(foreach arch,$(CUDA_FATBIN_ARCHS),-gencode arch=compute_$(arch),code=sm_$(arch)) -gencode arch=compute_$(CUDA_FATBIN_PTX_ARCH),code=compute_$(CUDA_FATBIN_PTX_ARCH) $(foreach arch,$(CUDA_FATBIN_PTX_SASS_ARCHS),-gencode arch=compute_$(CUDA_FATBIN_PTX_ARCH),code=sm_$(arch))
 
 ifeq ($(CUDA_MODULE_IMAGE_FORMAT),fatbin)
 CUDA_MODULE_IMAGE_NVCC_FLAGS = -fatbin $(CUDA_FATBIN_GENCODE_FLAGS)
@@ -215,7 +236,14 @@ endif
 ifeq ($(HAVE_CUDA)$(HAVE_NVCC),11)
 NODES_SRC += $(SRCDIR)/nodes/hwaccel/cuda_to_v210.cpp
 NODES_SRC += $(SRCDIR)/nodes/hwaccel/packed_to_cuda.cpp
+NODES_SRC += $(SRCDIR)/nodes/hwaccel/host_to_cuda.cpp
+NODES_SRC += $(SRCDIR)/nodes/hwaccel/cuda_alpha_layer.cpp
 $(eval $(call ptx_kernel,$(SRCDIR)/nodes/hwaccel/v210_pack.cu,avpl_v210_pack_ptx,objs/src/nodes/hwaccel/cuda_to_v210.o objs/src/nodes/hwaccel/raw_video_file_cuda.o objs/src/nodes/hwaccel/packed_to_cuda.o))
+objs/$(SRCDIR)/nodes/hwaccel/v210_pack.ptx: $(SRCDIR)/nodes/hwaccel/pack_helpers.cuh
+# host_to_cuda and cuda_alpha_layer (the mixer's alpha inputs): any decoder's
+# layout, or a key and fill pair, to the alpha layer.
+$(eval $(call ptx_kernel,$(SRCDIR)/nodes/hwaccel/alpha_convert.cu,avpl_alpha_convert_ptx,objs/src/nodes/hwaccel/host_to_cuda.o objs/src/nodes/hwaccel/cuda_alpha_layer.o))
+objs/$(SRCDIR)/nodes/hwaccel/alpha_convert.ptx: $(SRCDIR)/nodes/hwaccel/alpha_convert_table.h $(SRCDIR)/nodes/hwaccel/pack_helpers.cuh $(SRCDIR)/nodes/hwaccel/graphic_color.h
 # CudaPinnedUploader's unpack of packed pictures: v210, which raw_video_file_cuda offers as
 # pixel_format v210, and UYVY and RGB, which is all packed_to_cuda does.
 override CXXFLAGS += -DHAVE_V210_KERNELS=1
@@ -225,7 +253,7 @@ override LIBS_FLAGS += -lmxl
 endif
 override CXXFLAGS += -DHAVE_CUDA_RECT_SCALE=1
 $(eval $(call ptx_kernel,$(SRCDIR)/nodes/hwaccel/cuda_rect_scale.cu,avpl_rect_scale_ptx,objs/src/nodes/hwaccel/cuda_rect_draw.o))
-objs/$(SRCDIR)/nodes/hwaccel/cuda_rect_scale.ptx: $(SRCDIR)/nodes/hwaccel/cuda_rect_table.h $(SRCDIR)/nodes/hwaccel/graphic_color.h
+objs/$(SRCDIR)/nodes/hwaccel/cuda_rect_scale.ptx: $(SRCDIR)/nodes/hwaccel/cuda_rect_table.h $(SRCDIR)/nodes/hwaccel/graphic_color.h $(SRCDIR)/nodes/hwaccel/cuda_rect_affine.cuh
 NODES_SRC += $(SRCDIR)/nodes/scene_cut/luma_diff.cpp
 NODES_SRC += $(SRCDIR)/nodes/scene_cut/hog_diff.cpp
 $(eval $(call ptx_kernel,$(SRCDIR)/nodes/scene_cut/luma_diff.cu,avpl_luma_diff_ptx,objs/src/nodes/scene_cut/luma_diff.o))
@@ -336,6 +364,7 @@ endif
 
 # Cached EGLImage input sampled directly by a CUDA overlay kernel.
 ifeq ($(HAVE_CUDA)$(HAVE_GL)$(HAVE_DRM)$(HAVE_NVCC),1111)
+NODES_SRC += $(SRCDIR)/nodes/hwaccel/ipc_dmabuf_sink.cpp
 NODES_SRC += $(SRCDIR)/nodes/hwaccel/egl_image_cuda_overlay.cpp
 $(eval $(call ptx_kernel,$(SRCDIR)/nodes/hwaccel/egl_image_cuda_overlay.cu,avpl_egl_cuda_overlay_ptx,objs/src/nodes/hwaccel/egl_image_cuda_overlay.o))
 endif

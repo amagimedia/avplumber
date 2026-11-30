@@ -10,6 +10,7 @@
   export let nodes = [];
   export let queues = [];
   export let selected = null;  // {kind: 'node' | 'group', id, queue?} or null
+  export let mixerName = null;
   export let compose = null;   // the mixer's program compose time: {ms, p95Ms, p99Ms, recent, budgetMs, maxMs} or null
   export let fresh = true;
 
@@ -20,7 +21,11 @@
   let level = -1, max = false;
 
   $: model = graphModel(nodes, queues);
-  $: throughput = model.edges.reduce((sum, q) => q.kind === 'frame' ? sum + q.pps : sum, 0);
+  $: programEdge = nodes.find(n => n.type === 'mixer_delivery')?.params?.dst;
+  $: programCompositor = compose?.compositor && nodes.find(n => n.name === compose.compositor && n.type === 'mixer_compositor');
+  $: programFps = programEdge && queues.find(q => q.name === programEdge)?.pps;
+  $: throughput = queues.reduce((sum, q) =>
+    q.type === 'av::VideoFrame' || q.type === 'EglImageFrame' ? sum + (q.pps || 0) : sum, 0);
   $: if (stage) sync(model);
   $: if (stage && shownModel) stage.setSelection(selected);
 
@@ -143,8 +148,12 @@
         </div>
       {/if}
       <span><b>{model.nodeCount.toLocaleString()}</b> nodes</span><span><b>{model.edges.length.toLocaleString()}</b> queues</span>
-      <span data-tip="Frames handed from node to node per second, summed over all queues"><b>{fresh ? fmtK(throughput) : '–'}</b> frames/s</span>
-      {#if compose && fresh}<span data-tip="Time the mixer takes to compose one program frame, against the frame period: mean over the last 2 s{compose.p99Ms != null ? `, p95 and p99 over its last ${compose.recent} frames` : ''}; worst frame since start {compose.maxMs.toFixed(1)} ms">compose <b>{compose.ms.toFixed(1)}</b>{#if compose.p99Ms != null} · p95 <b>{compose.p95Ms.toFixed(1)}</b> · p99 <b>{compose.p99Ms.toFixed(1)}</b>{/if} / {compose.budgetMs.toFixed(1)} ms</span>{/if}
+      {#if programEdge || mixerName || !nodes.length}<span data-tip="Frames per second leaving Program delivery, including repeated frames. Each output picture counts once.">Program <b>{fresh && Number.isFinite(programFps) ? programFps.toFixed(1) : '–'}</b> fps</span>{/if}
+      <span data-tip="Video frames per second summed across video and EGL image queues. Each queue crossing counts.">Queue traffic <b>{fresh ? fmtK(throughput) : '–'}</b> frames/s</span>
+      {#if compose}<button class="gv-compose" disabled={!programCompositor}
+        on:click={() => pick({kind: 'node', id: programCompositor.name})}
+        data-tip="{programCompositor ? `Inspect ${programCompositor.name}. ` : ''}Time the mixer takes to compose one program frame, against the frame period: mean over the last 2 s{compose.p99Ms != null ? `, p95 and p99 over its last ${compose.recent} frames` : ''}; worst frame since start {compose.maxMs.toFixed(1)} ms">Program compose mean <b>{compose.ms.toFixed(1)}</b> · p95 <b>{compose.p95Ms?.toFixed(1) ?? '–'}</b> · p99 <b>{compose.p99Ms?.toFixed(1) ?? '–'}</b> / {compose.budgetMs.toFixed(1)} ms</button>
+      {:else if mixerName || !nodes.length}<span>Program compose mean – · p95 – · p99 – ms · waiting for timing samples</span>{/if}
     </div>
     {#if !noGl}
       <div class="gv-zoomctl">

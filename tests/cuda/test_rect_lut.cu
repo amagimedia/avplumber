@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
                 }
                 Canvas a(NV12,1080,1920), b(NV12,1080,1920);
                 const Kernel kernel = affine ? (arrays ? composite_planes_affine : composite_planes_yuv_affine)
-                                             : composite_planes_filter;
+                                             : composite_planes_yuv_wide_filter;
                 a.draw(kernel, {actual}); b.draw(kernel, {expected});
                 if (a.pixels != b.pixels) throw std::runtime_error("LUT/resample pixel mismatch, case " + std::to_string(cases));
                 ++cases;

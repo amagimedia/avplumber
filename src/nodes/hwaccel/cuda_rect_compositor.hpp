@@ -61,7 +61,9 @@ public:
         // (FFmpeg filters and NVENC use it; compositors wait for their producers' streams).
         bool hand_off = false;
         unsigned vmm_slots = 0;
+        // Frames from the node's own pool instead of the canvas pool; a null frame costs the tick.
         std::function<av::VideoFrame()> acquire_canvas;
+        size_t max_viewports = CudaRectDraw::kMaxViewports;   // CudaRectDraw's constructor
     };
 
     /// `type` is the node type, the prefix of errors and logs.
@@ -219,6 +221,19 @@ protected:
     /// A subclass's per-tick change to the merged layers (the mixer slots' zoom), on the render thread.
     virtual void adjustLayers(std::vector<LayerSpec> &, av::Timestamp, const std::vector<const av::VideoFrame *> &) {}
 
+    /// Queues the draw of `ops` into `outf` on `stream`. A node whose canvas is not a plain one (the
+    /// mixer's flatten mode) draws it its own way.
+    virtual void drawOps(CUstream stream, const std::vector<DrawOp> &ops, av::VideoFrame &outf, const AVFrame *color_src,
+                         const av::VideoFrame *base) {
+        if (!base || !draw_.drawOver(stream, ops, outf.raw(), color_src, base->raw()))
+            draw_.draw(stream, ops, outf.raw(), color_src);
+    }
+
+    /// The node's previous output frame when a tick that resolved to `ops` would draw the same
+    /// picture again, else an empty frame. Only a node that may hand a frame out twice answers (the
+    /// mixer's flatten mode); compose() then stamps and returns it and draws nothing.
+    virtual av::VideoFrame unchangedOutput(const std::vector<DrawOp> &) { return {}; }
+
     std::vector<LayerSpec> mergeLayersForTick(const av::VideoFrame *metadata_source, bool &configured_changed) {
         std::vector<LayerSpec> layers;
         {
@@ -271,10 +286,6 @@ protected:
         avp::timeline::Scope issue("issue");
         CUstream stream = draw_.stream();
 
-        av::VideoFrame outf = acquire_canvas_ ? acquire_canvas_()
-                                       : avp::mixer::canvasFrame(out_frames_ref_.get(), type_);
-        if (outf.isNull()) throw avp::mixer::NoCanvasFrame("CUDA VMM pool is full");
-
         bool configured_changed = false;
         std::vector<LayerSpec> layers = mergeLayersForTick(metadata_src, configured_changed);
         adjustLayers(layers, pts, sources);
@@ -285,6 +296,15 @@ protected:
             }
         const CudaRectDraw::Canvas &cv = draw_.canvas();
         std::vector<DrawOp> ops = avp::mixer::resolveDrawOps(sources, layers, cv.width, cv.height, cv.sw_fmt);
+        if (av::VideoFrame same = unchangedOutput(ops); same.isValid()) {
+            // Nothing is queued and no canvas frame is taken: a node whose every pool frame is held
+            // downstream still repeats its unchanged picture.
+            same.setPts(pts);
+            issue_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waited).count();
+            gpu_wait_ns_ = hand_off_ ? std::chrono::duration_cast<std::chrono::nanoseconds>(waited - started).count() : 0;
+            ++frame_counter_;
+            return same;
+        }
         {
             // Log the resolved layer set when a scene or composition sets new layers or what is drawn
             // changes, not when per-frame metadata moves a crop.
@@ -298,6 +318,10 @@ protected:
                 logged_at_ = waited;
             }
         }
+        av::VideoFrame outf = acquire_canvas_ ? acquire_canvas_()
+                                       : avp::mixer::canvasFrame(out_frames_ref_.get(), type_);
+        // isValid(), not isNull(): a default-constructed frame is allocated, only empty.
+        if (!outf.isValid()) throw avp::mixer::NoCanvasFrame("every frame of the node's own pool is in use");
         setCanvasColor(outf.raw());
         // From the first launch on, a kernel may be reading the source frames. On an exception
         // the playout that owns them can go first, and a decoder reuses its surfaces at once.
@@ -313,8 +337,7 @@ protected:
         } unwinding{draw_, stream};
         // Background and every layer in one kernel launch; over a base, only where the other layers are.
         const AVFrame *color_src = hasCanvasColor() ? outf.raw() : (metadata_src ? metadata_src->raw() : nullptr);
-        if (!base || !draw_.drawOver(stream, ops, outf.raw(), color_src, base->raw()))
-            draw_.draw(stream, ops, outf.raw(), color_src);
+        drawOps(stream, ops, outf, color_src, base);
         if (debug_overlay_enabled_.load(std::memory_order_relaxed)) drawDebugOverlay(stream, ops, outf.raw());
 
         if (metadata_src && metadata_src->raw())
@@ -407,7 +430,8 @@ public:
           output_edge_(config.output),
           acquire_canvas_(config.acquire_canvas),
           draw_(config.hw, config.canvas, config.max_layers,
-                config.hand_off ? CudaRectDraw::TableCompletion::Event : CudaRectDraw::TableCompletion::Stream),
+                config.hand_off ? CudaRectDraw::TableCompletion::Event : CudaRectDraw::TableCompletion::Stream,
+                config.max_viewports),
           default_layers_(config.layers),
           metadata_key_(config.metadata_key),
           debug_log_every_n_(config.debug_log_every_n),

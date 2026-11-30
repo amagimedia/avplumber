@@ -10,12 +10,14 @@ from pyplumber.mixer.aux import AuxBus, AuxBuses
 from pyplumber.mixer.aux_layout import (PROGRAM_SENTINEL, base_composition, base_sources, check_assignments,
                                         grid_cells, layout_cells, page_grid, parse_layout, pvw_layouts, pvw_sources)
 from pyplumber.mixer.config import (aux_fps, default_latency_ms, default_pgm_delay_frames, parse_aux_buses)
-from pyplumber.mixer.config import MAX_SOURCES, ConfigError, Item, MixerConfig, Rect, Scene, Source
+from pyplumber.mixer.config import MAX_SOURCES, AlphaSpec, ConfigError, Item, MixerConfig, Rect, Scene, Source
 
 
 @pytest.fixture
 def cfg():
-    sources = tuple(Source(f"s{i}", "video", f"clip{i}.mp4", 1920, 1080) for i in range(64))
+    # s0 has alpha: the repeat scene blends it, which a source without alpha may not be.
+    sources = tuple(Source(f"s{i}", "video", f"clip{i}.mp4", 1920, 1080, alpha=not i, alpha_spec=AlphaSpec() if not i else None)
+                    for i in range(64))
     items = tuple(Item(s.id, Rect(i % 8 * 134, i // 8 * 240, 134, 240)) for i, s in enumerate(sources))
     scenes = (Scene("full", (Item("s0", Rect(0, 0, 1080, 1920)),)),
               Scene("repeat", (Item("s0", Rect(0, 0, 540, 960)), Item("s0", Rect(540, 960, 540, 960), blend=True))),

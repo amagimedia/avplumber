@@ -9,9 +9,14 @@ const { WebSocketServer } = require('../node_modules/ws');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const root = path.resolve(__dirname, '../frontend/dist');
 const instances = ['a', 'b'].map(id => ({ id, name: id, host: '127.0.0.1', port: 1 }));
-const nodes = source => [{ name: 'shared', type: 'input', params: { source } },
-  ...(source === 'old' ? [{ name: 'old_extra', type: 'null', params: {} }] : [])];
-const queue = source => [{ name: `${source}_queue`, type: 'video', occupied: 1, capacity: 3 }];
+const nodes = source => [{ name: 'shared', type: 'input', params: { source, dst: source + '_queue' } },
+  ...(source === 'old' ? [{ name: 'old_extra', type: 'mixer_compositor', params: { mixer: 'demo', src: 'old_queue' } },
+    { name: 'second_scene', type: 'mixer_compositor', params: { mixer: 'demo' } },
+    { name: 'delivery', type: 'mixer_delivery', params: { dst: 'delivered' } }] : [])];
+const queue = source => [{ name: `${source}_queue`, type: 'av::VideoFrame', occupied: 1, capacity: 3, pps: 25 },
+  {name: 'browser_import', type: 'EglImageFrame', pps: 10}, {name: 'audio', type: 'av::AudioSamples', pps: 50},
+  ...(source === 'old' ? [{name: 'delivered', type: 'av::VideoFrame', pps: 24.8}] : [])];
+let startupGraphReady = false, timingReady = false, pgmSlot = 'A', compositorName;
 let registry = instances, initialReplies = true, socket, connections = 0;
 const requests = [], errors = [], prefix = '/graph';
 const server = http.createServer((req, res) => {
@@ -40,7 +45,9 @@ backend.on('connection', (client, req) => {
     const request = JSON.parse(data);
     requests.push(request);
     if (initialReplies && request.instanceId === 'a') {
-      reply(request, request.command === 'nodes.json' ? nodes('old') :
+      reply(request, request.command === 'nodes.json' ? (startupGraphReady ? nodes('old') : []) :
+        request.command === 'mixer.status demo' ? { pgm_slot: pgmSlot, playout: { [pgmSlot]: { compositor: compositorName, timing: { period_ms: 40,
+          draw: { count: timingReady ? 60 : 0, mean_ms: 2, p95_ms: 3, p99_ms: 4, max_ms: 5, recent: 60 } } } } } :
         request.command === 'queues.json' ? queue('old') : []);
     }
   });
@@ -86,7 +93,35 @@ backend.on('connection', (client, req) => {
     const selectedEmpty = () => evaluate(`document.querySelector('main').dataset.selected === ''`);
     const findRequest = (from, instance, command) => requests.slice(from).find(r => r.instanceId === instance && r.command === command);
     await call('Runtime.enable');
-    await until(async () => await count() === 2);
+    await until(() => findRequest(0, 'a', 'nodes.json'));
+    const hud = () => evaluate("document.querySelector('.gv-hud')?.innerText.replace(/\\s+/g, ' ') || ''");
+    await until(async () => (await hud()).includes('p95 – · p99 – ms · waiting for timing samples'));
+    startupGraphReady = true;
+    await until(async () => await count() === nodes('old').length);
+    await until(() => findRequest(0, 'a', 'mixer.status demo'));
+    timingReady = true;
+    await until(async () => /Program compose mean 2.0\s*· p95 3.0 · p99 4.0 \/ 40.0 ms/.test(await hud())).catch(async error => { throw new Error(await hud(), {cause: error}); });
+    assert.match(await hud(), /Program 24\.8 fps/);
+    assert.match(await hud(), /Queue traffic 60 frames\/s/);
+    const composeButton = "document.querySelector('.gv-compose')";
+    assert.ok(await evaluate(composeButton + '.disabled'), 'older mixers still show timing without a target');
+    for (const [slot, name] of [['A', 'old_extra'], ['B', 'second_scene']]) {
+      pgmSlot = slot;
+      compositorName = name;
+      await until(() => evaluate(composeButton + `.dataset.tip.includes('Inspect ${name}.')`));
+      await evaluate(composeButton + '.click()');
+      await until(() => evaluate(`document.querySelector('main').dataset.selected === 'node:${name}'`));
+      if (!await evaluate("!!document.querySelector('.gv-nogl')")) {
+        await until(() => evaluate(`(() => {
+          const card = document.querySelector('.gv-cards [data-id="${name}"]:not([hidden])')?.getBoundingClientRect();
+          const stage = document.querySelector('.gv-sigma').getBoundingClientRect();
+          return card && Math.abs(card.left + card.width/2 - stage.left - stage.width/2) < 3 &&
+            Math.abs(card.top + card.height/2 - stage.top - stage.height/2) < 3;
+        })()`));
+      }
+    }
+    compositorName = 'missing_node';
+    await until(() => evaluate(composeButton + '.disabled'));
     // Select a node from the Nodes page: the row opens it in the graph.
     await evaluate(`location.hash = 'nodes'`);
     await until(async () => await evaluate(`!!document.querySelector('tr[data-node="shared"]')`));
@@ -136,7 +171,7 @@ backend.on('connection', (client, req) => {
     await until(() => findRequest(from, 'b', 'nodes.json'));
     assert.equal(await count(), 1, 'restart cleared the graph before the new one arrived');
     reply(findRequest(from, 'b', 'nodes.json'), nodes('old'));
-    await until(async () => await count() === 2);
+    await until(async () => await count() === nodes('old').length);
     // Missing deep link stays pending; registration later selects that ID.
     registry = [instances[0]];
     from = requests.length;
@@ -169,6 +204,7 @@ backend.on('connection', (client, req) => {
     const manyQueues = manyNodes.map((n, i) => ({name: n.params.dst, capacity: 4, occupied: 1, pps: i ? 30 : 0,
       enqueued_total: 100, dequeued_total: 99, dropped_total: 0, subscription_active: i !== 1}));
     reply(findRequest(from, 'a', 'nodes.json'), manyNodes);
+    await until(() => findRequest(from, 'a', 'queues.json'));
     reply(findRequest(from, 'a', 'queues.json'), manyQueues);
     await until(async () => await count() === 450);
     const clickPage = name => evaluate(`[...document.querySelectorAll('nav.tabs button')].find(b => b.textContent.trim() === '${name}').click()`);
@@ -219,6 +255,8 @@ backend.on('connection', (client, req) => {
     }
 
     // A browser without WebGL: the graph shows a notice and the other panels still mount.
+    initialReplies = true;
+    compositorName = 'second_scene';
     await call('Page.enable');
     await call('Page.addScriptToEvaluateOnNewDocument', { source: `{ const get = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function (type, ...rest) { return /webgl/.test(type) ? null : get.call(this, type, ...rest); }; }` });
@@ -228,8 +266,11 @@ backend.on('connection', (client, req) => {
     await delay(150);
     assert(await evaluate(`!!document.querySelector('.gv-nogl')`), 'no notice in place of the graph without WebGL');
     assert(await evaluate(`document.querySelectorAll('.lm_stack').length > 1`), 'the graph without WebGL took the other panels down');
+    await until(() => evaluate(composeButton + "?.dataset.tip.includes('Inspect second_scene.')"));
+    await evaluate(composeButton + '.click()');
+    await until(() => evaluate("document.querySelector('main').dataset.selected === 'node:second_scene'"));
     assert.deepEqual(errors, []);
-    console.log('PASS: switching, late replies, pagination, full params, subscriptions, paused/stale telemetry and no WebGL');
+    console.log('PASS: Program compositor navigation, switching, late replies, pagination, full params, subscriptions, paused/stale telemetry and no WebGL');
   } finally {
     if (ws) ws.close();
     if (page) await fetch(`${cdp}/json/close/${page.id}`);
