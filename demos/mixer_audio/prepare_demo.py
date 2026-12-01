@@ -25,7 +25,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 
 from demos.mixer.sdr_patterns import (GENERATORS, GOP_SHAPES, GRAIN, INPUT_KBPS, input_kbps, encoding_options,
-                                      render as render_video_only)
+                                      render as render_video_only, tone_hz)
 from demos.mixer.demo_recipe import DSK_WINDOWS, allocate, scenes, validate_dsk, write_atomic
 from demos.mixer.hdr_patterns import write_hlg
 from pyplumber.mixer.config import (MAX_SOURCES, default_browser_frame_queue, earlier_browser_ring_size, paint_rate, parse,
@@ -83,11 +83,6 @@ def ensure_asset(path: Path, writer) -> None:
 WIPE_NAMES = {"diagonal": "Diagonal sweep", "panels": "Sliding panels"}
 
 
-def _tone_hz(source_id: str) -> int:
-    """Distinct audible pitch per source id (220–1000 Hz)."""
-    return 220 + (sum(ord(c) for c in source_id) % 40) * 20
-
-
 # The signature mirrors demos.mixer.sdr_patterns.render exactly, including the positional
 # order its callers use, so a parameter added there cannot be mistaken for another here.
 def render(directory: Path, name: str, graph: str, size: str, fps: int, seconds: int,
@@ -100,7 +95,7 @@ def render(directory: Path, name: str, graph: str, size: str, fps: int, seconds:
     out = directory / f"{name}.mp4"
     source = f"{graph}{':' if '=' in graph else '='}size={size}:rate={fps},{GRAIN}"
     inputs, graph_filter, data = overlay or ([], None, None)
-    tone = f"sine=frequency={_tone_hz(source_id)}:sample_rate=48000:duration={seconds}"
+    tone = f"sine=frequency={tone_hz(source_id)}:sample_rate=48000:duration={seconds}"
     cmd = [ffmpeg, "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", source, *inputs,
            "-f", "lavfi", "-i", tone]
     if graph_filter:
