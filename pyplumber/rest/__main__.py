@@ -14,6 +14,8 @@ import os
 import uvicorn
 
 from pyplumber.mixer.gui.bridge import MixerBridge
+from pyplumber.mixer.project_runtime import FakeProjectRuntime
+from pyplumber.mixer.projects_rest import projects_router
 from pyplumber.mixer.rest import ClientBridge, mixer_router
 
 from .app import API_PREFIX, create_app, server_config
@@ -32,7 +34,8 @@ def main(argv=None) -> None:
     parser.add_argument("--token-env", metavar="VAR",
                         help="require 'Authorization: Bearer <token>', the token read from this environment variable")
     parser.add_argument("--fake", action="store_true",
-                        help="serve an in-memory engine with a mixer instead of connecting to one: for writing clients")
+                        help="serve an in-memory engine with a mixer and /projects instead of connecting to one: "
+                             "for writing clients")
     args = parser.parse_args(argv)
 
     token = None
@@ -42,14 +45,21 @@ def main(argv=None) -> None:
             parser.error(f"--token-env: the environment variable {args.token_env} is empty or not set")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    starting = None
     if args.fake:
         client = FakeEngine(args.mixer or "mixer")
-        routers = [mixer_router(ClientBridge(client, client.mixer))]
+        projects = FakeProjectRuntime()
+        # Seed matches FakeEngine scenes so clients can apply then use /mixer on the fake.
+        starting = projects.starting_reason
+        routers = [
+            mixer_router(ClientBridge(client, client.mixer), starting=starting),
+            projects_router(projects),
+        ]
     else:
         # A connection of its own for engine reads: a large nodes.json never holds back a take.
         client = MixerBridge(args.host, args.port, "")
         routers = [mixer_router(MixerBridge(args.host, args.port, args.mixer))] if args.mixer else []
-    app = create_app(client, routers, token=token)
+    app = create_app(client, routers, token=token, starting=starting)
     logging.getLogger(__name__).info("REST API for %s on http://%s:%d%s/docs",
                                      "a fake engine" if args.fake else f"the engine at {args.host}:{args.port}",
                                      args.bind, args.http_port, API_PREFIX)

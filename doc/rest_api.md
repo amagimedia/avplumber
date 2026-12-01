@@ -12,6 +12,7 @@ HTTP client ──► gateway (pyplumber.rest) ──► control port ──► 
                  /api/v1/health
                  /api/v1/engine/…      core, always served
                  /api/v1/mixer/…       pyplumber.mixer.rest, when the instance runs a mixer
+                 /api/v1/projects/…    named shows + apply/restart (managed gateway / --fake)
                  /api/v1/<yours>/…     routers of the embedding application
 ```
 
@@ -29,7 +30,9 @@ HTTP client ──► gateway (pyplumber.rest) ──► control port ──► 
 pip install -r pyplumber/rest/requirements.txt
 python -m pyplumber.rest --port 20200                  # the engine only
 python -m pyplumber.rest --port 7777 --mixer mixer     # and the mixer named "mixer"
-python -m pyplumber.rest --fake                        # no engine: an in-memory one with a mixer
+python -m pyplumber.rest --fake                        # no engine: in-memory mixer + /projects
+python -m pyplumber.mixer.managed --media-dir ./media --janus-api http://127.0.0.1:8088/janus
+                                                       # owns the mixer process; /projects apply restarts it
 ```
 
 `--host`/`--port` are the engine's control address (default `127.0.0.1:7777`),
@@ -151,6 +154,40 @@ an input's or output's URL with its stream key, SRT passphrase or
 `user:password@`, and its `options`. Whoever may call the gateway reads them,
 as whoever reaches the control port does. A gateway bound to another address
 than loopback without a token gives them to that network.
+
+## Projects
+
+`pyplumber.mixer.projects_rest.projects_router(store)`, mounted by
+`python -m pyplumber.mixer.managed` and by `python -m pyplumber.rest --fake`.
+These routes do **not** use the engine control port: they own show JSON on disk
+(`{media_dir}/projects/{id}.json`) and restart the child mixer through
+`ProjectSetupRuntime` (a thin `SetupRuntime` that does not depend on
+`demos/mixer`).
+
+A project body is a mixer show (`canvas`, `sources`, `scenes`, optional
+`renditions`, …) plus optional `title`. `POST /projects/validate` and
+`PUT /projects/{id}` run `config.parse` before writing. `POST /projects/{id}/apply`
+returns **202** and starts prepare → stop → start; poll `GET /projects/status`
+for `phase` (`idle` | `preparing` | `starting` | `running` | `error`),
+`message`, `active_project_id`, and `phase_started_at` (epoch ms, for an elapsed
+timer after reconnect). While `phase` is not `running`, `/engine` and `/mixer`
+answer **503** `engine_not_ready`; `/projects` stays up.
+
+| Operation | Meaning |
+| --- | --- |
+| `GET /projects` | Saved projects (`id`, `title`, `updated_at`) |
+| `GET /projects/{id}` | Full document |
+| `PUT /projects/{id}` | Create/replace without restart |
+| `DELETE /projects/{id}` | Remove a saved project (409 if it is on air) |
+| `GET /projects/status` | Apply/restart phase |
+| `POST /projects/{id}/apply` | Restart the mixer with that project (202) |
+| `POST /projects/validate` | Dry-run parse |
+
+```
+curl -s http://127.0.0.1:7682/api/v1/projects/status
+curl -s -X PUT  http://127.0.0.1:7682/api/v1/projects/blank -H 'Content-Type: application/json' -d @blank.json
+curl -s -X POST http://127.0.0.1:7682/api/v1/projects/blank/apply
+```
 
 ## Mixer
 
