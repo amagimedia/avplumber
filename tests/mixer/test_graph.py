@@ -103,6 +103,7 @@ class FakeMixer:
         self.initial_scene = None
         self.aux_routes = []
         self.fps_num, self.fps_den = parameters.get("fps", (30, 1))
+        self.latency_ms = parameters.get("latency_ms", 0)
         self.hwaccel = parameters.get("hwaccel")
         (self.canvas_w, self.canvas_h), self.working_format = parameters["canvas"], parameters["working_format"]
         self.color = Color.parse(parameters["color"])
@@ -1234,7 +1235,9 @@ def test_recipe_builds_all_independent_input_chains_and_renditions(tmp_path):
     path.write_text(json.dumps(doc))
     application = build_application(GraphOptions(config=str(path), janus_output=True), api=fake_api())
     nodes = {node.parameters.get("name"): node.parameters for node in application.avp.nodes}
-    assert len([n for n in nodes if n and n.startswith("decode_")]) == 16  # video plus gray-wrapped v210
+    assert all(f"decode_{i}" in nodes for i in range(16))  # video plus gray-wrapped v210
+    assert len(nodes["audio_mixer"]["source_ids"]) == 12
+    assert nodes["janus_audio_encoder"]["codec"] == "libopus"
     assert len([n for n in nodes if n and n.startswith("unpack_")]) == 4
     mixer = FakeMixer.instances[-1]
     assert len(mixer.sources) == 16 and len(mixer.scenes) == 24

@@ -32,6 +32,11 @@ def seed(settings_path, media_dir, instance_type=InstanceType.NVIDIA_L4_CUARRAY)
         initial = desktop_preset(desktop_suggested(profile) if settings_path == "fit" else "low", profile)
     else:
         initial = json.loads(Path(settings_path).read_text())
+        if "inputs" in initial and "canvas" in initial:
+            # A deployment may supply its prepared recipe, including media geometry and audio.
+            parse(plan(initial, media_dir)[0])
+            write_atomic(recipe_path, json.dumps(initial, indent=2) + "\n")
+            return
     recipe = recipe_for(profile, initial)
     settings = recipe["setup"]
     encodes = settings["encodes"]

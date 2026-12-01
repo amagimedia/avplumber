@@ -116,6 +116,8 @@
         <option value="h265">H.265 / HDR</option>
       </select>
       <span id="status">Idle</span>
+      <a id="levels-link" href="/levels" target="_blank" rel="noopener" hidden>Levels ↗</a>
+      <span id="received-audio" hidden></span>
       <span class="metrics">
         <span class="metric-group" role="group" aria-label="Graph">
           <span class="metric-group-label">Graph</span>
@@ -192,6 +194,9 @@
     const auxMountpoint = Number(query.get("mountpoint")) || 0;
     renderGpuStats(initialMixerState?.gpus);
     const {choices, selected} = playerOutputs(initialMixerState?.settings, query, monitorMixer);
+    const levelsLink = document.getElementById("levels-link");
+    levelsLink.hidden = !(location.pathname.startsWith("/preview/") && initialMixerState?.settings?.audio_sources?.length);
+    const receivedAudio = document.getElementById("received-audio");
     const selectedCodec = selected.codec;
     codecSelect.replaceChildren(...choices.map(output => new Option(output.label, output.key)));
     codecSelect.hidden = choices.length < 2;
@@ -264,6 +269,7 @@
       rttTimer = null;
       receiverMonitor?.stop();
       receiverMonitor = null;
+      receivedAudio.hidden = true;
       renderRtt(null);
     }
 
@@ -282,6 +288,12 @@
         } catch (_) { /* Stats failures must not interrupt playback. */ }
         if (generation !== rttGeneration || peer !== connection) return;
         renderRtt(connection.connectionState === "connected" ? ms : null);
+        const audio = report && [...report.values()].find(s => s.type === "inbound-rtp" && s.kind === "audio");
+        receivedAudio.hidden = !Number.isFinite(audio?.audioLevel);
+        if (!receivedAudio.hidden) {
+          const db = audio.audioLevel > 0 ? (20 * Math.log10(audio.audioLevel)).toFixed(1) : "−∞";
+          receivedAudio.textContent = db + " dBFS";
+        }
         if (report) receiverMonitor.update(report, ms);
         rttTimer = window.setTimeout(sample, 1000);
       }

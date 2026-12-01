@@ -134,6 +134,7 @@ def test_an_input_group_cycles_its_codecs_and_reference_structures_per_source(re
     for path, writer in jobs.items():
         if path.suffix == ".mp4":
             writer(path)
+    options = [command for command in options if "-bf" in command]
     encoders = [command[command.index("-c:v") + 1] for command in options]
     assert encoders == ["hevc_nvenc", "h264_nvenc", "hevc_nvenc", "h264_nvenc"]
     assert [command[command.index("-bf") + 1] for command in options] == ["0", "0", "3", "3"]

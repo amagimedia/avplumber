@@ -5,7 +5,7 @@ Copy of [`demos/mixer`](../mixer) with open-source **`audio_mixer`** wired as
 in synthetic MP4s, and the program mix is published to Janus Opus (port 5002)
 alongside program video.
 
-The original [demos/mixer](../mixer) stays video-only.
+The default [mixer demo](../mixer) also generates stereo tones for its encoded test clips. This audio demo includes the lip-sync sources and separately routed AUX examples below.
 
 Protocol: [Audio-follow-video](../../doc/mixer_audio_follow_video.md). Node:
 `src/nodes/audio_mixer.cpp`.

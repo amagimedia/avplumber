@@ -55,6 +55,11 @@ GENERATORS = {
 }
 
 
+def tone_hz(source_id: str) -> int:
+    """Stable test tone for identifying an audio-follow-video source by ear."""
+    return 220 + sum(map(ord, source_id)) % 40 * 20
+
+
 def render(directory: pathlib.Path, name: str, graph: str, size: str, fps: int, seconds: int,
            encoder: str, ffmpeg: str, overlay=None, kbps: int = INPUT_KBPS[-1],
            gop: str = "low_delay") -> pathlib.Path:

@@ -137,9 +137,9 @@ function channel(id, db, roles) {
   // in flight holds the newest value rather than queuing one request per pointer move.
   let lastSent = db, inFlight = false, pending = null;
   const send = (value) => {
+    if (inFlight) { pending = value; return; }
     if (value === lastSent) return;
     lastSent = value;
-    if (inFlight) { pending = value; return; }
     inFlight = true;
     commit(id, value).finally(() => {
       inFlight = false;
