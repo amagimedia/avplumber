@@ -160,6 +160,11 @@ class ProjectSetupRuntime(SetupRuntime):
         progress(1, 1)
         return self.config_path
 
+    def apply(self, settings=None):
+        # SetupRuntime sets phase="preparing" under the lock without _status(); stamp the clock here.
+        self.phase_started_at = int(time.time() * 1000)
+        return super().apply(settings)
+
     def apply_project(self, project_id: str) -> dict[str, Any]:
         doc = self.get_project(project_id)
         validate_show(doc)
