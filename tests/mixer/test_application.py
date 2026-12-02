@@ -104,6 +104,34 @@ def test_cuda_ipc_override_only_opens_remaining_browser(native_boundary, monkeyp
     assert app.browser_input_edges == (app.input_edges[1],)
 
 
+def test_browser_audio_is_requested_and_routed_per_page(native_boundary, monkeypatch):
+    cfg = config.parse({
+        "canvas": CONFIG["canvas"], "renditions": [{"id": "record", "target": "program.ts"}],
+        "sources": [{"id": sid, "kind": "browser", "url": f"about:blank#{sid}",
+                     "width": 1280, "height": 720, "color": "sdr", "has_audio": index == 0}
+                    for index, sid in enumerate(("cam", "idle"))],
+        "scenes": [{"id": "two", "items": CONFIG["scenes"][1]["items"][1:]}],
+    })
+    from pyplumber.mixer import dmabuf_inputs
+
+    windows, sockets = [], []
+    def request(base, method, path, body=None):
+        if path == "/window/open":
+            windows.append(body)
+        return body or {}
+    monkeypatch.setattr(dmabuf_inputs, "rest_request", request)
+    monkeypatch.setattr(mixer_application, "wait_for_sockets", lambda paths, timeout: sockets.extend(paths))
+    api = fake_api()
+    api.MixerGraphBuilder = native_boundary[1]
+    app = build_application(cfg, api=api)
+    assert [(w["id"], w["audio"]) for w in windows] == [("cam", True), ("idle", False)]
+    assert [Path(path).name for path in sockets] == ["cam.sock", "cam-audio.sock", "idle.sock"]
+    nodes = {n.parameters["name"]: n.parameters for n in app.avp.nodes}
+    assert nodes["input_0"]["url"] == "unix:" + sockets[1]
+    assert nodes["input_0"]["format"] == "f32le"
+    assert app.audio_edges == (("cam", "input_0_audio_realtime"),)
+
+
 def test_public_import_needs_neither_demo_nor_native_engine(tmp_path):
     source = Path(__file__).resolve().parents[2] / "pyplumber"
     shutil.copytree(source, tmp_path / "pyplumber", ignore=shutil.ignore_patterns("__pycache__"))

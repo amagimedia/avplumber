@@ -124,26 +124,9 @@ def build_input(avp, api, tag: str, url: str, *, group: str, fps: int, fps_den: 
        demux=demux, restart=restart, live_timeout=live_timeout)
     audio_edge = None
     if has_audio:
-        avp.addNode(api.DecAudio({
-            "name": f"decode_audio_{tag}", "src": edge("audio_packets"), "dst": edge("audio_decoded"),
-            "group": group, **restart,
-        }))
-        # audio_mixer's ingest() would convert rate, format and layout itself, so this node is
-        # not needed for correctness. It is here for where the work runs: the mixer ingests
-        # every source on one thread, inside the mutex its block deadlines and gain commands
-        # also wait on, so a show of 48 sources would serialize 48 resamplers in that critical
-        # section. One node per source keeps them off it, in parallel. (It converts rate and
-        # format only -- the layout passes through, see ResampleAudioForwardChannels -- so for
-        # a mono or 5.1 source ingest() still resamples, and for a 48 kHz fltp stereo source
-        # it already takes its copy-only path.)
-        avp.addNode(api.ResampleAudioForwardChannels({
-            "name": f"resample_audio_{tag}", "src": edge("audio_decoded"), "dst": edge("audio_resampled"),
-            "dst_sample_rate": audio_sample_rate,
-            "dst_sample_format": "fltp", "compensation": 0, "group": group, **restart,
-        }))
-        audio_edge = _pace_audio(
-            avp, api, tag, edge("audio_resampled"), group=group, sync_team=sync_team,
-            realtime_params=realtime_params, event_loop=event_loop, native_rate=native_rate)
+        audio_edge = _decode_audio(avp, api, tag, edge("audio_packets"), group=group, restart=restart,
+                                   audio_sample_rate=audio_sample_rate, sync_team=sync_team,
+                                   realtime_params=realtime_params, event_loop=event_loop, native_rate=native_rate)
     avp.addNode(api.DecVideo({
         "name": f"decode_{tag}", "src": edge("video_packets"), "dst": edge("decoded"),
         # The GPU decodes: a libavcodec frame thread only reserves one more decode surface, 16 of them
@@ -177,6 +160,43 @@ def build_input(avp, api, tag: str, url: str, *, group: str, fps: int, fps_den: 
                        sync_team=sync_team, realtime_params=realtime_params, event_loop=event_loop,
                        native_rate=native_rate, master=True if has_audio else None)
     return video_edge, audio_edge
+
+
+def build_browser_audio(avp, api, tag: str, socket: str, *, group: str, event_loop: str) -> str:
+    """Read the window's PCM stream and stamp it on the mixer clock."""
+    packets = f"input_{tag}_audio_packets"
+    restart = {"auto_restart": "group"}
+    _add_packet_input(avp, api, tag, {
+        "url": f"unix:{socket}", "format": "f32le",
+        "options": {"sample_rate": "48000", "ch_layout": "stereo", "probesize": "32"},
+    }, group=group, routing={"a:0": packets}, demux=True, restart=restart, live_timeout=20)
+    return _decode_audio(avp, api, tag, packets, group=group, restart=restart, audio_sample_rate=48000,
+                         sync_team=None, realtime_params=None, event_loop=event_loop, native_rate=True)
+
+
+def _decode_audio(avp, api, tag, packets, *, group, restart, audio_sample_rate, sync_team,
+                  realtime_params, event_loop, native_rate):
+    decoded, resampled = f"input_{tag}_audio_decoded", f"input_{tag}_audio_resampled"
+    avp.addNode(api.DecAudio({
+        "name": f"decode_audio_{tag}", "src": packets, "dst": decoded,
+        "group": group, **restart,
+    }))
+    # audio_mixer's ingest() would convert rate, format and layout itself, so this node is
+    # not needed for correctness. It is here for where the work runs: the mixer ingests
+    # every source on one thread, inside the mutex its block deadlines and gain commands
+    # also wait on, so a show of 48 sources would serialize 48 resamplers in that critical
+    # section. One node per source keeps them off it, in parallel. (It converts rate and
+    # format only -- the layout passes through, see ResampleAudioForwardChannels -- so for
+    # a mono or 5.1 source ingest() still resamples, and for a 48 kHz fltp stereo source
+    # it already takes its copy-only path.)
+    avp.addNode(api.ResampleAudioForwardChannels({
+        "name": f"resample_audio_{tag}", "src": decoded, "dst": resampled,
+        "dst_sample_rate": audio_sample_rate,
+        "dst_sample_format": "fltp", "compensation": 0, "group": group, **restart,
+    }))
+    return _pace_audio(
+        avp, api, tag, resampled, group=group, sync_team=sync_team,
+        realtime_params=realtime_params, event_loop=event_loop, native_rate=native_rate)
 
 
 def _realtime_timing(native_rate: bool) -> dict:

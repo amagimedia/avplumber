@@ -429,6 +429,8 @@ def plan(recipe, media_dir, runtime_media_dir=None, ffmpeg="ffmpeg", *, vpx_ffmp
                     source["capture_cadence"] = "continuous" if motion == "dynamic" else "on_change"
                 else:
                     url = spec["url"]
+                if "has_audio" in spec:
+                    source["has_audio"] = spec["has_audio"]
                 source.update(kind="browser", url=url, width=spec.get("width", width), height=spec.get("height", height), color="sdr")
             else:
                 if kind == "download":

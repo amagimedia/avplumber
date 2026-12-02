@@ -131,7 +131,7 @@ baseline; calls within 500 ms of a sample return that sample again. The mixer po
 
 Frames go to `/tmp/dma-page/{id}.sock` (dmabuf FD + 48-byte TexInfo header; layout in
 `addons/fdpass/texinfo.h`).
-Audio (when `audio: true`) goes to `/tmp/dma-page/{id}-audio.sock` (raw interleaved float32 PCM).
+Audio (when `audio: true`) goes to `/tmp/dma-page/{id}-audio.sock` (48 kHz stereo interleaved float32 PCM).
 
 A main-frame load failure, a load exceeding `DMA_BROWSER_LOAD_WATCHDOG_MS` (30 s by default), or a
 renderer crash reloads the page after 1 s, doubling up to 30 s while reloads keep failing. The
