@@ -415,7 +415,7 @@ class Source:
     # the show; the oldest beyond this many more than the show's peak go.
     park_limit: int = 0
     capture_cadence: str = "continuous"  # browser: "on_change" permits intentional static holds
-    has_audio: bool = False        # demux/decode an audio track alongside video (kind "video" or "ndi")
+    has_audio: bool = False        # demux/decode an audio for video, NDI or browser inputs
     extra_ips: str = ""            # ndi: addresses (comma-separated) to find the source at besides mDNS
     # Video with an alpha channel (QuickTime Animation, ProRes 4444, PNG, VP8/VP9 WebM through
     # libvpx: inputs.ALPHA_CODEC_MAP...): decoded on the CPU to straight RGBA and uploaded, the way
@@ -1011,8 +1011,8 @@ def _parse_source(s: Dict[str, Any], where: str, fps: int) -> Source:
     if not isinstance(hold_last_frame, bool) or "hold_last_frame" in s and kind != "browser":
         raise ConfigError(f"{where}: hold_last_frame must be a boolean on a browser source")
     has_audio = s.get("has_audio", False)
-    if not isinstance(has_audio, bool) or has_audio and kind not in ("video", "ndi"):
-        raise ConfigError(f"{where}: has_audio must be a boolean, and only applies to kinds video and ndi")
+    if not isinstance(has_audio, bool) or has_audio and kind not in ("video", "ndi", "browser"):
+        raise ConfigError(f"{where}: has_audio must be a boolean, and only applies to kinds video, ndi and browser")
     extra_ips = s.get("extra_ips", "")
     if not isinstance(extra_ips, str) or extra_ips and kind != "ndi":
         raise ConfigError(f"{where}: extra_ips must be a string of comma-separated addresses on an ndi source")

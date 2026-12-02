@@ -1391,4 +1391,7 @@ a video-only Janus RTP mountpoint.
 
 Browser overlays use the same application API: declare `kind: "browser"` sources
 and configure `MixerOptions.dmabuf_rest` / `dmabuf_socket_dir`.
+Set `"has_audio": true` on a browser source or browser recipe input to mix sound from
+the page’s `<audio>` and `<video>` elements into one stereo mixer input under the
+source ID. Browser audio defaults to off.
 [Shared DMA-BUF services and Chromium notes](dmabuf.md) live outside demos.
