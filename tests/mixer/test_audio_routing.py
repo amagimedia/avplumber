@@ -148,6 +148,54 @@ def test_two_record_renditions_split_the_encoded_program_audio(native_boundary):
     assert app.avp.nodes["client_srt_mux"]["src"] == ["client_srt_encoded", "client_srt_record_audio"]
 
 
+def test_a_record_rendition_beside_janus_output_splits_the_program_audio_bus(native_boundary):
+    """Regression: a record/SRT rendition's audio_mixer_program consumer and Janus's are two
+    direct readers of the one bus edge -- without a shared Split the native engine rejects the
+    second with "Edge connected to other node!" (seen live: a camera-mixer show with both a
+    "janus" program and an SRT client rendition failed to start with exactly that error)."""
+    nodes, builder = native_boundary
+    camera = {**CONFIG["sources"][0], "has_audio": True}
+    show = mixer_config.parse({
+        "canvas": CONFIG["canvas"],
+        "sources": [camera],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "program", "target": "janus"},
+                       {"id": "client_srt", "target": "srt://0.0.0.0:9000?mode=listener"}],
+    })
+    app = build_application(show, MixerOptions(janus_output=True), api=_api(nodes, builder))
+    split = app.avp.nodes["split_program_audio"]
+    assert split["src"] == "audio_mixer_program"
+    assert set(split["dst"]) == {"audio_mixer_program_split", "program_record_audio_src"}
+    assert app.avp.nodes["janus_audio_limiter"]["src"] == "audio_mixer_program_split"
+    assert app.avp.nodes["program_record_audio_encoder"]["src"] == "program_record_audio_src"
+    assert app.avp.nodes["client_srt_mux"]["src"] == ["client_srt_encoded", "program_record_audio_enc"]
+    # audio_mixer_program itself has exactly one direct reader: the Split. No node but split_program_audio
+    # may name it as "src" (the "Edge connected to other node!" failure mode this regression guards).
+    readers = [name for name, params in app.avp.nodes.items() if params.get("src") == "audio_mixer_program"]
+    assert readers == ["split_program_audio"]
+
+
+def test_janus_duplicate_and_record_audio_share_one_split(native_boundary):
+    """Three consumers of the same program audio bus (Janus main, a duplicate audio_port
+    rendition, and a record rendition) still share the one Split -- not a chain of them, and not
+    a second direct reader sneaking in."""
+    nodes, builder = native_boundary
+    camera = {**CONFIG["sources"][0], "has_audio": True}
+    show = mixer_config.parse({
+        "canvas": CONFIG["canvas"],
+        "sources": [camera],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "program", "target": "janus"},
+                       {"id": "hdr", "target": "janus", "port": 5006, "codec": "hevc_nvenc", "audio_port": 5012},
+                       {"id": "client_srt", "target": "srt://0.0.0.0:9000?mode=listener"}],
+    })
+    app = build_application(show, MixerOptions(janus_output=True), api=_api(nodes, builder))
+    split = app.avp.nodes["split_program_audio"]
+    assert set(split["dst"]) == {"audio_mixer_program_split", "janus_audio_hdr_src", "program_record_audio_src"}
+    readers = [name for name, params in app.avp.nodes.items() if params.get("src") == "audio_mixer_program"]
+    assert readers == ["split_program_audio"]
+
+
 def _two_camera_show(audio):
     camera = {**CONFIG["sources"][0], "has_audio": True}
     return mixer_config.parse({

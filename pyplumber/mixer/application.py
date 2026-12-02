@@ -1537,6 +1537,37 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     held = []
     # Purge idle imports left by the capture pool's start-up churn.
     importers = tuple(f"input_{index}_to_cuda" for index in browsers)
+    # The program audio bus (audio_mixer_program) is read by at most one node directly; the engine
+    # rejects a second ("Edge connected to other node!"). Renditions beyond the legacy single audio
+    # leg that opt into their own audio_port (e.g. "hdr") get the literal same program audio,
+    # duplicated: they encode the same composite as every other rendition, so they hear the same
+    # mix, not an independent one (that is what distinguishes them from an AUX bus, which has its
+    # own compositor and its own bus above). A record/SRT/RTMP rendition wanting the same program
+    # audio (_build_renditions's audio_edge) is just another such consumer. One Split, named branch
+    # per consumer, covers all of them; with only one consumer total, nothing needs to change
+    # (reading the bus edge directly is safe then: wire_audio_mixer mirrors "outputs" into the
+    # node's "dst", which is what the dependency sort tracks).
+    record_audio_src = None
+    if program_audio_edge:
+        duplicates = [r for r in cfg.renditions if r.audio_port] if options.janus_output else []
+        wants_record_audio = any(r.target not in ("janus", "mxl") for r in renditions)
+        consumers = len(duplicates) + (1 if options.janus_output else 0) + (1 if wants_record_audio else 0)
+        if consumers > 1:
+            branches = [f"janus_audio_{r.id}_src" for r in duplicates]
+            if wants_record_audio:
+                record_audio_src = "program_record_audio_src"
+                branches = branches + [record_audio_src]
+            main_branch = program_audio_edge + "_split"
+            avp.addNode(api.Split({
+                "name": "split_program_audio", "src": program_audio_edge,
+                "dst": branches + ([main_branch] if options.janus_output else []),
+                "group": OUTPUT_GROUP, "on_error": "panic",
+                "drop": True,   # a stopped audio output loses its own audio and holds back no other
+            }))
+            if options.janus_output:
+                program_audio_edge = main_branch
+        elif wants_record_audio:
+            record_audio_src = program_audio_edge
     if options.cuda_ipc_output:
         from pyplumber.node import InternalNode
         sink_type = type("CudaIpcSink", (InternalNode,), {"TYPE": "cuda_ipc_sink"})
@@ -1546,29 +1577,14 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     else:
         listener = _build_renditions(avp, api, options, renditions, feeds, canvas=canvas,
                                      working_format=cfg.working_format, color=cfg.out_color, backend=mixer.backend, held=held,
-                                     program_audio_edge=program_audio_edge)
+                                     program_audio_edge=record_audio_src)
     if program_audio_edge and options.janus_output:
         from .janus import JanusAudioConfig, build_janus_audio_output
-        # Renditions beyond the legacy single audio leg that opt into their own audio_port (e.g.
-        # "hdr") get the literal same program audio, duplicated: they encode the same composite as
-        # every other rendition, so they hear the same mix, not an independent one (that is what
-        # distinguishes them from an AUX bus, which has its own compositor and its own bus above).
-        duplicates = [r for r in cfg.renditions if r.audio_port]
-        if duplicates:
-            # Reading the bus edge directly is safe because wire_audio_mixer mirrors "outputs"
-            # into the node's "dst", which is what the dependency sort tracks.
-            branches = [f"janus_audio_{r.id}_src" for r in duplicates]
-            avp.addNode(api.Split({
-                "name": "split_program_audio", "src": program_audio_edge,
-                "dst": [program_audio_edge + "_split", *branches], "group": OUTPUT_GROUP, "on_error": "panic",
-                "drop": True,   # a stopped audio output loses its own audio and holds back no other
-            }))
-            program_audio_edge = program_audio_edge + "_split"
-            for r, branch in zip(duplicates, branches):
-                build_janus_audio_output(
-                    avp, api, branch,
-                    JanusAudioConfig(host=options.janus_host, audio_port=r.audio_port),
-                    group=OUTPUT_GROUP, prefix=f"janus_audio_{r.id}")
+        for r in duplicates:
+            build_janus_audio_output(
+                avp, api, f"janus_audio_{r.id}_src",
+                JanusAudioConfig(host=options.janus_host, audio_port=r.audio_port),
+                group=OUTPUT_GROUP, prefix=f"janus_audio_{r.id}")
         build_janus_audio_output(
             avp, api, program_audio_edge,
             JanusAudioConfig(host=options.janus_host),
