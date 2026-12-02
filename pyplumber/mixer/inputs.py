@@ -179,7 +179,7 @@ def build_browser_audio(avp, api, tag: str, socket: str, *, group: str, event_lo
     _add_packet_input(avp, api, tag, {
         "url": f"unix:{socket}", "format": "f32le",
         "options": {"sample_rate": "48000", "ch_layout": "stereo", "probesize": "32"},
-    }, group=group, routing={"a:0": packets}, demux=True, restart=restart, live_timeout=20)
+    }, group=group, live=True, routing={"a:0": packets}, demux=True, restart=restart, live_timeout=20)
     return _decode_audio(avp, api, tag, packets, group=group, restart=restart, audio_sample_rate=48000,
                          sync_team=None, realtime_params=None, event_loop=event_loop, native_rate=True)
 
