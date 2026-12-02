@@ -90,6 +90,64 @@ def test_sources_with_audio_bring_the_audio_mixer(native_boundary):
     assert app.avp.nodes["audio_mixer"]["source_ids"] == ["cam"]
 
 
+def test_record_output_muxes_the_program_audio_alongside_its_video(native_boundary):
+    """A record/SRT rendition (target neither "janus" nor "mxl") now gets the program audio
+    bus muxed in next to its video, AAC-encoded once from the audio_mixer's program edge."""
+    nodes, builder = native_boundary
+    app = build_application(_audio_show(), MixerOptions(), api=_api(nodes, builder))
+    assert app.avp.nodes["program_record_audio_encoder"]["codec"] == "aac"
+    assert app.avp.nodes["program_record_audio_encoder"]["src"] == "audio_mixer_program"
+    assert app.avp.nodes["record_mux"]["src"] == ["record_encoded", "program_record_audio_enc"]
+
+
+def test_record_output_has_no_audio_without_an_audio_source(native_boundary):
+    nodes, builder = native_boundary
+    show = mixer_config.parse({
+        "canvas": CONFIG["canvas"],
+        "sources": [CONFIG["sources"][0]],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "record", "target": "program.ts"}],
+    })
+    app = build_application(show, MixerOptions(), api=_api(nodes, builder))
+    assert "program_record_audio_encoder" not in app.avp.nodes
+    assert app.avp.nodes["record_mux"]["src"] == ["record_encoded"]
+
+
+def test_mxl_renditions_never_get_program_audio(native_boundary):
+    """An MXL target is a raw video flow, not a container -- it keeps the one-item Mux.src it had
+    before, even with has_audio sources and other record renditions present."""
+    nodes, builder = native_boundary
+    camera = {**CONFIG["sources"][0], "has_audio": True}
+    show = mixer_config.parse({
+        "canvas": CONFIG["canvas"],
+        "sources": [camera],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "record", "target": "program.ts"},
+                       {"id": "flow", "target": "mxl", "url": "/dev/shm/mxl",
+                        "flow": "5fbec3b1-1b0f-417d-9059-8b94a47197ed", "codec": "h264_nvenc"}],
+    })
+    app = build_application(show, MixerOptions(), api=_api(nodes, builder))
+    assert app.avp.nodes["record_mux"]["src"] == ["record_encoded", "program_record_audio_enc"]
+    assert app.avp.nodes["flow_mux"]["src"] == ["flow_encoded"]
+
+
+def test_two_record_renditions_split_the_encoded_program_audio(native_boundary):
+    nodes, builder = native_boundary
+    camera = {**CONFIG["sources"][0], "has_audio": True}
+    show = mixer_config.parse({
+        "canvas": CONFIG["canvas"],
+        "sources": [camera],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "record", "target": "program.ts"},
+                       {"id": "client_srt", "target": "srt://0.0.0.0:9000?mode=listener"}],
+    })
+    app = build_application(show, MixerOptions(), api=_api(nodes, builder))
+    assert app.avp.nodes["split_record_audio"]["src"] == "program_record_audio_enc"
+    assert app.avp.nodes["split_record_audio"]["dst"] == ["record_record_audio", "client_srt_record_audio"]
+    assert app.avp.nodes["record_mux"]["src"] == ["record_encoded", "record_record_audio"]
+    assert app.avp.nodes["client_srt_mux"]["src"] == ["client_srt_encoded", "client_srt_record_audio"]
+
+
 def _two_camera_show(audio):
     camera = {**CONFIG["sources"][0], "has_audio": True}
     return mixer_config.parse({

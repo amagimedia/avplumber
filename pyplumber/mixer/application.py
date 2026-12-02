@@ -920,10 +920,15 @@ def _hdr_metadata(r: "mixer_config.Rendition", target) -> dict | None:
 
 def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, codec: str,
                          enc_format: str, color: dict, output_format=None, hdr_metadata=None,
-                         prefix: str = "", group: str = OUTPUT_GROUP, failure_mode: str = "panic") -> None:
+                         prefix: str = "", group: str = OUTPUT_GROUP, failure_mode: str = "panic",
+                         audio_edge: str | None = None) -> None:
     """``force_fps -> assume_format -> nvenc -> mux -> output``, nodes named ``<prefix or id>_*``.
     An MXL target is packed to v210 on the GPU instead of encoded (``cuda_to_v210`` in place of
-    ``assume_format -> nvenc``) and published as the video flow ``r.flow`` of the domain ``r.url``."""
+    ``assume_format -> nvenc``) and published as the video flow ``r.flow`` of the domain ``r.url``.
+
+    *audio_edge*, when given, is an already-encoded audio bitstream (e.g. AAC) muxed alongside
+    the video into the same ``Output``; it is ignored for an MXL target (no audio in an MXL
+    video flow)."""
     name = lambda suffix: f"{prefix or r.id}_{suffix}"  # noqa: E731
     mxl = r.target == "mxl"
     output_format = "mxl" if mxl else infer_output_format(r.target, output_format)
@@ -951,7 +956,9 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
                                   "g": gop, "bf": 0, "preset": r.preset,
                                   "tune": "ll", "profile": profile, **dpb_options(r.dpb_size), **color,
                                   **({"forced-idr": 1} if show else {})}})]),
-        ("Mux", {"name": name("mux"), "src": [name("encoded")], "dst": name("muxed"), "ts_sort_wait": 0,
+        ("Mux", {"name": name("mux"),
+                 "src": [name("encoded"), audio_edge] if audio_edge and not mxl else [name("encoded")],
+                 "dst": name("muxed"), "ts_sort_wait": 0,
                  **({"show_time": True} if show else {})}),
         ("Output", {"name": name("output"), "src": name("muxed"), "url": r.url if mxl else r.target,
                     "format": output_format, **({"options": {"video_flow_id": r.flow}} if mxl else {}),
@@ -965,8 +972,12 @@ def _rendition_target(r, working_format, color):
     return codec, rendition_color(color, codec, r.color or None, r.tonemap)
 
 
+RECORD_AUDIO_BITRATE_KBPS = 192
+
+
 def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
-                      canvas, working_format: str, color: Color | str = "sdr", backend=None, held=None):
+                      canvas, working_format: str, color: Color | str = "sdr", backend=None, held=None,
+                      program_audio_edge: str | None = None):
     """One encoder per rendition, all fed from the single composited program.
 
     The compositor renders once at the canvas rate, so an extra rendition costs an
@@ -1013,6 +1024,28 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
                 readers[-1], [transform_output(dst, width, height, sw_format=working_format, drop=True)
                               for (width, height), dst in sized.items()],
                 hwaccel=HWACCEL, name="transform_renditions" + suffix, group=OUTPUT_GROUP, on_error="panic")))
+    # One shared AAC encode of the program audio bus feeds every record/SRT/RTMP rendition (those
+    # whose target isn't "janus" or "mxl"); Janus renditions get their own opus/RTP leg elsewhere.
+    # program_audio_edge is fltp already (the audio_mixer's program bus), which FFmpeg's native aac
+    # encoder accepts directly, so no resample stage is needed ahead of it.
+    record_audio_edges: dict[str, str] = {}
+    record_renditions = [r for r in renditions if r.target not in ("janus", "mxl")]
+    if program_audio_edge and record_renditions:
+        audio_enc_edge = "program_record_audio_enc"
+        avp.addNode(api.EncAudio({
+            "name": "program_record_audio_encoder", "src": program_audio_edge, "dst": audio_enc_edge,
+            "codec": "aac", "options": {"b": f"{RECORD_AUDIO_BITRATE_KBPS}k"},
+            "group": OUTPUT_GROUP, "auto_restart": "panic",
+        }))
+        if len(record_renditions) > 1:
+            branches = [f"{r.id}_record_audio" for r in record_renditions]
+            avp.addNode(api.Split({
+                "name": "split_record_audio", "src": audio_enc_edge, "dst": branches,
+                "group": OUTPUT_GROUP, "on_error": "panic", "drop": True,
+            }))
+            record_audio_edges = dict(zip((r.id for r in record_renditions), branches))
+        else:
+            record_audio_edges = {record_renditions[0].id: audio_enc_edge}
     listeners = []
     for r in renditions:
         codec, target = _rendition_target(r, working_format, color)
@@ -1033,7 +1066,8 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
         if r.target != "janus":
             _build_record_output(avp, api, scaled, r, codec=codec, enc_format=enc_format,
                                  color=target.tags, output_format=options.output_format,
-                                 hdr_metadata=_hdr_metadata(r, target))
+                                 hdr_metadata=_hdr_metadata(r, target),
+                                 audio_edge=record_audio_edges.get(r.id))
             continue
         listeners.append(build_janus_output(
             avp, api, scaled,
@@ -1511,7 +1545,8 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
         listener = None
     else:
         listener = _build_renditions(avp, api, options, renditions, feeds, canvas=canvas,
-                                     working_format=cfg.working_format, color=cfg.out_color, backend=mixer.backend, held=held)
+                                     working_format=cfg.working_format, color=cfg.out_color, backend=mixer.backend, held=held,
+                                     program_audio_edge=program_audio_edge)
     if program_audio_edge and options.janus_output:
         from .janus import JanusAudioConfig, build_janus_audio_output
         # Renditions beyond the legacy single audio leg that opt into their own audio_port (e.g.
