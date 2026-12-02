@@ -330,13 +330,18 @@ def test_host_sync_stamps_record_outputs_on_show_time(monkeypatch):
 
 def test_host_sync_inputs_keep_the_source_timestamps(monkeypatch):
     """Two hosts join a live stream at different moments; started at zero, the same picture would
-    carry different timestamps on each and land in different show ticks."""
-    options = GraphOptions(inputs=("udp://127.0.0.1:6400",), output="program.ts", fps="30000/1001")
-    plain = build_application(options, api=fake_api())
-    assert "keep_source_ts" not in {n.parameters["name"]: n.parameters for n in plain.avp.nodes}["input_0"]
+    carry different timestamps on each and land in different show ticks. A live feed is read by
+    `input`, which always keeps them; a played-back file keeps them under host sync only."""
+    def input_0(url):
+        app = build_application(GraphOptions(inputs=(url,), output="program.ts", fps="30000/1001"), api=fake_api())
+        return {n.parameters["name"]: n.parameters for n in app.avp.nodes}["input_0"]
+    live, played = input_0("udp://127.0.0.1:6400"), input_0("clip.mp4")
+    assert live["type"] == "input" and "keep_source_ts" not in live
+    assert played["type"] == "input_rec" and "keep_source_ts" not in played
     monkeypatch.setenv("AVP_CLOCK_ORIGIN", "tai")
-    synced = build_application(options, api=fake_api())
-    assert {n.parameters["name"]: n.parameters for n in synced.avp.nodes}["input_0"]["keep_source_ts"] is True
+    live, played = input_0("udp://127.0.0.1:6400"), input_0("clip.mp4")
+    assert live["type"] == "input" and "keep_source_ts" not in live
+    assert played["keep_source_ts"] is True
 
 
 def test_janus_only_output_builds_video_rtp_and_feedback():
@@ -1072,6 +1077,21 @@ def test_build_input_keeps_the_demux_hop_unless_told():
         chains[demux] = [node.parameters["type"] for node in avp.nodes]
     assert chains[None] == ["input_rec", "demux", "dec_video", "realtime", "force_fps"]
     assert chains[False] == ["input_rec", "dec_video", "realtime", "force_fps"]
+
+
+def test_build_input_reads_live_feeds_with_input_and_playback_with_input_rec():
+    from pyplumber.mixer.inputs import build_input
+    for url, node in (("srt://127.0.0.1:9000", "input"), ("udp://127.0.0.1:6400", "input"),
+                      ("mxl:///dev/shm/mxl?id=f", "input"), ("clip.mp4", "input_rec"),
+                      ("https://example.org/clip.m3u8", "input_rec")):
+        for demux in (True, False):
+            avp = FakeAvp()
+            build_input(avp, fake_api(), "pl", url, group="pl", fps=30, demux=demux, loop=True, frame_metadata=[])
+            first = avp.nodes[0].parameters
+            assert first["type"] == node, url
+            assert ("routing" in first) == (not demux), url
+            if node == "input":
+                assert not {"loop", "loop_continuous_ts", "frame_metadata", "keep_source_ts"} & first.keys(), url
 
 
 def test_build_input_stamps_every_frame_metadata_key_unless_told():

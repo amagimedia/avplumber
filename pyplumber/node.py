@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import threading
 
 class NodeBase():
@@ -113,7 +115,18 @@ class InternalNode(NodeBase):
         super().__init__(params)
 
 
+class Input(InternalNode):
+    """Live ingest (``input``): reads a feed once, forward, as it arrives: SRT, UDP, RTP, RTMP,
+    RTSP, RIST, an MXL or NDI flow (``pyplumber.live_inputs.is_live_input``). No seeking, looping,
+    pausing or speed control; keeps the source's timestamps. Takes ``dst`` or ``routing``.
+    It may also read a file once, front to back, when nothing plays it back."""
+    TYPE = "input"
+
+
 class InputRec(InternalNode):
+    """Playback (``input_rec``): files, recordings and replays. Seeks, loops, starts and stops
+    at timestamps, pauses, changes speed, joins seek teams, and starts timestamps at zero unless
+    ``keep_source_ts``. Not for live feeds (``pyplumber.live_inputs.is_live_input``): use ``Input``."""
     TYPE = "input_rec"
 
 
@@ -362,8 +375,6 @@ class MixerDelivery(InternalNode):
     TYPE = "mixer_delivery"
 class MixerKeyer(InternalNode):
     TYPE = "mixer_keyer"
-class Input(InternalNode):
-    TYPE = "input"
 class ResampleAudio(InternalNode):
     TYPE = "resample_audio"
 class ResampleAudioForwardChannels(InternalNode):

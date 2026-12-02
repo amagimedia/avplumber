@@ -4,7 +4,7 @@
 // ring's own read-only shared mapping, so one copy on the CPU is the least a grain costs.
 //
 // It behaves as FFmpeg's mxl demuxer does with `blocking=1:grain_index_init=head:
-// on_too_late=reset` under `input_rec`:
+// on_too_late=reset` under `input`:
 // - it starts at the newest grain and waits one grain period at a time for the next, for as
 //   long as a stalled writer takes (logged when a second has passed, and when grains return);
 // - a reader that has fallen out of the ring goes back to the newest grain;
