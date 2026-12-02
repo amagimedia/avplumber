@@ -86,6 +86,20 @@ LD_LIBRARY_PATH=/usr/local/lib venv/bin/python3 -m pyplumber.mixer.cli --input <
 
 # Domain-specific rules
 
+## Input nodes
+* `src/nodes/format_input.hpp` (`FormatInput`) reads one libavformat input: open, stream probing,
+  reads with timeouts, MXL read retries, `request-eof` drain, the `streams`/`programs` objects.
+  Both input nodes use it; a change to how an input is opened or read goes there, never into one node.
+* `input` reads live feeds: once, forward, keeping source timestamps. `input_rec` plays back files,
+  recordings and replays: seek tables, ts offsets, start/stop, loop, speed, pause, teams.
+* Live-only behaviour that cannot go into `FormatInput` goes into `input`, never `input_rec`;
+  add only playback features to `input_rec`.
+* Which node reads a source is decided in one place: `pyplumber/live_inputs.py` (`is_live_input`):
+  live feeds (network schemes, MXL, NDI) go to `input`, everything else to `input_rec`. The mixer
+  decides through it (`build_input`); a live feed its URL does not show is passed `live=True`.
+* Both nodes' parameters and objects are API used outside this repo: add opt-in parameters with
+  defaults that keep today's behaviour; never rename, remove or change the meaning of one.
+
 ## Python node transplants
 * Keep the current graph-management framework. Don't copy `src/graph_mgmt.cpp`/`.hpp` from older branches unless explicitly asked.
 

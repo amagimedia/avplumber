@@ -1,18 +1,36 @@
 ### `input`
 
+Live ingest: reads one input once, forward, as it arrives (SRT, UDP, RTP, RIST, RTMP, RTSP, an MXL
+or NDI flow). It has no seeking or playback control and keeps the source's own timestamps. It may
+also read a file once, front to back, when nothing plays it back. Use `input_rec` for files,
+recordings and replays. In Python, `pyplumber.live_inputs.is_live_input` decides from the URL
+which of the two reads it; a live feed its URL does not show (a FIFO, live HLS) is named live by
+the caller.
+
 1 output: `av::Packet`
 
 -   `url` (string of URL)
 -   `options` (dictionary) - options for libavformat
 -   `timeout` (float, seconds) - packet read timeout
 -   `initial_timeout` (float, seconds) - URL open timeout
+-   `wait_for_video_headers` (bool, default false) - on a live MPEG-TS input, keep reading
+    the same connection if stream discovery ends before the first video stream has dimensions
+    and a pixel format. Discard incomplete probe windows. The initial timeout covers the entire wait.
+-   `eof_mode` (`drain` (default) or `none`) - whether the end of the input sends an EOF marker downstream
+-   `stop_delay` (int, milliseconds) - time to wait after the EOF marker before finishing
+-   `routing` (dictionary of string => string) and `streams_filter` (string) - as in `demux`, given instead
+    of `dst`: each routed stream goes straight to its own queue
+
+Runtime control: `node.object.set <name> request-eof true` ends a live input whose publisher has
+finished: as on `input_rec` (below), it drains the buffered packets, then sends EOF and finishes.
 
 ### `input_rec`
 
 1 output: `av::Packet`
 
-This node is a special case on the `input` node with some changes required to plae & seek recoding files.
-It has the same parameters as the `input` node and some additional
+Playback of files, recordings and replays: seeking, start/stop, loop, speed, pause and seek teams.
+It opens and reads its input the same way as `input` (`url`, `options`, `timeout`, `initial_timeout`,
+`wait_for_video_headers`); the other parameters control playback.
 
 -   `url` (string of URL)
 -   `options` (dictionary) - options for libavformat
@@ -21,9 +39,7 @@ It has the same parameters as the `input` node and some additional
 -   `live_delay` (float, seconds) - time to delay between latest available packet and currently displayed in live mode (default `1`)
 -   `start_ts` (string) - start timestamp
 -   `stop_ts` (string) - stop timestamp
--   `wait_for_video_headers` (bool, default false) - on a live MPEG-TS input, keep reading
-    the same connection if stream discovery ends before the first video stream has dimensions
-    and a pixel format. Discard incomplete probe windows. The initial timeout covers the entire wait.
+-   `wait_for_video_headers` (bool, default false) - as in `input`
 -   `loop` (bool) - if set to true, video will be played in a loop. A loop to the start seeks to the
     first video packet's decode timestamp (a transport stream with B-frames seeks by decode time, so the
     first picture's presentation time lies past the opening keyframe). A new pass that begins with a

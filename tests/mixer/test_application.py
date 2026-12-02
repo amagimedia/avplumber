@@ -187,8 +187,9 @@ def test_an_mxl_writer_restart_never_ends_the_program(native_boundary, color, st
         # The demuxer's timestamps run on across a stall: a frame of jitter buffer after arrival.
         assert nodes["realtime_0"]["jitter_margin"] == 1 / 60 and "tai_delay" not in nodes["realtime_0"]
         assert nodes["unpack_0"]["graph"].startswith(f"hwupload_cuda=v210_width=1920:v210_format={storage},")
-        # Live: never looped; a recreated flow restarts the source's chain.
-        assert (nodes["input_0"]["url"], nodes["input_0"]["format"]) == ("mxl:///dev/shm/mxl?id=f", "mxl")
+        # Live: read by `input`, never `input_rec`, never looped; a recreated flow restarts the source's chain.
+        assert (nodes["input_0"]["type"], nodes["input_0"]["url"], nodes["input_0"]["format"]) == (
+            "input", "mxl:///dev/shm/mxl?id=f", "mxl")
         assert nodes["input_0"]["options"] == {"blocking": "1", "grain_index_init": "head", "on_too_late": "reset",
                                                "reset_on_drop": "1"}
         assert "loop" not in nodes["input_0"] and nodes["input_0"]["auto_restart"] == nodes["decode_0"]["auto_restart"] == "group"
@@ -297,7 +298,7 @@ def test_an_ndi_source_is_received_converted_to_nv12_and_uploaded(native_boundar
         "input_0_av_sync", received["dst"], ["input_0_video_packets"])
     assert (silent["max_buffered"], silent["min_buffered"]) == (3.5 * period, 1.5 * period)
     # Its restart while the show starts does not fail the start.
-    assert app.live_inputs == ("input_0",)
+    assert app.restarting_inputs == ("input_0",)
     assert nodes["decode_0"]["auto_restart"] == "group" and nodes["decode_0"]["hwaccel_only_for_codecs"] == []
     assert "codec_map" not in nodes["decode_0"]   # NDI frames are wrapped, not decoded
     upload = nodes["ndi_upload_0"]
