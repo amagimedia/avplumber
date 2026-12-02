@@ -1105,6 +1105,24 @@ def test_config_input_routing_demux_keeps_the_demux_hop():
     assert nodes["decode_0"]["src"] == "input_0_video_packets"
 
 
+def test_a_live_srt_camera_uses_the_plain_input_node_not_input_rec():
+    """InputRec is for files and replays (seek, loop, its practically unbounded timeout); a live
+    SRT source whose receive buffer falls behind during a slow show start needs the plain Input
+    node's live_timeout instead, the same recovery NDI sources already get -- restart the group
+    with a fresh connection rather than silently drop ever further behind forever."""
+    doc = {"canvas": CONFIG["canvas"],
+           "sources": [{**CONFIG["sources"][0], "path": "srt://10.0.0.1:9000?mode=caller"}],
+           "scenes": [{"id": "full", "items": [{"source": "cam", "dst": {"x": 0, "y": 0, "w": 1920, "h": 1080}}]}]}
+    from pyplumber.mixer.application import build_application as build_mixer, MixerOptions
+    app = build_mixer(mc.parse(doc), MixerOptions(output="p.mp4"), api=fake_api())
+    nodes = {node.parameters["name"]: node.parameters for node in app.avp.nodes}
+    assert nodes["input_0"]["type"] == "input"
+    assert nodes["input_0"]["timeout"] == 5 and nodes["input_0"]["initial_timeout"] == 20
+    assert nodes["input_0"]["url"] == "srt://10.0.0.1:9000?mode=caller"
+    assert "loop" not in nodes["input_0"]       # InputRec's loop/loop_continuous_ts do not apply here
+    assert nodes["demux_0"]["src"] == "input_0_packets"      # live_timeout always adds the demux hop
+
+
 def test_input_routing_rejects_unknown_modes():
     with pytest.raises(mixer_config.ConfigError, match="input_routing must be one of input, demux"):
         mixer_config.parse({**CONFIG, "canvas": {**CONFIG["canvas"], "input_routing": "splitter"}})
