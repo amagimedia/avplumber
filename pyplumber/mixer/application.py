@@ -28,7 +28,7 @@ from .audio_gain import AudioGainController, register_audio_gain_commands
 from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, open_windows, paint_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
-from .inputs import ALPHA_CODEC_MAP, build_input, build_v210_input, build_raw420_input
+from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v210_input, build_raw420_input
 from .input_slots import InputSlots, register_input_commands, release_input_commands
 from .janus import (DEFAULT_KEYFRAME_MIN_INTERVAL_MS, JANUS_KEYFRAME_NODE, JanusVideoConfig,
                     RtcpFeedbackGroup, add_nodes, build_janus_output, dpb_options, release_commands)
@@ -1084,8 +1084,9 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
         open_windows(options.dmabuf_rest, [{"id": s.id, "url": s.location, "width": s.width,
                                             "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
                                             "ringSize": cfg.browser_frame_queue,
-                                            "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
-        wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}.sock" for s in browsers.values()],
+                                            "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
+        wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
+                          for suffix in (("", "-audio") if s.has_audio else ("",))],
                          options.preheat_timeout_sec)
 
     # Browser REST failures must occur before native control threads exist;
@@ -1130,6 +1131,11 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                 event_loop=_pacing_loop(index))
             for node in nodes:
                 avp.addNode(node)
+            if source.has_audio:
+                audio_edge = build_browser_audio(avp, api, str(index),
+                                                 f"{options.dmabuf_socket_dir}/{source.id}-audio.sock",
+                                                 group=group, event_loop=_pacing_loop(index))
+                audio_edges.append((source.id, audio_edge))
         else:
             fps_num, fps_den = mixer_config.rate_pair(cfg.fps)
             file_params: dict[str, Any] = dict(group=group, fps=fps_num, fps_den=fps_den, hwaccel=HWACCEL, loop=source.loop,

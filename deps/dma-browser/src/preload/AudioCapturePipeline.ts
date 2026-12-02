@@ -48,17 +48,14 @@ export interface AudioCapturePipelineOptions {
   readonly bridge: IpcBridge;
 }
 
-interface MediaSource {
-  readonly source: MediaElementAudioSourceNode;
-  readonly gain: GainNode;
-}
-
 export class AudioCapturePipeline {
   private readonly opts: AudioCapturePipelineOptions;
   private collectorReady: Promise<AudioContext> | null = null;
   private collector: AudioWorkletNode | null = null;
   private masterGain: GainNode | null = null;
-  private readonly sources = new Map<HTMLMediaElement, MediaSource>();
+  // Web Audio permits one MediaElementAudioSourceNode per element, also after DOM reinsertion.
+  private readonly elementSources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
+  private readonly unbind = new WeakMap<HTMLMediaElement, () => void>();
   private installed = false;
 
   constructor(opts: AudioCapturePipelineOptions) {
@@ -68,7 +65,11 @@ export class AudioCapturePipeline {
   public install(): void {
     if (this.installed) return;
     this.installed = true;
-    const ready = (): void => this.bindExisting();
+    const ready = (): void => {
+      // The mixer can connect before the page adds its first media element.
+      void this.ensureCollector().catch(() => {});
+      document.querySelectorAll<HTMLMediaElement>('audio,video').forEach((el) => this.syncElement(el));
+    };
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', ready, { once: true });
     } else {
@@ -76,50 +77,106 @@ export class AudioCapturePipeline {
     }
     const observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
-        m.addedNodes.forEach((n) => this.scanNode(n));
+        m.removedNodes.forEach((node) => this.scanNode(node));
+        m.addedNodes.forEach((node) => this.scanNode(node));
       }
     });
-    const target = document.documentElement;
-    // lib.dom types it non-null, but a preload can run before the parser creates <html>.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (target) observer.observe(target, { childList: true, subtree: true });
-  }
-
-  private bindExisting(): void {
-    document.querySelectorAll<HTMLMediaElement>('audio,video').forEach((el) => this.bindElement(el));
+    observer.observe(document, { childList: true, subtree: true });
   }
 
   private scanNode(node: Node): void {
-    if (node instanceof HTMLAudioElement || node instanceof HTMLVideoElement) {
-      this.bindElement(node);
-    }
+    if (node instanceof HTMLMediaElement) this.syncElement(node);
     if (node instanceof Element) {
-      node.querySelectorAll<HTMLMediaElement>('audio,video').forEach((el) => this.bindElement(el));
+      node.querySelectorAll<HTMLMediaElement>('audio,video').forEach((el) => this.syncElement(el));
     }
   }
 
-  private bindElement(el: HTMLMediaElement): void {
-    if (this.sources.has(el)) return;
+  private syncElement(el: HTMLMediaElement): void {
+    if (!el.isConnected) {
+      this.unbind.get(el)?.();
+      this.unbind.delete(el);
+      return;
+    }
+    if (this.unbind.has(el)) return;
     void this.ensureCollector()
       .then((ctx) => {
-        try {
-          const source = ctx.createMediaElementSource(el);
-          const gain = ctx.createGain();
-          gain.gain.value = 1.0;
-          source.connect(gain);
-          if (this.masterGain) gain.connect(this.masterGain);
-          // Maintain the audio passing through to the speakers in case the
-          // page expects to be heard locally. Harmless when no output device.
-          gain.connect(ctx.destination);
-          this.sources.set(el, { source, gain });
-        } catch {
-          // Some media elements (e.g. cross-origin without permission) cannot
-          // be tapped. Ignore — the page still plays normally.
-        }
+        if (el.isConnected && !this.unbind.has(el)) this.unbind.set(el, this.connectStream(ctx, el));
       })
-      .catch(() => {
-        // ignore
-      });
+      .catch(() => {});
+  }
+
+  private connectStream(ctx: AudioContext, el: HTMLMediaElement): () => void {
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    const gain = ctx.createGain();
+    gain.connect(this.masterGain!);
+    const updateGain = (): void => {
+      gain.gain.value = el.muted || el.paused ? 0 : el.volume;
+    };
+    for (const event of ['volumechange', 'play', 'pause']) el.addEventListener(event, updateGain, options);
+    updateGain();
+
+    let stream: MediaStream | null = null;
+    const sources = new Map<MediaStreamTrack, MediaStreamAudioSourceNode>();
+    const updateTracks = (): void => {
+      const tracks = stream?.getAudioTracks() ?? [];
+      for (const [track, node] of sources) {
+        if (!tracks.includes(track)) {
+          node.disconnect();
+          sources.delete(track);
+        }
+      }
+      for (const track of tracks) {
+        if (sources.has(track)) continue;
+        const source = ctx.createMediaStreamSource(new MediaStream([track]));
+        source.connect(gain);
+        sources.set(track, source);
+      }
+    };
+    let fileSource: MediaElementAudioSourceNode | undefined;
+    const disconnect = (): void => {
+      fileSource?.disconnect(this.masterGain!);
+      fileSource = undefined;
+      stream?.removeEventListener('addtrack', updateTracks);
+      stream?.removeEventListener('removetrack', updateTracks);
+      stream = null;
+    };
+    const bind = (): void => {
+      disconnect();
+      if (el.srcObject instanceof MediaStream) {
+        stream = el.srcObject;
+      } else if (el.currentSrc) {
+        try {
+          fileSource = this.elementSources.get(el);
+          if (!fileSource) {
+            fileSource = ctx.createMediaElementSource(el);
+            fileSource.connect(ctx.destination);
+            this.elementSources.set(el, fileSource);
+          }
+          // The element source already follows playback, mute and volume.
+          fileSource.connect(this.masterGain!);
+        } catch {
+          // A page may already own the element's Web Audio source.
+          try {
+            stream = (el as HTMLMediaElement & { captureStream(): MediaStream }).captureStream();
+          } catch {
+            // The current resource may prohibit capture. A subsequent load retries.
+          }
+        }
+      }
+      stream?.addEventListener('addtrack', updateTracks);
+      stream?.addEventListener('removetrack', updateTracks);
+      updateTracks();
+    };
+    el.addEventListener('loadedmetadata', bind, options);
+    el.addEventListener('emptied', bind, options);
+    bind();
+    return () => {
+      listeners.abort();
+      disconnect();
+      updateTracks();
+      gain.disconnect();
+    };
   }
 
   /**
@@ -135,7 +192,7 @@ export class AudioCapturePipeline {
   }
 
   private async createCollector(): Promise<AudioContext> {
-    const ctx = new AudioContext();
+    const ctx = new AudioContext({ sampleRate: 48000 });
     const blob = new Blob([WORKLET_SOURCE], { type: 'application/javascript' });
     const url = URL.createObjectURL(blob);
     try {
@@ -144,6 +201,8 @@ export class AudioCapturePipeline {
       URL.revokeObjectURL(url);
     }
     const collector = new AudioWorkletNode(ctx, WORKLET_NAME, {
+      channelCount: 2,
+      channelCountMode: 'explicit',
       numberOfInputs: 1,
       numberOfOutputs: 0,
       processorOptions: { batchSamples: 1024 },
@@ -152,6 +211,11 @@ export class AudioCapturePipeline {
     const masterGain = ctx.createGain();
     masterGain.gain.value = 1.0;
     masterGain.connect(collector);
+    // Keep the headerless PCM socket clocked, including during navigation to a silent page.
+    const silence = ctx.createConstantSource();
+    silence.offset.value = 0;
+    silence.connect(masterGain);
+    silence.start();
     this.collector = collector;
     this.masterGain = masterGain;
     return ctx;
