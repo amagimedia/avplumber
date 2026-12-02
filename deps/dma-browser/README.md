@@ -28,7 +28,9 @@ DMA_BROWSER_FORCE_NVIDIA=1 npm start
 ```
 
 On NVIDIA, `bin/run.sh` always preloads the shim and refuses to start when it is
-not built. The shim is native to the host CPU architecture. `bin/run.sh` also
+not built. The shim drops `GBM_BO_USE_LINEAR` and requests scanout and rendering
+usage, so capture buffers stay renderable. Linear YUV buffers (CPU-written video
+frames) pass through unchanged. The shim is native to the host CPU architecture. `bin/run.sh` also
 applies the Wayland, EGL/GBM, and DRM settings; hardware video decoding stays
 disabled.
 
