@@ -1109,7 +1109,8 @@ def test_a_live_srt_camera_uses_the_plain_input_node_not_input_rec():
     """InputRec is for files and replays (seek, loop, its practically unbounded timeout); a live
     SRT source whose receive buffer falls behind during a slow show start needs the plain Input
     node's live_timeout instead, the same recovery NDI sources already get -- restart the group
-    with a fresh connection rather than silently drop ever further behind forever."""
+    with a fresh connection rather than silently drop ever further behind forever. Arrival pacing
+    and early-resync match NDI too (a slow-start stale anchor); backlog flush stays video-only."""
     doc = {"canvas": CONFIG["canvas"],
            "sources": [{**CONFIG["sources"][0], "path": "srt://10.0.0.1:9000?mode=caller"}],
            "scenes": [{"id": "full", "items": [{"source": "cam", "dst": {"x": 0, "y": 0, "w": 1920, "h": 1080}}]}]}
@@ -1121,6 +1122,12 @@ def test_a_live_srt_camera_uses_the_plain_input_node_not_input_rec():
     assert nodes["input_0"]["url"] == "srt://10.0.0.1:9000?mode=caller"
     assert "loop" not in nodes["input_0"]       # InputRec's loop/loop_continuous_ts do not apply here
     assert nodes["demux_0"]["src"] == "input_0_packets"      # live_timeout always adds the demux hop
+    pacing = nodes["realtime_0"]
+    assert pacing["discontinuity_threshold"] == 0.1
+    assert pacing["input_ts_queue"] == "input_0_packets" and pacing["max_buffered"] > 0
+    # A lost SRT peer restarts the source's group the same way a lost NDI sender does.
+    assert app.live_inputs == ("input_0",)
+    assert app.mixer.sources[0][1]["reconnects"] == (1920, 1080)
 
 
 def test_input_routing_rejects_unknown_modes():
