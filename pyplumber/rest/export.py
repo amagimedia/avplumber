@@ -11,9 +11,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pyplumber.mixer.project_runtime import FakeProjectRuntime
-from pyplumber.mixer.projects_rest import projects_router
+from pyplumber.mixer.managed_runtime import FakeManagedRuntime
 from pyplumber.mixer.rest import ClientBridge, mixer_router
+from pyplumber.mixer.show_rest import show_router
 
 from .app import create_app
 from .fake import FakeEngine
@@ -23,11 +23,11 @@ PATH = Path(__file__).resolve().parents[2] / "doc" / "api" / "openapi.json"
 
 def document() -> str:
     engine = FakeEngine()
-    projects = FakeProjectRuntime()
+    managed = FakeManagedRuntime()
     schema = create_app(
         engine,
-        [mixer_router(ClientBridge(engine), starting=projects.starting_reason), projects_router(projects)],
-        starting=projects.starting_reason,
+        [mixer_router(ClientBridge(engine), starting=managed.starting_reason), show_router(managed)],
+        starting=managed.starting_reason,
     ).openapi()
     return json.dumps(schema, indent=2, sort_keys=True) + "\n"
 

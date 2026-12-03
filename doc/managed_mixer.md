@@ -1,15 +1,26 @@
-# Managed mixer (projects REST)
+# Managed mixer (show apply REST)
 
 `python -m pyplumber.mixer.managed` owns a `pyplumber.mixer` child process and
-serves `/api/v1` with **projects** (save / apply / status) plus the usual
-engine and mixer routers. It is the open API path for clients such as
-`avplumber-qt`: no `demos/mixer` recipe machinery, no `avplumber-mixer`.
+serves `/api/v1` with **show** (validate / apply / status) plus the usual
+engine and mixer routers. Apply restarts the child mixer via `ManagedSetupRuntime`.
+Independent of `demos/mixer` and of application packs (`avplumber-mixer`, …).
+
+**Show catalogs are not part of this gateway.** Clients such as `avplumber-qt`
+keep project JSON on disk (local folder) and `POST` the show body to apply.
 
 ## Local / host requirements
 
 - NVIDIA host with a working avplumber + `pyplumber` install (same as the mixer CLI)
 - Janus Streaming if clients need WebRTC preview (`--janus-api`, child gets `--janus-output`)
-- Writable `--media-dir` for `projects/*.json`, `mixer.json`, `active.json`
+- Writable `--media-dir` for the live `mixer.json` / `active.json` workspace
+- Browser pads need dma-browser REST (`--dmabuf-rest`) **and** the shared socket
+  directory mounted at `/tmp/dma-page` (default `--dmabuf-socket-dir`). Without that
+  volume the child opens windows over HTTP then dies waiting for `*.sock`.
+- On start, managed ensures a shared stub clip at `<media-root>/pending/placeholder.mp4`
+  (noise + 1 kHz beep). When `--media-dir` ends with `managed`, `<media-root>` is its parent
+  (e.g. `/media/pending/placeholder.mp4`). Clients may use that path as a default video pad.
+- Every applied show gets `source_thumbnails` AUX banks (`thumbnails1`…): required for
+  the Sources tab WebRTC thumbnails. Ports are reserved next to Program.
 
 ## Run
 
@@ -30,29 +41,22 @@ Without GPU, develop clients against:
 python -m pyplumber.rest --fake --http-port 7682
 ```
 
-## glamus5 smoke (example)
+## API
 
-Replace paths with the checkout on the host. Janus must already listen on
-`8088`/`8188` (avplumber `docker-compose` mixer Janus service is fine; do **not**
-require the news-studio `avplumber-mixer` compose).
+| Operation | Meaning |
+| --- | --- |
+| `GET /show/status` | Apply/restart phase (`idle`…`running`/`error`), optional `show_id` |
+| `POST /show/validate` | Dry-run `config.parse` of a show body |
+| `POST /show/apply` | Restart the mixer with that body (202); poll status |
 
-```sh
-gcloud compute ssh matsal@glamus5 --zone=us-central1-c --project=aiml-dev-496107
+A show body is a mixer show (`canvas`, `sources`, `scenes`, optional `renditions`, …)
+plus optional `id` / `title` labels (stripped before writing `mixer.json`).
 
-cd /path/to/avplumber
-python -m pyplumber.mixer.managed --media-dir ./media --janus-api http://127.0.0.1:8088/janus
+```
+curl -s http://127.0.0.1:7682/api/v1/show/status
+curl -s -X POST http://127.0.0.1:7682/api/v1/show/apply \
+  -H 'Content-Type: application/json' -d @blank.json
 ```
 
-From a laptop (REST + Janus signaling; RTP/ICE still need a real path to the host):
-
-```sh
-ssh -N \
-  -L 7682:127.0.0.1:7682 \
-  -L 8088:127.0.0.1:8088 \
-  -L 8188:127.0.0.1:8188 \
-  matsal@glamus5
-```
-
-Then `PUT` a minimal project (one video file on the host), `POST …/apply`, poll
-`GET /projects/status` until `phase=running`, and open
-`GET /mixer/settings` for Janus mountpoints.
+While `phase` is not `running`, `/engine` and `/mixer` answer **503** `engine_not_ready`;
+`/show` stays up.

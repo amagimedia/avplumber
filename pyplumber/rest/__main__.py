@@ -14,9 +14,9 @@ import os
 import uvicorn
 
 from pyplumber.mixer.gui.bridge import MixerBridge
-from pyplumber.mixer.project_runtime import FakeProjectRuntime
-from pyplumber.mixer.projects_rest import projects_router
+from pyplumber.mixer.managed_runtime import FakeManagedRuntime
 from pyplumber.mixer.rest import ClientBridge, mixer_router
+from pyplumber.mixer.show_rest import show_router
 
 from .app import API_PREFIX, create_app, server_config
 from .fake import FakeEngine
@@ -34,7 +34,7 @@ def main(argv=None) -> None:
     parser.add_argument("--token-env", metavar="VAR",
                         help="require 'Authorization: Bearer <token>', the token read from this environment variable")
     parser.add_argument("--fake", action="store_true",
-                        help="serve an in-memory engine with a mixer and /projects instead of connecting to one: "
+                        help="serve an in-memory engine with a mixer and /show instead of connecting to one: "
                              "for writing clients")
     args = parser.parse_args(argv)
 
@@ -48,12 +48,27 @@ def main(argv=None) -> None:
     starting = None
     if args.fake:
         client = FakeEngine(args.mixer or "mixer")
-        projects = FakeProjectRuntime()
-        # Seed matches FakeEngine scenes so clients can apply then use /mixer on the fake.
-        starting = projects.starting_reason
+        managed = FakeManagedRuntime()
+        # Apply a seed show so /mixer works immediately for client smoke tests.
+        managed.apply_show({
+            "id": "demo",
+            "title": "Demo",
+            "canvas": {"width": 1920, "height": 1080, "fps": 30, "working_format": "nv12"},
+            "sources": [{"id": "cam1", "kind": "video", "path": "/tmp/cam1.mp4"}],
+            "scenes": [{
+                "id": "cam1_full",
+                "items": [{"source": "cam1", "dst": {"x": 0, "y": 0, "w": 1920, "h": 1080}, "fit": "cover"}],
+            }],
+            "renditions": [{
+                "id": "program", "target": "janus", "port": 5004,
+                "codec": "h264_nvenc", "profile": "baseline", "preset": "p7", "bitrate_kbps": 6000,
+            }],
+            "initial_scene": "cam1_full",
+        })
+        starting = managed.starting_reason
         routers = [
             mixer_router(ClientBridge(client, client.mixer), starting=starting),
-            projects_router(projects),
+            show_router(managed),
         ]
     else:
         # A connection of its own for engine reads: a large nodes.json never holds back a take.
