@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <optional>
+#include <poll.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -67,6 +68,10 @@ public:
         }
     }
     ~PacketListener() { unlink(path_.c_str()); }
+    void waitForPeer(int timeout_ms) const {
+        pollfd fd{listener_.get(), POLLIN, 0};
+        poll(&fd, 1, timeout_ms);
+    }
     Fd acceptPeer() const { return Fd(accept4(listener_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)); }
 };
 }

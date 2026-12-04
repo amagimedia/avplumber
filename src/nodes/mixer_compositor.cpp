@@ -6,6 +6,7 @@
 #include "hwaccel/yuva_pool.hpp"
 #include "../decoder_surfaces.hpp"
 #include "../mixer/Playout.hpp"
+#include "../mixer/primitives/MonitorPeerDemand.hpp"
 #include "../mixer/Retirement.hpp"
 #include "../mixer/primitives/MixerState.hpp"
 #include "../mixer/primitives/MonotonicClock.hpp"
@@ -99,6 +100,10 @@ class MixerCompositor : public CudaRectCompositor,
     // Named scene items' fade state (layer_fades.hpp): the whole map, whatever this node draws;
     // under layers_mutex_. Resolved into each layer's opacity at the start of every tick.
     avp::mixer::LayerFades layer_fades_;
+    std::shared_ptr<avp::mixer::MonitorPeerDemand> peer_demand_;
+    int64_t peer_session_ = 0;            // render thread, stamped onto its output
+    bool first_peer_frame_ = true;
+    avp::mixer::SourceMask peer_ended_inputs_;
     std::atomic<uint64_t> output_drops_{0};
     int64_t no_canvas_logged_ns_ = 0;
     // Set by `reset_counters`; the output thread zeroes its counters before its next tick.
@@ -242,7 +247,10 @@ class MixerCompositor : public CudaRectCompositor,
         const int64_t composed = avp::mixer::monotonicNs();
         {
             avp::timeline::Scope put("put downstream");
+            if (peer_demand_ && av_dict_set_int(&frame.raw()->metadata, peer_demand_->frame_key, peer_session_, 0) < 0)
+                throw Error("mixer_compositor: cannot identify the monitor frame");
             if (!this->sink_->put(frame, aux_)) ++output_drops_;
+            else if (peer_demand_) first_peer_frame_ = false;
         }
         compose_ns_ = composed - started;
         put_ns_ = avp::mixer::monotonicNs() - composed;
@@ -253,17 +261,16 @@ class MixerCompositor : public CudaRectCompositor,
     }
 
     void auxInputs(avp::mixer::SourceMask active, avp::mixer::SourceMask preparing = {}) {
+        const bool deliver = !peer_demand_ || peer_session_;
         const auto keep = active | preparing;
         for (size_t i = 0; i < subscriptions_.size(); ++i) {
-            if (!keep.test(i)) {
-                subscriptions_[i]->enable(false);
-                source_edges_[i]->clear();
-            }
+            if (!deliver || !keep.test(i)) subscriptions_[i]->enable(false);
+            if (!keep.test(i)) source_edges_[i]->clear();
             // Promote a warmed input without discarding its eligible frames.
             playout_->setPrewarm(i, keep.test(i));
             playout_->setActive(i, active.test(i));
             playout_->setPrewarm(i, preparing.test(i));
-            if (!stopping_ && keep.test(i)) subscriptions_[i]->enable(true);
+            if (deliver && !stopping_ && keep.test(i)) subscriptions_[i]->enable(true);
         }
         std::lock_guard<std::mutex> lock(masks_mutex_);
         sent_eof_ = false;
@@ -283,6 +290,43 @@ class MixerCompositor : public CudaRectCompositor,
         std::lock_guard<std::mutex> lock(layers_mutex_);
         default_layers_ = avp::mixer::parseLayersArray(value.at("layers"));
         composition_revision_ = value.value("revision", std::string());
+    }
+
+    void drainPeerInput(size_t i) {
+        auto &edge = source_edges_[i];
+        while (auto *frame = edge->peek()) {
+            peer_ended_inputs_.set(i, isEofMarker(*frame));
+            edge->pop();
+        }
+        if (peer_ended_inputs_.test(i)) playout_->endInput(i);
+    }
+
+    void updatePeerSession() {
+        const auto session = peer_demand_->current();
+        if (session == peer_session_) return;
+        // A fast disconnect/reconnect can be observed as a change directly from
+        // one live session to another. In either case discard the old pictures.
+        if (draw_pending_) {
+            draw_.ensureDevice();
+            finishPreviousDraw();
+        }
+        for (size_t i = 0; i < subscriptions_.size(); ++i) {
+            subscriptions_[i]->enable(false);  // acknowledges any publisher already enqueuing
+            playout_->resetInput(i);
+            drainPeerInput(i);
+        }
+        peer_session_ = session;
+        first_peer_frame_ = true;
+        may_hold_frames_.assign(source_edges_.size(), 1);
+        warmup_started_pts_ = wallclock.pts();
+        if (staged_composition_) {
+            applyAuxComposition(*staged_composition_, staged_mask_);
+            staged_composition_.reset();
+            composition_preparing_ = false;
+        } else {
+            const auto [active, prewarm] = inputMasks();
+            auxInputs(active, prewarm);
+        }
     }
 
     /// A scene slot draws `value` from the next tick. `warm`: its inputs were warmed beside
@@ -541,6 +585,7 @@ public:
     }
 
     void process() override {
+        if (peer_demand_) updatePeerSession();
         if (reset_counters_.exchange(false, std::memory_order_acq_rel) && playout_) {
             playout_->resetCounters();
             timing_ = TickTiming(timing_.draw.periodNs());
@@ -575,7 +620,7 @@ public:
                 const auto mask = avp::mixer::parseSourceMask(update->at("active_inputs"));
                 staged_composition_.reset();
                 composition_preparing_ = false;
-                if (!frame_counter_) {
+                if (!frame_counter_ || (peer_demand_ && first_peer_frame_)) {
                     applyAuxComposition(*update, mask);
                     warmup_started_pts_ = wallclock.pts();
                 } else {
@@ -586,6 +631,16 @@ public:
                     auxInputs(applied_active_mask_, mask);
                 }
             }
+        }
+        if (peer_demand_ && !peer_session_) {
+            // Publishers are disabled. Direct or late entries can still carry EOF.
+            for (size_t i = 0; i < source_edges_.size(); ++i) drainPeerInput(i);
+            if (!sent_eof_ && playout_->finished()) {
+                this->sink_->put(createEofMarker<av::VideoFrame>());
+                sent_eof_ = true;
+            }
+            if (!stopping_) this->waitForInput();
+            return;
         }
         const int64_t now = avp::mixer::monotonicNs();
         {
@@ -607,6 +662,7 @@ public:
                     const auto from = input_valid_from_ns_.load(std::memory_order_acquire);
                     playout_->resetInput(i, from ? std::optional<int64_t>(from) : std::nullopt,
                                          preserve_warm_input_.load(std::memory_order_acquire));
+                    if (peer_demand_ && peer_ended_inputs_.test(i)) playout_->endInput(i);
                 }
             }
             applied_generation_ = generation;
@@ -647,6 +703,7 @@ public:
                     emptied = true;
                     break;
                 }
+                if (peer_demand_) peer_ended_inputs_.set(i, isEofMarker(*frame));
                 if (isEofMarker(*frame)) {
                     playout_->endInput(i);
                     source_edges_[i]->pop();
@@ -717,7 +774,7 @@ public:
             sent_eof_ = true;
             return;
         }
-        const bool require_all = (!aux_ || !frame_counter_) &&
+        const bool require_all = (!aux_ || !frame_counter_ || (peer_demand_ && first_peer_frame_)) &&
             (warmup_timeout_ms_ <= 0 || wallclock.pts() - warmup_started_pts_ < warmup_timeout_ms_);
         // What no tick can show any more goes back to its source's pool now, not when the next
         // tick is drawn: a compositor waiting for its last input would otherwise hold a full
@@ -758,7 +815,8 @@ public:
         }
         // Warm inputs advance their bounded reference queues without allocating
         // an output surface or issuing any CUDA composition for an idle slot.
-        if (active.any() && wanted) {
+        const bool peer_ready = !peer_demand_ || (peer_demand_->current() == peer_session_ && (!first_peer_frame_ || metadata));
+        if (active.any() && wanted && peer_ready) {
             // A full aux output costs this tick's frame only: the playout still advances, so the
             // next tick the encoder has room for draws current pictures.
             if (aux_ && output_edge_->occupied() >= int(output_edge_->capacity()))
@@ -975,6 +1033,11 @@ std::shared_ptr<MixerCompositor> MixerCompositor::create(NodeCreationInfo &nci) 
     node->reuse_unchanged_ = params.value("reuse_unchanged", true);
     for (const std::string &name : jsonToStringList(params.value("consumers", Parameters::array())))
         node->consumers_.push_back(InstanceSharedObjects<avp::mixer::FrameSubscription>::get(nci.instance, name));
+    if (params.contains("peer_demand")) {
+        if (!aux) throw Error("mixer_compositor: peer_demand needs aux_mode");
+        node->peer_demand_ = InstanceSharedObjects<avp::mixer::MonitorPeerDemand>::get(
+            nci.instance, params.at("peer_demand").get<std::string>());
+    }
     node->connect(nci);
     node->instance_ = &nci.instance;
     node->aux_ = aux;
@@ -986,7 +1049,17 @@ std::shared_ptr<MixerCompositor> MixerCompositor::create(NodeCreationInfo &nci) 
     if (params.contains("latency_ms")) latency_ms = params.at("latency_ms").get<double>();
     node->input_poll_ms_ = params.value("input_poll_ms", 0);
     if (node->input_poll_ms_ < 0) throw Error("mixer_compositor: input_poll_ms must not be negative");
-    node->control_wait_ = std::make_unique<MultiEventWait>(std::vector<Event *>{&node->stop_event_});
+    std::vector<Event *> controls{&node->stop_event_};
+    if (node->peer_demand_) {
+        controls.push_back(&node->peer_demand_->changed);
+        // Keep the edge event indexes used by noteSignalled(). Peer and graph
+        // controls also wake an AUX waiting indefinitely for its first input.
+        std::vector<Event *> events;
+        for (auto &edge : node->source_edges_) events.push_back(&edge->producedEvent());
+        events.insert(events.end(), controls.begin(), controls.end());
+        node->event_wait_ = std::make_unique<MultiEventWait>(events);
+    }
+    node->control_wait_ = std::make_unique<MultiEventWait>(controls);
     node->playout_ = std::make_unique<avp::mixer::Playout<av::VideoFrame>>(
         config.inputs, avp::mixer::TickGrid(node->frame_rate_), latency_ms, avp::mixer::TimestampMode::Presentation);
     // Sources restart and change while the show runs: their last frames must not cost a tick.
