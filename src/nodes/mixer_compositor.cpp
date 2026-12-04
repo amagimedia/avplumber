@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <iomanip>
 #include <memory>
 #include <mutex>
@@ -319,19 +320,32 @@ public:
     explicit MixerCompositor(const Config &config) : CudaRectCompositor("mixer_compositor", config) {}
 
     ~MixerCompositor() override {
-        MixerCompositor::flush();
+        try {
+            MixerCompositor::flush();
+        } catch (const std::exception &e) {
+            logstream << type_ << ": flushing during destruction: " << e.what();
+        } catch (...) {
+            logstream << type_ << ": unknown error flushing during destruction";
+        }
     }
 
     void flush() override {
-        if (!aux_) return;
+        if (!aux_ || !playout_) return;
         for (auto &subscription : subscriptions_) subscription->close();
-        draw_.ensureDevice();
-        AVP_CHECK_CU(cuStreamSynchronize(draw_.stream()));
-        finishPreviousDraw();
+        std::exception_ptr failure;
+        try {
+            draw_.ensureDevice();
+            draw_.synchronize(draw_.stream());
+            finishPreviousDraw();
+        } catch (...) {
+            // The base still owns the frames of the queued draw through destruction.
+            failure = std::current_exception();
+        }
         flat_last_ = av::VideoFrame();
         flat_sources_.clear();
         for (auto &edge : source_edges_) edge->clear();
         playout_.reset();
+        if (failure) std::rethrow_exception(failure);
     }
 
     void drawOps(CUstream stream, const std::vector<DrawOp> &ops, av::VideoFrame &outf, const AVFrame *color_src,
