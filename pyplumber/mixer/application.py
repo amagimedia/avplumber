@@ -475,7 +475,10 @@ class MixerApplication:
         log.info("Generic mixer preheat complete: compositors and transition ready in %.1f s",
                  time.monotonic() - started)
         if self.after_start is not None:
-            self.after_start(self)
+            try:   # the show is on air: a failed follow-up step is reported, never a failed start
+                self.after_start(self)
+            except Exception:
+                log.exception("after_start failed; the show stays on air")
 
     def _start_held_sources(self, held: tuple[str, ...]) -> None:
         """Starts the decoded sources together, now that everything reading them runs, and waits for
