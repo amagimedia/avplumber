@@ -7,6 +7,7 @@
 #include "../../hwaccel/CudaEglImagePool.hpp"
 #include "UnixPacketSocket.hpp"
 #include "../../mixer/primitives/frame_subscription.hpp"
+#include "../../mixer/primitives/MonitorPeerDemand.hpp"
 #include "../../../deps/dma-browser/addons/fdpass/texinfo.h"
 #include "../../../deps/dma-browser/addons/fdpass/dmabuf_ack.h"
 #include <libdrm/drm_fourcc.h>
@@ -19,6 +20,9 @@ class IpcDmabufSink: public NodeSingleInput<av::VideoFrame>, public ReportsFinis
     Fd peer_;
     unsigned slots_;
     std::shared_ptr<avp::mixer::FrameSubscription> subscription_;
+    std::shared_ptr<avp::mixer::MonitorPeerDemand> peer_demand_;
+    int64_t peer_session_ = 0;
+    std::string session_text_;
     std::shared_ptr<CudaEglImagePool> pool_;
     std::unique_ptr<CudaEglFrameRenderer> renderer_;
     std::unordered_map<uint64_t, EglImageFrame> held_;
@@ -28,6 +32,7 @@ class IpcDmabufSink: public NodeSingleInput<av::VideoFrame>, public ReportsFinis
     std::chrono::steady_clock::time_point retry_{};
 
     void disconnect() {
+        if (peer_demand_) peer_demand_->disconnect(std::exchange(peer_session_, 0));
         if (subscription_) subscription_->enable(false);
         peer_ = Fd();
         held_.clear();
@@ -92,7 +97,10 @@ public:
         query_ = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEQUERYMESAPROC>(eglGetProcAddress("eglExportDMABUFImageQueryMESA"));
         export_ = reinterpret_cast<PFNEGLEXPORTDMABUFIMAGEMESAPROC>(eglGetProcAddress("eglExportDMABUFImageMESA"));
     }
-    ~IpcDmabufSink() override { if (subscription_) subscription_->close(); }
+    ~IpcDmabufSink() override {
+        if (peer_demand_) peer_demand_->disconnect(peer_session_);
+        if (subscription_) subscription_->close();
+    }
     void process() override {
         if (peer_) readReleases();
         if (!peer_ && std::chrono::steady_clock::now() >= retry_) peer_ = listener_.acceptPeer();
@@ -100,11 +108,25 @@ public:
             if (subscription_) subscription_->enable(true);
             pool_ = std::make_shared<CudaEglImagePool>();
             renderer_ = std::make_unique<CudaEglFrameRenderer>(pool_, slots_, slots_, 0, CudaEglFrameRenderer::Sync::PrivateStream);
+            if (peer_demand_) {
+                peer_session_ = peer_demand_->connect();
+                session_text_ = std::to_string(peer_session_);
+            }
         }
         av::VideoFrame frame;
-        if (!source_->tryGet(frame, peer_ ? 10 : 100)) return;
+        // A parked atlas supplies no frame to wake this sink. Let the socket
+        // wake it immediately on connect, with bounded waits for stop and EOF.
+        const bool waiting_for_peer = peer_demand_ && !peer_ && std::chrono::steady_clock::now() >= retry_;
+        if (!source_->tryGet(frame, waiting_for_peer ? 0 : (peer_ ? 10 : 100))) {
+            if (waiting_for_peer) listener_.waitForPeer(100);
+            return;
+        }
         if (isEofMarker(frame)) { finished_ = true; return; }
         if (!peer_ || !frame || !frame.isComplete() || held_.size() >= slots_) return;
+        if (peer_demand_) {
+            const auto *tag = av_dict_get(frame.raw()->metadata, peer_demand_->frame_key, nullptr, 0);
+            if (!tag || session_text_ != tag->value) return;
+        }
         if (pool_->size() && !pool_->initializedFor(frame.width(), frame.height())) { disconnect(); return; }
         EglImageFrame image;
         if (frame.raw()->format != AV_PIX_FMT_CUDA || !frame.raw()->hw_frames_ctx) return;
@@ -126,6 +148,9 @@ public:
         if (mode < 0 || mode > 0777) throw Error("ipc_dmabuf_sink: invalid socket_mode");
         auto sink = std::make_shared<IpcDmabufSink>(make_unique<EdgeSource<av::VideoFrame>>(
             nci.edges.find<av::VideoFrame>(nci.params["src"])), nci.params.at("socket").get<std::string>(), slots, mode);
+        if (nci.params.contains("peer_demand"))
+            sink->peer_demand_ = InstanceSharedObjects<avp::mixer::MonitorPeerDemand>::get(
+                nci.instance, nci.params.at("peer_demand").get<std::string>());
         if (nci.params.contains("subscription")) {
             sink->subscription_ = InstanceSharedObjects<avp::mixer::FrameSubscription>::get(
                 nci.instance, nci.params.at("subscription").get<std::string>());

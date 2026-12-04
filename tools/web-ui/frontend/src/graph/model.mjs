@@ -33,6 +33,9 @@ const DROP_WARN_SHARE = 0.005;       // the instance's drop tile turns orange fr
 
 const refs = v => typeof v === 'string' ? [v] : Array.isArray(v) ? v.filter(x => typeof x === 'string') : [];
 const groupOf = n => String(n.params?.group || 'ungrouped');
+const INFERENCE_TYPES = new Set(['yolo_infer', 'yolo_pose', 'tracknet_ball_v2', 'cuda_infer_micro_label',
+  'scrfd_infer', 'face_landmarks', 'face_expression', 'facenet', 'talknet']);
+const isInference = n => INFERENCE_TYPES.has(n.type) || n.params?.viewport_smoother === 'cinecnn';
 const familyKey = g => g.replace(/\d+$/, '#');
 const familyIndex = g => { const m = /\d+$/.exec(g); return m ? +m[0] : -1; };
 const tokenOf = g => g.split('_')[0];
@@ -45,6 +48,9 @@ function wiring(nodes) {
   for (const n of nodes) {
     const p = n.params || {}, dst = new Set(refs(p.dst));
     for (const q of refs(p.src)) cons.set(q, n.name);
+    if (n.type === 'talknet') for (const q of refs(p.audio_src)) cons.set(q, n.name);
+    if (n.type === 'cuda_transform' && Array.isArray(p.outputs))
+      for (const output of p.outputs) for (const q of refs(output?.dst)) dst.add(q);
     if (p.routing && typeof p.routing === 'object') for (const v of Object.values(p.routing)) for (const q of refs(v)) dst.add(q);
     for (const q of dst) prod.set(q, n.name);
   }
@@ -104,7 +110,7 @@ export function buildGraphModel({nodes = [], queues = []} = {}, previous = null)
   for (const n of nodes) {
     const g = groupOf(n), p = {...n.params};
     delete p.name; delete p.type;
-    meta.set(n.name, {n: n.name, t: n.type, g, w: n.working !== false, p, x: 0, y: 0});
+    meta.set(n.name, {n: n.name, t: n.type, g, ml: isInference(n), w: n.working !== false, p, x: 0, y: 0});
     group.set(n.name, g); push(groupNodes, g, n.name);
   }
 
@@ -205,8 +211,9 @@ export function buildGraphModel({nodes = [], queues = []} = {}, previous = null)
     const stripped = g.id.startsWith(z.tag + '_') ? g.id.slice(z.tag.length + 1) : g.id;
     g.name = GROUP_HINTS[g.id]?.name || (member ? (g.d === 'inputs' ? String(idx) : `${z.tag.toUpperCase()} ${idx}`) : stripped);
     g.member = member;
+    g.mlCount = g.nodes.filter(n => meta.get(n).ml).length;
     g.zone = g.d === 'core' && g.nodes.some(n => ['output', 'cuda_ipc_sink'].includes(meta.get(n).t)) ? 'out' : z.zone;
-    for (const n of g.nodes) { const m = meta.get(n); m.d = g.d; m.zone = g.zone; }
+    for (const n of g.nodes) { const m = meta.get(n); m.d = g.d; m.zone = m.ml ? 'ml' : g.zone; }
   }
 
   // Overview tiles: each area is a grid of square tiles, one per group.
@@ -268,7 +275,8 @@ export function buildGraphModel({nodes = [], queues = []} = {}, previous = null)
   }
 
   const model = {meta, groups, areas, areaById, queues: Q, edges, inQ, outQ, routes, links: [...links.values()],
-    areaLinks: [...areaLinks.values()], onAir, drawing, nodeCount: meta.size, version: 0, sample: null, addQueue};
+    areaLinks: [...areaLinks.values()], onAir, drawing, nodeCount: meta.size,
+    mlCount: nodes.filter(isInference).length, version: 0, sample: null, addQueue};
   // Carry the previous graph's counters over, so the first sample after a nodes.json refresh still has drop deltas.
   if (previous) for (const q of Q.values()) {
     const p = previous.queues.get(q.n);

@@ -1515,14 +1515,15 @@ def test_janus_keyframe_limit_is_configurable(minimum):
 @pytest.mark.parametrize("declared", [False, True])
 def test_janus_chain_has_no_node_that_only_passes_data(declared):
     """The encoder feeds the RTP muxer (NVENC repeats its parameter sets in-band), and a source that
-    declares its own format needs no assume_video_format node."""
+    declares its own format needs no assume_video_format node. A local Janus (the default host)
+    gets its pictures paced by the frame clock in between."""
     from pyplumber.mixer.janus import JanusVideoConfig, build_janus_output
     avp = FakeAvp()
     build_janus_output(avp, fake_api(), "program", JanusVideoConfig(), fps=30, width=1920, height=1080,
                        source_declares_format=declared)
     nodes = {n.parameters["name"]: n.parameters for n in avp.nodes}
     assert list(nodes) == ["janus_fps", "janus_force_keyframe", *([] if declared else ["janus_format"]),
-                           "janus_encoder", "janus_mux", "janus_rtp_output"]
+                           "janus_encoder", "janus_paced_video", "janus_mux", "janus_rtp_output"]
     chain = [nodes[name] for name in nodes]
     assert chain[0]["src"] == "program" and chain[-2]["src"] == [chain[-3]["dst"]]
     assert all(below["src"] == above["dst"] for above, below in zip(chain[:-3], chain[1:-2]))
@@ -1573,7 +1574,7 @@ def test_janus_rejects_invalid_keyframe_limit(minimum):
 
 
 @pytest.mark.parametrize("bitrate,pacing", [(3000, "9000000"), (8000, "24000000")])
-@pytest.mark.parametrize("host,burst", [("127.0.0.1", "230400"), ("127.0.0.2", "230400"),
+@pytest.mark.parametrize("host,burst", [("127.0.0.1", None), ("127.0.0.2", None), ("::1", None),
                                       ("192.0.2.1", "38400"), ("janus.example", "38400")])
 def test_janus_paces_rtp_without_reducing_encoding_quality(bitrate, pacing, host, burst):
     from urllib.parse import parse_qs, urlsplit
@@ -1588,9 +1589,15 @@ def test_janus_paces_rtp_without_reducing_encoding_quality(bitrate, pacing, host
     assert output["options"]["rtpflags"] == "skip_rtcp"
     assert url.port == 5004
     query = parse_qs(url.query)
-    assert query["bitrate"] == [pacing]
     assert query["pkt_size"] == ["1200"]
-    assert query["burst_bits"] == [burst]
+    if burst is None:   # local: the frame clock paces, UDP sends each picture at once
+        assert "bitrate" not in query and "burst_bits" not in query
+        assert nodes["janus_paced_video"]["src"] == "janus_encoded"
+        assert nodes["janus_mux"]["src"] == ["janus_paced_video"]
+    else:
+        assert query["bitrate"] == [pacing]
+        assert query["burst_bits"] == [burst]
+        assert "janus_paced_video" not in nodes
     assert nodes["janus_encoder"]["options"]["b"] == f"{bitrate}k"
     assert nodes["janus_encoder"]["options"]["bufsize"] == f"{bitrate}k"
 

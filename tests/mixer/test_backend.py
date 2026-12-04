@@ -174,7 +174,11 @@ def test_pacing_loops_and_single_threaded_gpu_graphs(native_boundary, tmp_path, 
     other_pacing = [name for name, p in graph.items()
                     if p["type"] in ("realtime", "force_fps", "smooth_timestamps") and name not in source_pacing]
     assert {"janus_fps", "aux_mv_fps", "mixer_wipe_rt"} <= set(other_pacing)
-    assert not [name for name in other_pacing if "event_loop" in graph[name]]
+    # Local Janus outputs send each picture whole on one loop of their own, never a source's.
+    paced = {name for name in other_pacing if name.endswith("_paced_video")}
+    assert paced == {"janus_paced_video", "aux_mv_paced_video"}
+    assert {graph[name]["event_loop"] for name in paced} == {"janus_video_pacing"}
+    assert not [name for name in other_pacing if name not in paced and "event_loop" in graph[name]]
 
     filters = {name: p for name, p in graph.items() if p["type"] == "filter_video"}
     single = {name for name, p in filters.items() if p.get("threads") == 1}

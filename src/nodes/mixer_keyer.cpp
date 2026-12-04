@@ -1,4 +1,5 @@
 #include "hwaccel/cuda_rect_compositor.hpp"
+#include "hwaccel/cuda_keyer_clear.hpp"
 #include "../mixer/primitives/held_picture.hpp"
 #include "../mixer/primitives/key_fade.hpp"
 #include "../mixer/primitives/key_slots.hpp"
@@ -173,15 +174,12 @@ class MixerKeyer : public CudaRectCompositor, public IReturnsObjects {
         av::VideoFrame black = avp::mixer::canvasFrame(frames.get(), "mixer_keyer");
         auto *device = (AVHWDeviceContext *)hw.deviceContext()->data;
         CUcontext ctx = ((AVCUDADeviceContext *)device->hwctx)->cuda_ctx;
-        bool ok = !AVP_CHECK_CU(cuCtxPushCurrent(ctx));
-        if (ok) {
-            // BGRA bytes 0, 0, 0, 255: opaque black.
-            ok = !AVP_CHECK_CU(cuMemsetD2D32((CUdeviceptr)(uintptr_t)black.raw()->data[0], black.raw()->linesize[0],
-                                             0xFF000000u, 16, 16)) && !AVP_CHECK_CU(cuCtxSynchronize());
-            CUcontext popped;
-            cuCtxPopCurrent(&popped);
-        }
-        if (!ok) throw Error("mixer_keyer: cannot clear the fade-to-black frame");
+        // Not cuMemsetD2D32 + cuCtxSynchronize: a context-wide fence invalidates the TensorRT graph
+        // captures other node groups run in this context. One private stream, waited for alone.
+        if (!cuMemsetD2D32Async) throw Error("mixer_keyer: CUDA driver lacks cuMemsetD2D32Async");
+        if (!avp::mixer::clearKeyerBlackFrame(ctx, (CUdeviceptr)(uintptr_t)black.raw()->data[0],
+                                              black.raw()->linesize[0]))
+            throw Error("mixer_keyer: cannot clear the fade-to-black frame");
         return black;
     }
 
