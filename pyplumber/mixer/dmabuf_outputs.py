@@ -2,7 +2,8 @@
 from pathlib import Path
 
 
-def tap_monitor(avp, api, backend, directory, feed, source, color, storage, group, hwaccel, *, through=True):
+def tap_monitor(avp, api, backend, directory, feed, source, color, storage, group, hwaccel, *,
+                through=True, peer_demand=None):
     """*source* shown on the local monitor *feed*. Returns the edge that carries it on to the output's
     encoder, or None with *through* off: the monitor is then the only reader of *source*."""
     name = "monitor_" + feed
@@ -24,6 +25,7 @@ def tap_monitor(avp, api, backend, directory, feed, source, color, storage, grou
     directory = Path(directory)
     mode = 0o600 if directory.stat().st_mode & 0o077 else 0o666
     avp.addNode(api.IpcDmabufSink({"name": name, "src": pixels, **({"subscription": tap} if through else {}),
+                                   **({"peer_demand": peer_demand} if peer_demand else {}),
                                    "socket_mode": mode,
                                    "socket": str(directory / (feed + ".sock")), "group": group}))
     return primary

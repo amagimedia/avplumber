@@ -40,7 +40,8 @@ def test_local_monitor_taps_program_before_encoding(tmp_path):
     assert sink["type"] == "ipc_dmabuf_sink"
 
 
-def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boundary, tmp_path):
+@pytest.mark.parametrize("layout", ["source_pages", "source_thumbnails"])
+def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boundary, tmp_path, layout):
     """The desktop app's AUX monitor is the bus's only reader; without the option or a monitor directory it is encoded."""
     class Engine(NativeEngine):
         def addNode(self, node, **kwargs):
@@ -50,8 +51,10 @@ def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boun
             pass
 
     cfg = show()
-    cfg = replace(cfg, aux_buses=config.parse_aux_buses([{
-        "id": "mv", "renditions": [{"id": "monitor", "port": 5012}]}], cfg))
+    bus = {"id": "mv", "layout": {"preset": layout}, "renditions": [{"id": "monitor", "port": 5012}]}
+    if layout == "source_thumbnails":
+        bus["renditions"][0].update(width=1024, height=576, fps=15, profile="baseline")
+    cfg = replace(cfg, aux_buses=config.parse_aux_buses([bus], cfg))
     def build(**options):
         api = fake_api()
         api.AVPlumber, api.MixerGraphBuilder = Engine, native_boundary[1]
@@ -64,10 +67,19 @@ def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boun
     assert sink["src"] == bus.output_edge and "subscription" not in sink and "monitor_aux_mv_tap" not in local
     assert not [name for name in local if name.startswith("aux_mv") and "enc" in name]
     assert "monitor_program_tap" in local and any(n.get("type") == "enc_video" for n in local.values())   # the program is encoded
+    comp = local[bus.node_name]
+    if layout == "source_thumbnails":
+        assert sink["peer_demand"] == comp["peer_demand"] == bus.node_name
+        assert comp["gpu_handoff"] is False
+    else:
+        assert "peer_demand" not in sink and "peer_demand" not in comp and "gpu_handoff" not in comp
     app, encoded = build(dmabuf_monitor_dir=str(tmp_path))
     assert not next(iter(app.aux_buses)).local and "monitor_aux_mv_tap" in encoded
+    assert "peer_demand" not in encoded["monitor_aux_mv"]
+    assert "peer_demand" not in encoded[bus.node_name] and "gpu_handoff" not in encoded[bus.node_name]
     assert set(local) < set(encoded)
     _, plain = build(local_aux_previews=True)
+    assert "peer_demand" not in plain[bus.node_name] and "gpu_handoff" not in plain[bus.node_name]
     assert set(plain) == {name for name in encoded if not name.startswith("monitor_")}
 
 
