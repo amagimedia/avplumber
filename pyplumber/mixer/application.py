@@ -259,9 +259,10 @@ class MixerApplication:
     # Browser pages still start first: the warm-up paints with them. A routed show has no fixed
     # compositor input to release meanwhile, so it starts every source first as before.
     start_sources_last: bool = True
-    # Called once the show is on air and control requests are served (after setReady), e.g. to fix a
-    # realtime team's offset now that it was found with nothing else starting.
-    after_start: Callable[["MixerApplication"], None] | None = None
+    # Called once every source gave a frame, before the stability window, e.g. to fix a realtime
+    # team's offset found with nothing else starting. Control requests are not served yet: use
+    # avp.node(...).getObject and executeCommandsFromString.
+    after_sources: Callable[["MixerApplication"], None] | None = None
 
     def control(self) -> MixerControl:
         """The mixer's commands (MixerControl) from this process. The engine runs a command given to it
@@ -468,17 +469,17 @@ class MixerApplication:
             self._purge_idle_imports(wait=True, idle_ms=0)
         if held:
             self._start_held_sources(held)
+        if self.after_sources is not None:
+            try:   # a failed follow-up step is reported, never a failed start
+                self.after_sources(self)
+            except Exception:
+                log.exception("after_sources failed; the show starts without it")
         self._go_on_air()
         # Warm-up counters are retained separately from the on-air measurement baseline.
         self.avp.registerControlCommand("mixer.startup", lambda _arg: json.dumps(self.startup) + "\n", True, True)
         self.avp.setReady()
         log.info("Generic mixer preheat complete: compositors and transition ready in %.1f s",
                  time.monotonic() - started)
-        if self.after_start is not None:
-            try:   # the show is on air: a failed follow-up step is reported, never a failed start
-                self.after_start(self)
-            except Exception:
-                log.exception("after_start failed; the show stays on air")
 
     def _start_held_sources(self, held: tuple[str, ...]) -> None:
         """Starts the decoded sources together, now that everything reading them runs, and waits for
