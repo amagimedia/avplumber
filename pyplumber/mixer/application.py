@@ -498,11 +498,17 @@ class MixerApplication:
             # Encoder initialization stalls the shared CUDA context. Let each bus
             # drain its first frames before opening the next one's surface pool.
             self._purge_idle_imports(wait=True, idle_ms=0)
-            # A bus on its local monitor only has no encoder: its compositor's first frame says it runs.
-            self.aux_buses.start(lambda bus: self._wait_for_edges((bus.output_edge,), "auxiliary output")
-                                 if getattr(bus, "local", False) else self._wait_for_edges(
-                (f"{bus.prefix}_encoded",), "auxiliary output", "packet"))
+            self.aux_buses.start(self._wait_for_aux_output)
         self._check_startup()
+
+    def _wait_for_aux_output(self, bus):
+        if bus.on_demand:
+            # The listening socket is ready before the first viewer connects.
+            self._wait_for_node("monitor_" + bus.prefix)
+        elif bus.local:
+            self._wait_for_edges((bus.output_edge,), "auxiliary output")
+        else:
+            self._wait_for_edges((f"{bus.prefix}_encoded",), "auxiliary output", "packet")
 
     def _go_on_air(self) -> None:
         """Release the show once it has been stable.
@@ -531,8 +537,9 @@ class MixerApplication:
                 break
             self._wait_until_settled(compositors, SETTLE_WINDOW_SEC, SETTLE_TIMEOUT_SEC)
         # The PVW slot is built with no active input and does not tick until a scene is loaded
-        # into it: one program slot drawing is the program drawing. Every bus must draw.
-        ticking = [tuple(program), *((bus,) for bus in buses)]
+        # into it: one program slot drawing is the program drawing. An unwatched atlas may stay idle.
+        on_demand = {bus.node_name for bus in self.aux_buses or () if bus.on_demand}
+        ticking = [tuple(program), *((bus,) for bus in buses if bus not in on_demand)]
         managed_browser = bool(self.browser_windows and "AVP_MIXER_STARTUP_FD" in os.environ)
         report = self._wait_until_settled(compositors, self.start_stable_sec, self.start_stable_timeout_sec,
                                           ticking, strict=managed_browser)

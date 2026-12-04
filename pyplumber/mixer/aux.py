@@ -68,6 +68,10 @@ class AuxBus:
         for pad, edge in zip(cfg.pad_names(), self.edges):
             mixer.add_aux_destination(pad, edge)
 
+    @property
+    def on_demand(self):
+        return self.local and thumbnail.is_thumbnail({"layout": self.layout})
+
     def inputs(self):
         return [*self.edges, self.pgm_edge] if self.pgm_edge else self.edges
 
@@ -115,7 +119,7 @@ class AuxBus:
         monitor_dir = getattr(options, "dmabuf_monitor_dir", "")
         self.local = bool(monitor_dir and getattr(options, "local_aux_previews", False) and r.target == "janus")
         # A local-only atlas has exactly one consumer. A bus feeding an encoder must keep drawing.
-        peer_demand = self.node_name if self.local and thumbnail.is_thumbnail({"layout": self.layout}) else None
+        peer_demand = self.node_name if self.on_demand else None
         inputs = self.inputs()
         # The compositor already stamps the canvas colour contract. SDR in the output's storage
         # (NV12; P210 for v210 to MXL) can go straight to the encoder chain without a

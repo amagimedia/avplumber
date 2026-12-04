@@ -285,7 +285,7 @@ def test_ready_waits_for_aux_encoder_and_keeps_startup_error_handler(native_boun
     app = application(native_boundary)
     class Aux:
         def __iter__(self):
-            return iter([SimpleNamespace(prefix="aux_test", listener=True)])   # a held Janus bus
+            return iter([SimpleNamespace(prefix="aux_test", listener=True, local=False, on_demand=False)])   # a held Janus bus
 
         def start(self, ready):
             app.avp.events.append("start aux_test")
@@ -313,6 +313,27 @@ def test_ready_waits_for_aux_encoder_and_keeps_startup_error_handler(native_boun
         assert events.index("inspect aux_test_encoded") < events.index("node.object.set aux_test_comp reset_counters true") \
             < events.index("node.object.set aux_test_rtp_output hold false") < events.index("READY")
     assert app.avp.on_exception == original
+
+
+def test_unwatched_atlas_allows_program_to_go_on_air(native_boundary, monkeypatch):
+    app = application(native_boundary)
+    bus = SimpleNamespace(prefix="aux_atlas", node_name="aux_atlas_comp", local=True, on_demand=True, listener=None)
+    class Buses(list):
+        def start(self, ready):
+            app.avp.group(bus.prefix).startNodes()
+            ready(bus)
+    app.aux_buses = Buses([bus])
+    for name in (bus.node_name, "monitor_aux_atlas"):
+        app.avp.nodes[name] = {"group": bus.prefix}
+
+    def settle(compositors, window, timeout, ticking=(), **kwargs):
+        assert bus.node_name in compositors
+        assert ticking == [("mixer_comp_a", "mixer_comp_b")]
+        return {"settled": True, "waited_sec": 0., "reason": "", "counters": {}}
+    monkeypatch.setattr(app, "_wait_until_settled", settle)
+    app.start()
+    assert app.avp.ready
+    assert "node.object.set aux_atlas_rtp_output hold false" not in app.avp.events
 
 
 def test_cut_measurements_are_opt_in_and_enabled_after_encoder_start(native_boundary):
