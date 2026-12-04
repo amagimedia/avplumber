@@ -101,6 +101,7 @@ tcuMemsetD32                          *cuMemsetD32;
 tcuMemsetD2D8                         *cuMemsetD2D8;
 tcuMemsetD2D16                        *cuMemsetD2D16;
 tcuMemsetD2D32                        *cuMemsetD2D32;
+tcuMemsetD2D32Async                   *cuMemsetD2D32Async;
 tcuFuncSetBlockShape                  *cuFuncSetBlockShape;
 tcuFuncSetSharedSize                  *cuFuncSetSharedSize;
 tcuFuncGetAttribute                   *cuFuncGetAttribute;
@@ -447,6 +448,7 @@ CUresult CUDAAPI cuInit_drvapi(unsigned int Flags, int cudaVersion)
     GET_PROC(cuEventDestroy);
     GET_PROC(cuEventElapsedTime);
     GET_PROC(cuStreamCreate);
+    GET_PROC_OPTIONAL(cuMemsetD2D32Async);
     GET_PROC(cuStreamWaitEvent);
     GET_PROC(cuStreamAddCallback);
     GET_PROC(cuStreamQuery);
