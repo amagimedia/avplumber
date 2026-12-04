@@ -555,7 +555,14 @@ class MixerApplication:
             # Encoder initialization stalls the shared CUDA context. Let each bus
             # drain its first frames before opening the next one's surface pool.
             self._purge_idle_imports(wait=True, idle_ms=0)
-            self.aux_buses.start(self._wait_for_aux_output)
+            def ready(bus):
+                if held:   # a bus's compositor exists only once it started: no tick of it waits for them
+                    self._wait_for_node(bus.node_name)
+                    index = self.input_edges.index
+                    self.avp.executeCommandsFromString("\n".join(release_input_commands(
+                        (bus.node_name,), [index(edge) for edge in held])))
+                self._wait_for_aux_output(bus)
+            self.aux_buses.start(ready)
         self._check_startup()
 
     def _wait_for_aux_output(self, bus):
