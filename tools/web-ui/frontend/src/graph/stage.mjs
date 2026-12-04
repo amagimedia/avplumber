@@ -19,7 +19,7 @@ const rgba = (h, a) => {
   const n = parseInt(h.slice(0, 6), 16);
   return `rgba(${n >> 16 & 255},${n >> 8 & 255},${n & 255},${a})`;
 };
-const ZONES = ['src', 'gpu', 'ctl', 'out'];
+const ZONES = ['src', 'gpu', 'ctl', 'out', 'ml'];
 function readColors(el) {
   const s = getComputedStyle(el), v = k => s.getPropertyValue(k).trim();
   const C = {ink: v('--text'), muted: v('--muted'), paper: v('--bg'), card: v('--panel'), line: v('--edge'), teal: v('--pvw'),
@@ -120,6 +120,8 @@ export function createGraphStage(els, {onSelect, onLevel}) {
       const r = tileRadius(l.w, l.h), k = st.level === 0 && g.d === 'inputs' ? g.src || '' : null;
       batch(lb, k, fill).roundRect(l.x, l.y, l.w, l.h, r);
       if (edge) batch(eb, k, edge).roundRect(l.x, l.y, l.w, l.h, r);
+      if (st.level === 0 && g.mlCount && !dim)
+        batch(bb, k, C.zs.ml).rect(l.x + l.w * 0.18, l.y + l.h * 0.87, l.w * 0.35, l.h * 0.08);
       if (st.level === 0 && g.src && !dim) batch(bb, k, C.src[g.src]).roundRect(l.x, l.y, l.w, l.h * BAND, [r, r, 0, 0]);  // graph y points up: y is the bottom edge
     }
     // Overview: a dot on every tile that some compositor draws right now.
@@ -175,10 +177,10 @@ export function createGraphStage(els, {onSelect, onLevel}) {
   const initCard = e => e.addEventListener('click', ev => { ev.stopPropagation(); select({kind: 'node', id: e.dataset.id}); });
   const centerAt = (el, p) => { el.hidden = false; el.style.transform = `translate(calc(${p.x}px - 50%), calc(${p.y}px - 50%))`; };
   const kindHTML = k => `<span class="${kindClass(k)}">${esc(k)}</span>`;
-  const groupHTML = g => esc(g.id) + (g.src ? ` · ${kindHTML(g.src)}` : '');
+  const groupHTML = g => esc(g.id) + (g.src ? ` · ${kindHTML(g.src)}` : '') + (g.mlCount ? ` · ML ×${g.mlCount}` : '');
   const cardHTML = (m, detail) => {
     const ins = nodeInputs(model, m.n).filter(q => q.st !== 'idle'), q = ins[0], src = model.groups.get(m.g).src;
-    const tag = src ? kindHTML(src) : esc(m.zone === 'out' ? 'output' : model.areaById.get(m.d).tag);
+    const tag = m.ml ? 'ML inference' : src ? kindHTML(src) : esc(m.zone === 'out' ? 'output' : model.areaById.get(m.d).tag);
     const name = detail || !m.n.startsWith(m.g + '_') ? m.n : m.n.slice(m.g.length + 1);
     return `<span class="gv-tag">${tag} · ${esc(m.g)}</span><span class="gv-name">${esc(name)}</span>`
       + `<span class="gv-sub">${esc(nodeTypeLabel(m.t))}${q ? ` · ${q.pps.toFixed(0)} pps` : ''}${m.w ? '' : ' · OFF'}</span>`

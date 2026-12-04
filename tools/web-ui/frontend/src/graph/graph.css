@@ -45,6 +45,7 @@
 .gv-card.faded { opacity: .25; }
 .gv-card.k-src { background: var(--c-src-f); border-color: var(--c-src-s); } .gv-card.k-src .gv-tag { color: var(--c-src-i); }
 .gv-card.k-gpu { background: var(--c-gpu-f); border-color: var(--c-gpu-s); } .gv-card.k-gpu .gv-tag { color: var(--c-gpu-i); }
+.gv-card.k-ml { background: var(--c-ml-f); border-color: var(--c-ml-s); } .gv-card.k-ml .gv-tag { color: var(--c-ml-i); }
 .gv-card.k-ctl { background: var(--c-ctl-f); border-color: var(--c-ctl-s); } .gv-card.k-ctl .gv-tag { color: var(--c-ctl-i); }
 .gv-card.k-out { background: var(--c-out-f); border-color: var(--c-out-s); } .gv-card.k-out .gv-tag { color: var(--c-out-i); }
 

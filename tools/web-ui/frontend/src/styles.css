@@ -9,6 +9,7 @@
   /* zone colours (graph tiles, cards, pills), as on the mixer's bus cards: dim fill -f, outline -s, ink -i */
   --c-src-f: var(--pvw-dim); --c-src-s: #2f7d58; --c-src-i: #8fd9b4;
   --c-gpu-f: #191f3a; --c-gpu-s: #4f63b8; --c-gpu-i: #aebcff;
+  --c-ml-f: #30213e; --c-ml-s: #c493ee; --c-ml-i: #e6cafa;
   --c-ctl-f: var(--raised); --c-ctl-s: #3b4756; --c-ctl-i: #c9d2dc;
   --c-out-f: var(--accent-dim); --c-out-s: #a8741c; --c-out-i: #f7c46c;
   --c-key-f: var(--pgm-dim); --c-key-i: #ff9a9d;

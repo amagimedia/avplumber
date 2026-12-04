@@ -8,6 +8,20 @@ import {CW, buildGraphModel, updateQueueStats, nodePath, groupPath, groupInputs,
 // compositors, a clip source, a program chain with a tee to the outputs and a multiview.
 const INPUTS = 16, AUX = 8;
 const range = n => [...Array(n).keys()];
+test('ML nodes keep their group and show their video and audio connections', () => {
+  const nodes = [
+    {name: 'scaled', type: 'cuda_transform', params: {outputs: [{dst: 'pixels'}]}},
+    {name: 'pcm', type: 'resample_audio', params: {dst: 'audio'}},
+    {name: 'asd', type: 'talknet', params: {src: 'pixels', audio_src: 'audio'}},
+    {name: 'smooth', type: 'python_node_siso', params: {viewport_smoother: 'cinecnn'}},
+    {name: 'track', type: 'object_tracker', params: {}},
+  ];
+  const model = buildGraphModel({nodes, queues: [{name: 'pixels'}, {name: 'audio'}]});
+  assert.equal(model.mlCount, 2);
+  assert.equal(model.meta.get('smooth').zone, 'ml');
+  assert.notEqual(model.meta.get('track').zone, 'ml');
+  assert.deepEqual(model.edges.map(q => [q.a, q.b]).sort(), [['pcm', 'asd'], ['scaled', 'asd']]);
+});
 function synthetic({mixerNames = true} = {}) {
   const core = mixerNames ? 'mixer' : 'program', out = mixerNames ? 'output' : 'egress';
   const nodes = [];
