@@ -108,9 +108,10 @@ def test_ready_requires_inputs_compositors_and_transition_prewarm(native_boundar
     assert not engine.ready
     app.start()
     events = engine.events
-    routes = next(i for i, event in enumerate(events) if event.startswith("mixer.init_routes "))
-    for edge in app.input_edges:
-        assert events.index("inspect " + edge) < routes
+    # Decoded sources start once everything reading them runs, and give a frame before READY.
+    for edge, group in zip(app.input_edges, app.input_groups):
+        assert events.index("start output") < events.index("start " + group) < events.index("inspect " + edge) \
+            < events.index("READY")
     transition_ready = events.index("inspect mixer_trans_out")
     assert events.index("node.object.set mixer_otm_scene_a outputs 2") < transition_ready
     assert events.index("node.object.set mixer_otm_scene_b outputs 2") < transition_ready
@@ -258,6 +259,7 @@ def test_a_failed_resume_of_painting_never_replaces_the_startup_error(native_bou
 
 def test_browser_pauses_while_another_input_is_still_starting(native_boundary, monkeypatch):
     app = application(native_boundary)
+    app.start_sources_last = False   # every source starts with the page, as before decoded sources were held
     app.browser_windows = ("early",)
     app.browser_input_edges = (app.input_edges[0],)
     late = app.input_edges[1]
@@ -285,10 +287,12 @@ def test_ready_waits_for_aux_encoder_and_keeps_startup_error_handler(native_boun
     app = application(native_boundary)
     class Aux:
         def __iter__(self):
-            return iter([SimpleNamespace(prefix="aux_test", listener=True, local=False, on_demand=False)])   # a held Janus bus
+            return iter([SimpleNamespace(prefix="aux_test", node_name="aux_test_comp", listener=True, local=False,
+                                         on_demand=False)])   # a held Janus bus
 
         def start(self, ready):
             app.avp.events.append("start aux_test")
+            app.avp.started.add("aux_test")
             ready(next(iter(self)))
     app.aux_buses = Aux()
     app.avp.nodes["aux_test_comp"] = {"group": "aux_test"}   # the bus's compositor, asked for its counters
@@ -745,3 +749,27 @@ def test_successful_start_closes_private_setup_pipe(monkeypatch):
         assert "AVP_MIXER_STARTUP_FD" not in os.environ
     finally:
         os.close(read_fd)
+
+
+def test_decoded_sources_start_after_outputs_and_are_released_while_held(native_boundary):
+    app = application(native_boundary)
+    seen = []
+    app.after_sources = lambda application: seen.append(list(application.avp.events))
+    app.start()
+    events = app.avp.events
+    first_source = min(events.index("start " + group) for group in app.input_groups)
+    # Nothing waits for them meanwhile: the program compositors let go of every input first.
+    released = [i for i, event in enumerate(events) if " release_input " in event]
+    assert released and max(released) < first_source
+    assert events.index("start output") < first_source
+    # The step after the sources runs once each gave a frame, before the show is released.
+    assert seen and all("inspect " + edge in seen[0] for edge in app.input_edges) and "READY" not in seen[0]
+
+
+def test_a_failing_after_sources_step_never_fails_the_start(native_boundary):
+    app = application(native_boundary)
+    def fail(_application):
+        raise RuntimeError("boom")
+    app.after_sources = fail
+    app.start()
+    assert app.avp.ready
