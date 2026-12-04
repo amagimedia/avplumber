@@ -16,16 +16,18 @@
 //
 // The model payload changes with the face sample (5-15 a second) and is parsed once per string;
 // the framing moves every frame, so the items are placed anew for each frame, on the CPU.
-#include "ml_debug_renderer.hpp"
+#include "ml_debug_layers.hpp"
 
 #include "../../../mixer/primitives/debug_overlay.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +47,10 @@ namespace {
 using namespace cuda_overlay;
 
 constexpr const char* kModelKey = "face_debug_v1";
+// A sports camera's debug: {"picture": "<sheet mapping key>", "layers": [<ml_debug layer list>]},
+// the payload keys the layers read on the same frame (ml_debug_layers.hpp).
+constexpr const char* kMlLayersKey = "ml_debug_layers_v1";
+constexpr size_t kMaxLayerItemsPerTile = 256;
 constexpr int kPosePoints = 17;
 constexpr int kPoseHeadPoints = 5;      // nose, eyes, ears: the landmarks show the head better
 constexpr int kMeterSegments = 10;
@@ -176,6 +182,27 @@ std::vector<Framing> parseFramings(const char* text) {
     return framings;
 }
 
+/// A parsed ml_debug_layers_v1: the sheet mapping key and the layers, empty when it does not parse.
+struct MlLayers {
+    std::string picture;
+    std::vector<MlDebugLayer> layers;
+};
+
+MlLayers parseMlLayers(const char* text) {
+    MlLayers parsed;
+    try {
+        const Parameters j = Parameters::parse(text);
+        if (!j.is_object() || !j.contains("layers")) throw Error("debug overlay: ml_debug_layers_v1 needs layers");
+        if (j.contains("picture") && j["picture"].is_string()) parsed.picture = j["picture"].get<std::string>();
+        parsed.layers = parseMlDebugLayers(j["layers"], "debug overlay ml_debug_layers_v1");
+    } catch (const std::exception& e) {
+        static std::atomic<uint64_t> failures{0};
+        if (failures++ % 256 == 0) logstream << e.what();
+        parsed = MlLayers{};
+    }
+    return parsed;
+}
+
 /// What was parsed from the last metadata strings, by string: a camera repeats its model payload
 /// until the next face sample, and several layers may show the same frame.
 template <typename T, size_t N>
@@ -192,7 +219,7 @@ public:
     ParsedStrings() { entries_.reserve(N); }    // references handed out stay valid: never reallocated
 
     template <typename Parse>
-    const T& get(const char* text, Parse&& parse) {
+    T& get(const char* text, Parse&& parse) {
         ++clock_;
         Entry* oldest = nullptr;
         for (Entry& entry : entries_) {
@@ -216,15 +243,7 @@ public:
 };
 
 /// Source pixels of the picture to canvas pixels, and the canvas rectangle the layer may paint.
-struct Placement {
-    double kx = 1, ky = 1, bx = 0, by = 0;
-    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;      // [x0, x1) x [y0, y1)
-
-    double x(double v) const { return kx * v + bx; }
-    double y(double v) const { return ky * v + by; }
-    int width() const { return x1 - x0; }
-    int height() const { return y1 - y0; }
-};
+using Placement = ItemTransform;
 
 class FaceDebugOverlay : public avp::mixer::DebugOverlay {
     MlDebugRenderer renderer_;
@@ -233,6 +252,9 @@ class FaceDebugOverlay : public avp::mixer::DebugOverlay {
     CUfunction kernel_ = nullptr;
     ParsedStrings<Model, 32> models_;
     ParsedStrings<std::vector<Framing>, 32> framings_;
+    ParsedStrings<MlLayers, 32> ml_layers_;
+    MlDebugCollector collector_;
+    uint64_t frame_counter_ = 0;
     size_t last_items_ = 0, last_tiles_ = 0;
 
     void unload() {
@@ -274,63 +296,16 @@ class FaceDebugOverlay : public avp::mixer::DebugOverlay {
 
     // ---- items, clipped on the host to the layer's rectangle: the kernel clips to the frame only.
 
-    /// A line of `radius` around (ax, ay)-(bx, by), cut where its capsule would leave the rectangle.
     void segment(const Placement& p, double ax, double ay, double bx, double by, int radius, const DrawColor& color) {
-        const double left = p.x0 + radius, right = p.x1 - 1 - radius, top = p.y0 + radius, bottom = p.y1 - 1 - radius;
-        if (right < left || bottom < top) return;
-        if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(bx) || !std::isfinite(by)) return;
-        // Liang-Barsky.
-        double t0 = 0, t1 = 1;
-        const double dx = bx - ax, dy = by - ay;
-        const double edges[4][2] = {{-dx, ax - left}, {dx, right - ax}, {-dy, ay - top}, {dy, bottom - ay}};
-        for (const auto& edge : edges) {
-            const double step = edge[0], room = edge[1];
-            if (step == 0) {
-                if (room < 0) return;
-                continue;
-            }
-            const double t = room / step;
-            if (step < 0) {
-                if (t > t1) return;
-                t0 = std::max(t0, t);
-            } else {
-                if (t < t0) return;
-                t1 = std::min(t1, t);
-            }
-        }
-        const LineSegment cut{(int)std::lround(ax + t0 * dx), (int)std::lround(ay + t0 * dy),
-                              (int)std::lround(ax + t1 * dx), (int)std::lround(ay + t1 * dy)};
-        renderer_.addSegment(cut, radius, color);
+        addClippedSegment(renderer_, p, ax, ay, bx, by, radius, color);
     }
 
     void dot(const Placement& p, double x, double y, int radius, const DrawColor& color) {
-        if (!std::isfinite(x) || !std::isfinite(y)) return;
-        if (x - radius < p.x0 || y - radius < p.y0 || x + radius > p.x1 - 1 || y + radius > p.y1 - 1) return;
-        renderer_.addDot(KeypointPos{(float)x, (float)y}, radius, color);
+        addClippedDot(renderer_, p, x, y, radius, color);
     }
 
-    /// A box outline: the kernel's box when it is inside the rectangle, else the sides that are.
     void box(const Placement& p, double x0, double y0, double x1, double y1, int thickness, const DrawColor& color) {
-        if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) return;
-        if (x1 - x0 < 2 || y1 - y0 < 2) return;
-        if (x0 >= p.x0 && y0 >= p.y0 && x1 <= p.x1 && y1 <= p.y1) {
-            BatchedBBox b;
-            b.x1 = (int)std::lround(x0);
-            b.y1 = (int)std::lround(y0);
-            b.x2 = (int)std::lround(x1);
-            b.y2 = (int)std::lround(y1);
-            b.thickness = thickness;
-            b.y_color = color.y;
-            b.u_color = color.u;
-            b.v_color = color.v;
-            renderer_.addBox(b);
-            return;
-        }
-        const int radius = thickness > 1 ? 1 : 0;
-        segment(p, x0, y0, x1, y0, radius, color);
-        segment(p, x0, y1, x1, y1, radius, color);
-        segment(p, x0, y0, x0, y1, radius, color);
-        segment(p, x1, y0, x1, y1, radius, color);
+        addClippedBox(renderer_, p, x0, y0, x1, y1, thickness, color);
     }
 
     /// The lines of `labels` stacked from `top` down, centred on `centre`, kept inside the rectangle.
@@ -437,20 +412,18 @@ class FaceDebugOverlay : public avp::mixer::DebugOverlay {
         labels(p, m.labels, centre, below, large, m.speaking);
     }
 
-    void collect(const avp::mixer::DebugOverlayTile& tile, int canvas_w, int canvas_h) {
-        if (!tile.source || !tile.source->metadata || tile.crop_w <= 0 || tile.crop_h <= 0 || tile.dst_w <= 0 ||
-            tile.dst_h <= 0) return;
-        const AVDictionaryEntry* entry = av_dict_get(tile.source->metadata, kModelKey, nullptr, 0);
-        if (!entry || !entry->value) return;
-        const Model& m = models_.get(entry->value, parseModel);
-
-        // The framing of the picture this layer shows: the sheet layer that holds its centre.
+    /// Picture pixels to canvas pixels for `tile`, and the canvas rectangle it may paint. With a
+    /// `picture_key`, the picture is the sheet layer of the source frame's metadata under that key
+    /// that holds the tile's centre; without one the frame is the picture. None when the tile shows
+    /// no picture or is a thumbnail (under 32 pixels a side).
+    std::optional<Placement> placeTile(const avp::mixer::DebugOverlayTile& tile, int canvas_w, int canvas_h,
+                                       const std::string& picture_key) {
         Framing shown;
         shown.cw = shown.dw = 1;
         shown.ch = shown.dh = 1;       // the frame is the picture
-        if (!m.layers_key.empty()) {
-            const AVDictionaryEntry* layers = av_dict_get(tile.source->metadata, m.layers_key.c_str(), nullptr, 0);
-            if (!layers || !layers->value) return;
+        if (!picture_key.empty()) {
+            const AVDictionaryEntry* layers = av_dict_get(tile.source->metadata, picture_key.c_str(), nullptr, 0);
+            if (!layers || !layers->value) return std::nullopt;
             const double centre_x = tile.crop_x + tile.crop_w / 2, centre_y = tile.crop_y + tile.crop_h / 2;
             const Framing* found = nullptr;
             for (const Framing& f : framings_.get(layers->value, parseFramings)) {
@@ -459,7 +432,7 @@ class FaceDebugOverlay : public avp::mixer::DebugOverlay {
                     break;
                 }
             }
-            if (!found) return;
+            if (!found) return std::nullopt;
             shown = *found;
         }
         Placement p;
@@ -473,8 +446,28 @@ class FaceDebugOverlay : public avp::mixer::DebugOverlay {
         p.y0 = std::max(0, tile.dst_y);
         p.x1 = std::min(canvas_w, tile.dst_x + tile.dst_w);
         p.y1 = std::min(canvas_h, tile.dst_y + tile.dst_h);
-        if (p.width() < 32 || p.height() < 32) return;      // a thumbnail shows no overlay
-        collect(m, p, tile.dst_w >= 1200);
+        if (p.width() < 32 || p.height() < 32) return std::nullopt;      // a thumbnail shows no overlay
+        return p;
+    }
+
+    void collect(const avp::mixer::DebugOverlayTile& tile, int canvas_w, int canvas_h) {
+        if (!tile.source || !tile.source->metadata || tile.crop_w <= 0 || tile.crop_h <= 0 || tile.dst_w <= 0 ||
+            tile.dst_h <= 0) return;
+        if (const AVDictionaryEntry* entry = av_dict_get(tile.source->metadata, kModelKey, nullptr, 0);
+            entry && entry->value) {
+            const Model& m = models_.get(entry->value, parseModel);
+            if (const auto p = placeTile(tile, canvas_w, canvas_h, m.layers_key)) collect(m, *p, tile.dst_w >= 1200);
+        }
+        if (const AVDictionaryEntry* entry = av_dict_get(tile.source->metadata, kMlLayersKey, nullptr, 0);
+            entry && entry->value) {
+            MlLayers& ml = ml_layers_.get(entry->value, parseMlLayers);
+            if (ml.layers.empty()) return;
+            const auto p = placeTile(tile, canvas_w, canvas_h, ml.picture);
+            if (!p) return;
+            FramePayloads payloads(tile.source);
+            const FrameGeometry frame{tile.source->width, tile.source->height, AV_PIX_FMT_NV12};
+            collector_.collect(ml.layers, payloads, frame, frame_counter_++, renderer_, *p, kMaxLayerItemsPerTile);
+        }
     }
 
 public:
@@ -497,6 +490,7 @@ public:
         unload();
         models_.clear();
         framings_.clear();
+        ml_layers_.clear();
     }
 
     size_t lastItems() const override { return last_items_; }
