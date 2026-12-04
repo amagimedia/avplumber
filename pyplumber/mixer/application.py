@@ -481,6 +481,13 @@ class MixerApplication:
         log.info("Generic mixer preheat complete: compositors and transition ready in %.1f s",
                  time.monotonic() - started)
 
+    def _aux_pads(self, edges: tuple[str, ...]) -> list[int]:
+        """The AUX buses' inputs (pads) of the sources of *edges*."""
+        if self.input_slots is None:   # an --input show has no AUX buses
+            return []
+        groups = {self.input_groups[self.input_edges.index(edge)] for edge in edges}
+        return [slot.pad for slot in self.input_slots.slots.values() if slot.group in groups and slot.pad >= 0]
+
     def _start_held_sources(self, held: tuple[str, ...]) -> None:
         """Starts the decoded sources together, now that everything reading them runs, and waits for
         a frame from each. The stability window (_go_on_air) comes after, with them decoding."""
@@ -558,9 +565,8 @@ class MixerApplication:
             def ready(bus):
                 if held:   # a bus's compositor exists only once it started: no tick of it waits for them
                     self._wait_for_node(bus.node_name)
-                    index = self.input_edges.index
                     self.avp.executeCommandsFromString("\n".join(release_input_commands(
-                        (bus.node_name,), [index(edge) for edge in held])))
+                        (bus.node_name,), self._aux_pads(held))))
                 self._wait_for_aux_output(bus)
             self.aux_buses.start(ready)
         self._check_startup()
