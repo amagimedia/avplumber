@@ -1459,9 +1459,10 @@ box: the tracker's `predicted_xyxy` where there is one, else `xyxy` or `bbox`, s
 alpha-beta filter per corner, shown from its `min_observations`th sighting on, and moved on its
 velocity for up to `hold_frames` unseen frames. A track's label is its first labelled sighting's,
 and a different label replaces it after `label_switch_samples` labelled sightings in a row;
-sightings without a label keep it. Detections without a track id are shown as they come; on a
-frame without the payload's key at all (a detector that skips frames leaves it off) the last ones
-are shown again for up to `hold_frames` frames. A frame whose `shot_metadata_key` record has
+sightings without a label keep it. Detections without a track id (`-1` is none: a tracker's
+unmatched one-frame box) are dropped, unless `show_untracked` is set: then they are shown as they
+come, and on a frame without the payload's key at all (a detector that skips frames leaves it off)
+the last ones are shown again for up to `hold_frames` frames. A frame whose `shot_metadata_key` record has
 `camera_shot_transition` forgets every track of every display first. Each output detection carries
 `display_held`: true when it was not seen on this frame. The other fields of the last payload
 (coordinate space, model size) are kept on the output.
@@ -1476,6 +1477,7 @@ Parameters:
   - `min_observations` (int, default `3`), `hold_frames` (int, default `3`)
   - `label_switch_samples` (int, default `1`: every new label shows at once)
   - `placeholder_label` (string, default none) - the label shown before a track's first labelled sighting
+  - `show_untracked` (bool, default `false`) - show detections without a track id (a hoop detector's) instead of dropping them
 - `shot_metadata_key` (string, default `camera_shot_info`; empty: never reset)
 
 ### `draw_bbox`, `draw_bbox_labels`, `draw_trail`, `draw_keypoints`, `draw_segmask`

@@ -3,12 +3,13 @@
 Run in the built avplumber environment (needs the `ffmpeg` CLI with the native mpeg4 encoder):
     python3 tests/smoke_detection_display.py
 
-A Python node attaches to each decoded picture a tracked player (`yolo_players`, one box moving
-10 px a frame), a hoop the detector saw on every third frame only (`yolo_hoop`, no track id) and a
-camera shot record with a cut on frame 6. One detection_display node writes both displays. The
-filter's numbers are the C++ unit test's (tests/cpp/test_detection_display.cpp); this checks the
-node: both keys on every frame, the inputs untouched, one shot record resetting every display,
-and the parameters it refuses.
+A Python node attaches to each decoded picture a player detection (`yolo_players`, one box moving
+2 px a frame), a hoop the detector saw on every third frame only (`yolo_hoop`, no track id) and a
+camera shot record with a cut on frame 6. An object_tracker tracks the player and forgets its
+tracks at the cut; one detection_display node writes both displays. The filter's numbers are the
+C++ unit test's (tests/cpp/test_detection_display.cpp); this checks the nodes: both keys on every
+frame, the tracker's annotations left on the input, one shot record resetting the tracker and
+every display, and the parameters the display node refuses.
 """
 
 import json
@@ -34,7 +35,7 @@ def make_fixture(workdir):
 
 
 def payloads(index):
-    player = {"track_id": 5, "label": "Player", "conf": 0.9, "xyxy": [10 * index, 0, 10 * index + 10, 10]}
+    player = {"cls": 0, "label": "Player", "conf": 0.9, "xyxy": [100 + 2 * index, 100, 140 + 2 * index, 180]}
     out = {
         "yolo_players": {"coord_space": "model", "model_width": 640, "model_height": 640, "detections": [player]},
         "camera_shot_info": {"camera_shot_type": "wide", "camera_shot_transition": index == CUT},
@@ -60,7 +61,7 @@ class Mark(n.PythonNode):
 KEYS = ("yolo_players", "players_display", "hoop_display")
 DISPLAYS = [
     {"metadata_key_in": "yolo_players", "metadata_key_out": "players_display"},
-    {"metadata_key_in": "yolo_hoop", "metadata_key_out": "hoop_display", "hold_frames": 2},
+    {"metadata_key_in": "yolo_hoop", "metadata_key_out": "hoop_display", "hold_frames": 2, "show_untracked": True},
 ]
 
 
@@ -75,7 +76,10 @@ def run(clip):
         n.Demux({"name": "demux", "src": "packets", "routing": {"v:0": "video_packets"}}),
         n.DecVideo({"name": "decode", "src": "video_packets", "dst": "decoded"}),
         Mark({"name": "mark", "src": "decoded", "dst": "marked"}),
-        n.DetectionDisplay({"name": "display", "src": "marked", "dst": "shown", "displays": DISPLAYS}),
+        n.ObjectTracker({"name": "tracker", "src": "marked", "dst": "tracked", "metadata_key": "yolo_players",
+                         "target_labels": ["Player"], "camera_shot_metadata_key": "camera_shot_info",
+                         "frame_rate": 25}),
+        n.DetectionDisplay({"name": "display", "src": "tracked", "dst": "shown", "displays": DISPLAYS}),
     ]
     frames = []
     try:
@@ -126,11 +130,15 @@ def main():
         frames = run(make_fixture(pathlib.Path(workdir)))
     players = [json.loads(f["players_display"])["detections"] for f in frames]
     hoops = [json.loads(f["hoop_display"])["detections"] for f in frames]
-    for index, frame in enumerate(frames):
-        assert json.loads(frame["yolo_players"]) == json.loads(payloads(index)["yolo_players"]), "input changed"
+    tracked = [json.loads(f["yolo_players"])["detections"] for f in frames]
+    assert all(len(t) == 1 and t[0].get("track_id", -1) >= 1 for t in tracked), tracked
+    lengths = [t[0]["tracklet_len"] for t in tracked]
+    assert lengths[CUT] < lengths[CUT - 1] and lengths[CUT + 1] > lengths[CUT], lengths
+    print("PASS tracker: tracks restart at the cut", lengths, flush=True)
     # Shown from the 3rd sighting; the cut on frame 6 starts the count again.
     assert [len(p) for p in players] == [0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1], [len(p) for p in players]
-    assert all(p[0]["track_id"] == 5 and p[0]["display_held"] is False for p in players if p)
+    assert all(p[0]["track_id"] >= 1 and p[0]["display_held"] is False and "predicted_xyxy" not in p[0]
+               for p in players if p)
     assert json.loads(frames[2]["players_display"])["model_width"] == 640
     print("PASS players: shown from the 3rd sighting, reset by the cut", flush=True)
     # The hoop on frames 0, 3, 6, 9, held 2 frames between: always shown, held on the others.

@@ -25,6 +25,9 @@ public:
         int hold_frames = 3;            // unseen frames a track, or the untracked boxes, stay shown
         int label_switch_samples = 1;   // labelled sightings in a row a different label needs
         std::string placeholder_label;  // shown until a track's first labelled sighting; empty: none
+        bool show_untracked = false;    // detections without a track id (a hoop detector's) are shown,
+                                        // and held while the key is absent; else dropped, as a tracker's
+                                        // unmatched one-frame boxes (track_id -1) should be
     };
 
     explicit DetectionDisplay(Config config) : config_(std::move(config)) {}
@@ -51,7 +54,7 @@ public:
                 for (const auto& det : *list) {
                     if (!det.is_object() || !boxOf(det)) continue;
                     if (auto key = trackKey(det)) observed.emplace_back(*key, &det);
-                    else untracked_now.push_back(det);
+                    else if (config_.show_untracked) untracked_now.push_back(det);
                 }
             }
         }

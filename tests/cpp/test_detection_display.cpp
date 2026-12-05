@@ -106,7 +106,7 @@ int main() {
     // detector skipped it) shows the last ones again, for up to the hold; a payload that
     // has the key replaces them, even with none.
     {
-        DetectionDisplay d({0.70, 0.12, 3, 2, 1, ""});
+        DetectionDisplay d({0.70, 0.12, 3, 2, 1, "", true});
         auto hoop = one(json{{"cls", 1}, {"label", "hoop"}, {"conf", 0.8}, {"xyxy", {1, 2, 3, 4}}});
         auto o1 = d.update(&hoop, false);
         assert(o1["detections"].size() == 1);
@@ -121,6 +121,15 @@ int main() {
         auto none = json{{"detections", json::array()}};
         assert(d.update(&none, false)["detections"].empty());
         assert(d.update(nullptr, false)["detections"].empty());
+    }
+    // Without show_untracked, a box without a track id (a tracker's unmatched one-frame box,
+    // track_id -1) is dropped, as the reframer's player display did.
+    {
+        DetectionDisplay d({0.70, 0.12, 1, 3, 1, ""});
+        auto unmatched = one(json{{"track_id", -1}, {"label", "Player"}, {"xyxy", {1, 2, 3, 4}}});
+        assert(d.update(&unmatched, false)["detections"].empty());
+        auto bare = one(json{{"label", "stumps"}, {"xyxy", {1, 2, 3, 4}}});
+        assert(d.update(&bare, false)["detections"].empty());
     }
     // Malformed entries are skipped, never thrown on.
     {

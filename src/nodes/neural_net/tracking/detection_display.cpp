@@ -37,6 +37,7 @@ class DetectionDisplayNode : public NodeSISO<av::VideoFrame, av::VideoFrame>, pu
         config.hold_frames = params.value("hold_frames", config.hold_frames);
         config.label_switch_samples = params.value("label_switch_samples", config.label_switch_samples);
         config.placeholder_label = params.value("placeholder_label", config.placeholder_label);
+        config.show_untracked = params.value("show_untracked", config.show_untracked);
         if (!(config.alpha > 0 && config.alpha <= 1) || config.beta < 0 || config.min_observations < 1 ||
             config.hold_frames < 0 || config.label_switch_samples < 1) {
             throw Error("detection_display: needs 0 < alpha <= 1, beta >= 0, min_observations >= 1, "
