@@ -105,11 +105,19 @@ def refused(params):
     errors = []
     avp.on_exception = lambda *error: errors.append(error)
     try:
-        avp.addNode(n.DetectionDisplay({"name": "display", "src": "a", "dst": "b", **params}))
+        # The node is created when its group starts: that is where a bad parameter is refused.
+        avp.addNode(n.DetectionDisplay({"name": "display", "src": "a", "dst": "b", "group": "refuse",
+                                        "auto_restart": "off", **params}))
+        avp.group("refuse").startNodes()
+        deadline = time.monotonic() + 5
+        while not errors and time.monotonic() < deadline:
+            time.sleep(0.05)
     except Exception:
         return True
     finally:
-        avp.shutdown()
+        worker = threading.Thread(target=avp.shutdown, daemon=True)
+        worker.start()
+        worker.join(15)
     return bool(errors)
 
 
