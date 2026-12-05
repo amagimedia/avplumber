@@ -57,6 +57,7 @@ class Mark(n.PythonNode):
         self._dst.enqueue(frame)
 
 
+KEYS = ("yolo_players", "players_display", "hoop_display")
 DISPLAYS = [
     {"metadata_key_in": "yolo_players", "metadata_key_out": "players_display"},
     {"metadata_key_in": "yolo_hoop", "metadata_key_out": "hoop_display", "hold_frames": 2},
@@ -90,7 +91,7 @@ def run(clip):
             frame = out.tryGet(50)
             if frame is None or frame.pts.timestamp == EOF:
                 continue
-            frames.append({key: frame.metadata[key] for key in frame.metadata})
+            frames.append({key: frame.metadata[key] for key in KEYS})
     finally:
         nodes.clear()
         worker = threading.Thread(target=avp.shutdown, daemon=True)
