@@ -140,5 +140,54 @@ int main() {
         auto notList = json{{"detections", 3}};
         assert(d.update(&notList, false)["detections"].empty());
     }
+    // Ball trail: the centres of the most confident fresh detection, the last trail_frames of
+    // them; kept through up to hold_frames frames without one, then cleared; restarted by a
+    // jump longer than trail_max_step and by a cut.
+    {
+        DetectionDisplay::Config c;
+        c.alpha = 1.0; c.beta = 0.0; c.min_observations = 1; c.hold_frames = 2; c.show_untracked = true;
+        c.trail_frames = 4; c.trail_min_conf = 0.1; c.trail_max_step = 50;
+        DetectionDisplay d(c);
+        auto ball = [](double cx, double cy, double conf) {
+            return json{{"coord_space", "model"}, {"model_width", 640}, {"model_height", 640},
+                        {"detections", json::array({json{{"label", "ball"}, {"conf", conf},
+                                                         {"xyxy", {cx - 2, cy - 2, cx + 2, cy + 2}}}})}};
+        };
+        auto points = [&]() { return d.trail()["trail"]; };
+        assert(d.trail()["trail"].empty());
+        for (double x : {10.0, 20.0, 30.0}) { auto b = ball(x, 10, 0.9); d.update(&b, false); }
+        assert(points() == json::parse("[[10.0,10.0],[20.0,10.0],[30.0,10.0]]"));
+        assert(d.trail()["model_width"] == 640 && d.trail()["coord_space"] == "model");
+        for (double x : {40.0, 50.0}) { auto b = ball(x, 10, 0.9); d.update(&b, false); }
+        assert(points() == json::parse("[[20.0,10.0],[30.0,10.0],[40.0,10.0],[50.0,10.0]]"));
+        auto weak = ball(60, 10, 0.05);
+        d.update(&weak, false);                                   // below trail_min_conf: a gap
+        d.update(nullptr, false);                                 // no payload: a gap
+        assert(points().size() == 4);
+        auto back = ball(60, 10, 0.9);
+        d.update(&back, false);
+        assert(points().back() == json::parse("[60.0,10.0]") && points().size() == 4);
+        auto none = json{{"detections", json::array()}};
+        for (int i = 0; i < 3; ++i) d.update(&none, false);      // 3 > hold_frames: cleared
+        assert(points().empty());
+        auto a1 = ball(0, 0, 0.9), a2 = ball(100, 0, 0.9);
+        d.update(&a1, false);
+        d.update(&a2, false);                                     // a 100 px jump: starts again
+        assert(points() == json::parse("[[100.0,0.0]]"));
+        d.update(&a2, true);                                      // a cut: starts again
+        assert(points() == json::parse("[[100.0,0.0]]"));
+        auto two = json{{"detections", json::array({json{{"conf", 0.3}, {"xyxy", {0, 0, 2, 2}}},
+                                                    json{{"conf", 0.8}, {"xyxy", {100, 0, 104, 4}}}})}};
+        d.update(&two, false);                                    // the most confident one
+        assert(points().back() == json::parse("[102.0,2.0]"));
+    }
+    // Without trail_frames there is no trail.
+    {
+        DetectionDisplay d({0.70, 0.12, 1, 3, 1, "", true});
+        auto b = one(json{{"conf", 0.9}, {"xyxy", {1, 2, 3, 4}}});
+        d.update(&b, false);
+        d.update(&b, false);
+        assert(d.trail()["trail"].empty());
+    }
     std::cout << "detection_display ok\n";
 }

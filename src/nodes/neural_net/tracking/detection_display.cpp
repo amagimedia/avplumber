@@ -15,6 +15,7 @@ class DetectionDisplayNode : public NodeSISO<av::VideoFrame, av::VideoFrame>, pu
         std::string in_key;
         std::string out_key;
         avp::DetectionDisplay filter;
+        std::string trail_key;      // empty: no trail
     };
     std::vector<Display> displays_;
     std::string shot_key_ = "camera_shot_info";
@@ -26,7 +27,7 @@ class DetectionDisplayNode : public NodeSISO<av::VideoFrame, av::VideoFrame>, pu
     static Display parseDisplay(const Parameters& params) {
         if (!params.is_object()) throw Error("detection_display: every entry of displays must be an object");
         Display display{params.value("metadata_key_in", std::string()), params.value("metadata_key_out", std::string()),
-                        avp::DetectionDisplay({})};
+                        avp::DetectionDisplay({}), params.value("trail_metadata_key_out", std::string())};
         if (display.in_key.empty() || display.out_key.empty() || display.in_key == display.out_key) {
             throw Error("detection_display: metadata_key_in and metadata_key_out are required and must differ");
         }
@@ -38,10 +39,18 @@ class DetectionDisplayNode : public NodeSISO<av::VideoFrame, av::VideoFrame>, pu
         config.label_switch_samples = params.value("label_switch_samples", config.label_switch_samples);
         config.placeholder_label = params.value("placeholder_label", config.placeholder_label);
         config.show_untracked = params.value("show_untracked", config.show_untracked);
+        config.trail_frames = params.value("trail_frames", config.trail_frames);
+        config.trail_min_conf = params.value("trail_min_conf", config.trail_min_conf);
+        config.trail_max_step = params.value("trail_max_step", config.trail_max_step);
         if (!(config.alpha > 0 && config.alpha <= 1) || config.beta < 0 || config.min_observations < 1 ||
             config.hold_frames < 0 || config.label_switch_samples < 1) {
             throw Error("detection_display: needs 0 < alpha <= 1, beta >= 0, min_observations >= 1, "
                         "hold_frames >= 0 and label_switch_samples >= 1");
+        }
+        if (display.trail_key.empty() != (config.trail_frames <= 0) || config.trail_frames < 0 ||
+            config.trail_max_step < 0 || display.trail_key == display.in_key || display.trail_key == display.out_key) {
+            throw Error("detection_display: trail_metadata_key_out and trail_frames > 0 go together, "
+                        "and the trail key differs from metadata_key_in and metadata_key_out");
         }
         display.filter = avp::DetectionDisplay(config);
         return display;
@@ -70,6 +79,9 @@ public:
             const auto payload = tracking_metadata::readJson(raw, display.in_key);
             const auto shown = display.filter.update(payload ? &*payload : nullptr, cut);
             av_dict_set(&frm.raw()->metadata, display.out_key.c_str(), shown.dump().c_str(), 0);
+            if (!display.trail_key.empty()) {
+                av_dict_set(&frm.raw()->metadata, display.trail_key.c_str(), display.filter.trail().dump().c_str(), 0);
+            }
         }
         this->sink_->put(frm);
     }
@@ -84,9 +96,18 @@ public:
         }
         for (const auto& entry : params["displays"]) {
             Display display = parseDisplay(entry);
+            auto written = [](const Display& d) {
+                std::vector<std::string> keys{d.out_key};
+                if (!d.trail_key.empty()) keys.push_back(d.trail_key);
+                return keys;
+            };
             for (const auto& other : r->displays_) {
-                if (other.out_key == display.out_key || other.out_key == display.in_key || other.in_key == display.out_key) {
-                    throw Error("detection_display: a display writes a key another display reads or writes");
+                for (const auto& mine : written(display)) {
+                    for (const auto& theirs : written(other)) {
+                        if (mine == theirs || mine == other.in_key || theirs == display.in_key) {
+                            throw Error("detection_display: a display writes a key another display reads or writes");
+                        }
+                    }
                 }
             }
             r->displays_.push_back(std::move(display));

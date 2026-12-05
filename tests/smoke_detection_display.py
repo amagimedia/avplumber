@@ -40,6 +40,10 @@ def payloads(index):
         "yolo_players": {"coord_space": "model", "model_width": 640, "model_height": 640, "detections": [player]},
         "camera_shot_info": {"camera_shot_type": "wide", "camera_shot_transition": index == CUT},
     }
+    # A ball moving 10 px a frame, missed on frame 4 (below the trail's confidence floor).
+    out["tracknet_ball"] = {"coord_space": "model", "model_width": 640, "model_height": 640,
+                            "detections": [{"label": "ball", "conf": 0.05 if index == 4 else 0.9,
+                                            "xyxy": [10 * index, 50, 10 * index + 4, 54]}]}
     if index % 3 == 0:
         out["yolo_hoop"] = {"coord_space": "model", "model_width": 960, "model_height": 544,
                             "detections": [{"cls": 1, "label": "hoop", "conf": 0.8, "xyxy": [1, 2, 3, 4]}]}
@@ -58,10 +62,13 @@ class Mark(n.PythonNode):
         self._dst.enqueue(frame)
 
 
-KEYS = ("yolo_players", "players_display", "hoop_display")
+KEYS = ("yolo_players", "players_display", "hoop_display", "ball_trail")
 DISPLAYS = [
     {"metadata_key_in": "yolo_players", "metadata_key_out": "players_display"},
     {"metadata_key_in": "yolo_hoop", "metadata_key_out": "hoop_display", "hold_frames": 2, "show_untracked": True},
+    {"metadata_key_in": "tracknet_ball", "metadata_key_out": "ball_display", "alpha": 1.0, "beta": 0.0,
+     "hold_frames": 2, "show_untracked": True, "trail_metadata_key_out": "ball_trail", "trail_frames": 3,
+     "trail_min_conf": 0.1},
 ]
 
 
@@ -146,6 +153,12 @@ def main():
     assert [h[0]["display_held"] for h in hoops] == [i % 3 != 0 for i in range(FRAMES)]
     assert json.loads(frames[1]["hoop_display"])["model_width"] == 960
     print("PASS hoop: held between the detector's frames", flush=True)
+    trails = [[p[0] for p in json.loads(f["ball_trail"])["trail"]] for f in frames]
+    # The last 3 centres; frame 4's weak sighting adds none; the cut on frame 6 starts it again.
+    assert trails[3] == [12, 22, 32] and trails[4] == [12, 22, 32] and trails[5] == [22, 32, 52], trails
+    assert trails[6] == [62] and trails[8] == [62, 72, 82], trails
+    assert json.loads(frames[0]["ball_trail"])["model_width"] == 640
+    print("PASS ball trail: last centres, gaps add none, reset by the cut", flush=True)
     for name, params in {
         "no displays": {},
         "empty displays": {"displays": []},
@@ -153,6 +166,11 @@ def main():
         "key written twice": {"displays": [{"metadata_key_in": "a", "metadata_key_out": "c"},
                                            {"metadata_key_in": "b", "metadata_key_out": "c"}]},
         "alpha 0": {"displays": [{"metadata_key_in": "a", "metadata_key_out": "c", "alpha": 0}]},
+        "trail key without frames": {"displays": [{"metadata_key_in": "a", "metadata_key_out": "c",
+                                                   "trail_metadata_key_out": "t"}]},
+        "trail key written twice": {"displays": [
+            {"metadata_key_in": "a", "metadata_key_out": "c", "trail_metadata_key_out": "t", "trail_frames": 2},
+            {"metadata_key_in": "b", "metadata_key_out": "t"}]},
     }.items():
         assert refused(params), f"accepted: {name}"
     print("PASS refused parameters", flush=True)

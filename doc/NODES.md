@@ -1478,6 +1478,11 @@ Parameters:
   - `label_switch_samples` (int, default `1`: every new label shows at once)
   - `placeholder_label` (string, default none) - the label shown before a track's first labelled sighting
   - `show_untracked` (bool, default `false`) - show detections without a track id (a hoop detector's) instead of dropping them
+  - `trail_metadata_key_out` with `trail_frames` (> 0; both or neither) - also write a trail there, as `draw_trail`
+    reads it: the payload's other fields and `trail`, the centres of each frame's most confident fresh sighting
+    (tracked or not, `conf` at least `trail_min_conf`, default `0`) over the last `trail_frames` sightings. A
+    frame without one adds no point; more than `hold_frames` in a row, a cut, or a jump longer than
+    `trail_max_step` (default `0`: no limit) start it again. A ball's path, from one detection a frame.
 - `shot_metadata_key` (string, default `camera_shot_info`; empty: never reset)
 
 ### `draw_bbox`, `draw_bbox_labels`, `draw_trail`, `draw_keypoints`, `draw_segmask`

@@ -8,6 +8,8 @@
 #include <json.hpp>
 
 #include <array>
+#include <cmath>
+#include <deque>
 #include <optional>
 #include <string>
 #include <utility>
@@ -28,6 +30,10 @@ public:
         bool show_untracked = false;    // detections without a track id (a hoop detector's) are shown,
                                         // and held while the key is absent; else dropped, as a tracker's
                                         // unmatched one-frame boxes (track_id -1) should be
+        int trail_frames = 0;           // > 0: trail() holds the centres of the most confident fresh
+                                        // detection over the last this many sightings (a ball's path)
+        double trail_min_conf = 0.0;    // a sighting below this confidence is no trail point
+        double trail_max_step = 0.0;    // > 0: a longer jump between two points starts the trail again
     };
 
     explicit DetectionDisplay(Config config) : config_(std::move(config)) {}
@@ -36,6 +42,18 @@ public:
         tracks_.clear();
         untracked_ = nlohmann::json::array();
         untracked_age_ = 0;
+        trail_.clear();
+        trail_gap_ = 0;
+    }
+
+    /// The trail payload: the fields of the last payload seen and `trail`, the points from oldest to
+    /// newest (empty without trail_frames). A frame without a fresh sighting adds none; more than
+    /// hold_frames of them in a row clear it.
+    nlohmann::json trail() const {
+        nlohmann::json out = fields_.is_object() ? fields_ : nlohmann::json::object();
+        auto& points = out["trail"] = nlohmann::json::array();
+        for (const auto& point : trail_) points.push_back({point[0], point[1]});
+        return out;
     }
 
     /// The display payload of one frame. `payload` is the frame's detections payload, null when the
@@ -71,6 +89,7 @@ public:
                 ++it;
             }
         }
+        if (config_.trail_frames > 0) extendTrail(observed, untracked_now);
         if (payload) {
             untracked_ = std::move(untracked_now);
             untracked_age_ = 0;
@@ -201,11 +220,42 @@ private:
         }
     }
 
+    static double confOf(const nlohmann::json& det) {
+        auto conf = det.find("conf");
+        return conf != det.end() && conf->is_number() ? conf->get<double>() : 1.0;
+    }
+
+    /// Adds the centre of this frame's most confident sighting (tracked or not) to the trail.
+    void extendTrail(const std::vector<std::pair<std::string, const nlohmann::json*>>& observed,
+                     const nlohmann::json& untracked) {
+        const nlohmann::json* best = nullptr;
+        auto consider = [&](const nlohmann::json& det) {
+            if (confOf(det) >= config_.trail_min_conf && (!best || confOf(det) > confOf(*best))) best = &det;
+        };
+        for (const auto& item : observed) consider(*item.second);
+        for (const auto& det : untracked) consider(det);
+        if (!best) {
+            if (++trail_gap_ > config_.hold_frames) trail_.clear();
+            return;
+        }
+        const Box box = *boxOf(*best);
+        const std::array<double, 2> point{(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0};
+        if (!trail_.empty() && config_.trail_max_step > 0 &&
+            std::hypot(point[0] - trail_.back()[0], point[1] - trail_.back()[1]) > config_.trail_max_step) {
+            trail_.clear();
+        }
+        trail_gap_ = 0;
+        trail_.push_back(point);
+        while ((int)trail_.size() > config_.trail_frames) trail_.pop_front();
+    }
+
     Config config_;
     std::vector<Track> tracks_;     // in the order they were first seen: the draw order
     nlohmann::json untracked_ = nlohmann::json::array();
     int untracked_age_ = 0;
     nlohmann::json fields_ = nlohmann::json::object();
+    std::deque<std::array<double, 2>> trail_;
+    int trail_gap_ = 0;
 };
 
 } // namespace avp
