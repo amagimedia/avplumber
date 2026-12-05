@@ -12,6 +12,7 @@ cuda_rect_overlay composes it. The downloads are the verification boundary.
 | `no_payload` | debug | the list only | equals `off`, no error |
 | `pip_half` | the frame's middle half at half size in the top-left corner, debug | payloads + list | outside the layer's rectangle equals the same layer not debug; inside differs |
 | `busy` | 1:1, debug | 400 boxes on a grid, one boxes layer | box 10's cell drawn, box 300's cell undrawn: the per-tile cap of 256 items |
+| `mapped` | 1:1, debug | one box, the list naming a picture key whose layer shows the frame's centre 2x | the box is drawn where the picture puts it, (44, 36)-(124, 96) exclusive, not at its frame place (150, 90)-(190, 120) |
 
 Run on the NVIDIA host with its built module (NEURAL_NET=1) on PYTHONPATH:
 python3 tests/cuda/nvdec/compositor_ml_layers.py --ffmpeg /path/to/ffmpeg
@@ -67,6 +68,20 @@ def busy(index, width, height):
              for r in range(GRID) for c in range(GRID)]
     return {BUSY_KEY: json.dumps({"coord_space": "frame", "detections": boxes}),
             **ml_list([{"kind": "boxes", "metadata_key": BUSY_KEY}])}
+
+
+MAPPED_KEY = "smoke_one_box"
+
+
+def mapped(index, width, height):
+    """One box in frame pixels; the sheet (the picture the layer crops) is the frame's centre at 2x."""
+    picture = {"layers": [{"input": 0, "crop": {"x": 128, "y": 72, "w": 256, "h": 144},
+                           "dst_x": 0, "dst_y": 0, "dst_w": 512, "dst_h": 288}]}
+    box = {"xyxy": [150, 90, 190, 120], "conf": 0.9, "cls": 0, "label": "X"}
+    return {MAPPED_KEY: json.dumps({"coord_space": "frame", "detections": [box]}),
+            "smoke_picture": json.dumps(picture),
+            "ml_debug_layers_v1": json.dumps({"picture": "smoke_picture",
+                                              "layers": [{"kind": "boxes", "metadata_key": MAPPED_KEY}]})}
 
 
 def cell(number):
@@ -183,6 +198,22 @@ def main():
             assert (y_on[cell(256)] == y_off[cell(256)]).all(), "busy: box 256 drawn past the cap"
             assert (y_on[cell(300)] == y_off[cell(300)]).all(), "busy: box 300 drawn past the cap"
         print("PASS busy", flush=True)
+
+        mapped_on, errors = render(clip, {**full, "debug": True}, mapped)
+        assert not errors, errors
+        mapped_off, errors = render(clip, full, mapped)
+        assert not errors, errors
+        for (_, y_on, _), (_, y_off, _) in zip(mapped_on, mapped_off):
+            drawn = y_on != y_off
+            rows, cols = np.nonzero(drawn)
+            print("mapped: drawn luma", (int(cols.min()), int(rows.min()), int(cols.max()), int(rows.max()))
+                  if rows.size else "none", flush=True)
+            assert drawn[36, 60:110].any() and drawn[95, 60:110].any(), "mapped: top or bottom edge missing"
+            assert drawn[50:80, 44].any() and drawn[50:80, 123].any(), "mapped: left or right edge missing"
+            assert not drawn[86:94, 150:190].any() and not drawn[116:124, 150:190].any(), \
+                "mapped: drawn at the frame place, not the picture's"
+            assert not drawn[:, 140:].any(), "mapped: drawn right of the mapped box"
+        print("PASS mapped", flush=True)
 
 
 if __name__ == "__main__":
