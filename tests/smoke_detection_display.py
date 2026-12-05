@@ -1,0 +1,145 @@
+"""Native regression: one detection_display node keeps several displays of a camera steady.
+
+Run in the built avplumber environment (needs the `ffmpeg` CLI with the native mpeg4 encoder):
+    python3 tests/smoke_detection_display.py
+
+A Python node attaches to each decoded picture a tracked player (`yolo_players`, one box moving
+10 px a frame), a hoop the detector saw on every third frame only (`yolo_hoop`, no track id) and a
+camera shot record with a cut on frame 6. One detection_display node writes both displays. The
+filter's numbers are the C++ unit test's (tests/cpp/test_detection_display.cpp); this checks the
+node: both keys on every frame, the inputs untouched, one shot record resetting every display,
+and the parameters it refuses.
+"""
+
+import json
+import pathlib
+import subprocess
+import tempfile
+import threading
+import time
+
+from pyplumber import AVPlumber
+from pyplumber import node as n
+
+FRAMES = 12
+CUT = 6
+EOF = -(1 << 63)
+
+
+def make_fixture(workdir):
+    clip = workdir / "clip.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25",
+                    "-frames:v", str(FRAMES), "-c:v", "mpeg4", "-g", "1", str(clip)], check=True)
+    return clip
+
+
+def payloads(index):
+    player = {"track_id": 5, "label": "Player", "conf": 0.9, "xyxy": [10 * index, 0, 10 * index + 10, 10]}
+    out = {
+        "yolo_players": {"coord_space": "model", "model_width": 640, "model_height": 640, "detections": [player]},
+        "camera_shot_info": {"camera_shot_type": "wide", "camera_shot_transition": index == CUT},
+    }
+    if index % 3 == 0:
+        out["yolo_hoop"] = {"coord_space": "model", "model_width": 960, "model_height": 544,
+                            "detections": [{"cls": 1, "label": "hoop", "conf": 0.8, "xyxy": [1, 2, 3, 4]}]}
+    return {key: json.dumps(value) for key, value in out.items()}
+
+
+class Mark(n.PythonNode):
+    count = 0
+
+    def process(self):
+        frame = self._src.get()
+        if frame.pts.timestamp != EOF:
+            for key, value in payloads(Mark.count).items():
+                frame.metadata[key] = value
+            Mark.count += 1
+        self._dst.enqueue(frame)
+
+
+DISPLAYS = [
+    {"metadata_key_in": "yolo_players", "metadata_key_out": "players_display"},
+    {"metadata_key_in": "yolo_hoop", "metadata_key_out": "hoop_display", "hold_frames": 2},
+]
+
+
+def run(clip):
+    avp = AVPlumber()
+    errors = []
+    avp.on_exception = lambda *error: errors.append(tuple(map(str, error)))
+    avp.edges.planCapacity("*", 64)
+    Mark.count = 0
+    nodes = [
+        n.Input({"name": "input", "url": str(clip), "dst": "packets"}),
+        n.Demux({"name": "demux", "src": "packets", "routing": {"v:0": "video_packets"}}),
+        n.DecVideo({"name": "decode", "src": "video_packets", "dst": "decoded"}),
+        Mark({"name": "mark", "src": "decoded", "dst": "marked"}),
+        n.DetectionDisplay({"name": "display", "src": "marked", "dst": "shown", "displays": DISPLAYS}),
+    ]
+    frames = []
+    try:
+        for node in nodes:
+            node.parameters.update(group="check", auto_restart="off")
+            avp.addNode(node)
+        out = avp.getEdge("shown", "VideoFrame")
+        avp.group("check").startNodes()
+        deadline = time.monotonic() + 30
+        while len(frames) < FRAMES:
+            assert not errors, errors
+            assert time.monotonic() < deadline, f"{len(frames)} frames"
+            frame = out.tryGet(50)
+            if frame is None or frame.pts.timestamp == EOF:
+                continue
+            frames.append({key: frame.metadata[key] for key in frame.metadata})
+    finally:
+        nodes.clear()
+        worker = threading.Thread(target=avp.shutdown, daemon=True)
+        worker.start()
+        worker.join(15)
+    return frames
+
+
+def refused(params):
+    avp = AVPlumber()
+    errors = []
+    avp.on_exception = lambda *error: errors.append(error)
+    try:
+        avp.addNode(n.DetectionDisplay({"name": "display", "src": "a", "dst": "b", **params}))
+    except Exception:
+        return True
+    finally:
+        avp.shutdown()
+    return bool(errors)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="detection-display-") as workdir:
+        frames = run(make_fixture(pathlib.Path(workdir)))
+    players = [json.loads(f["players_display"])["detections"] for f in frames]
+    hoops = [json.loads(f["hoop_display"])["detections"] for f in frames]
+    for index, frame in enumerate(frames):
+        assert json.loads(frame["yolo_players"]) == json.loads(payloads(index)["yolo_players"]), "input changed"
+    # Shown from the 3rd sighting; the cut on frame 6 starts the count again.
+    assert [len(p) for p in players] == [0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1], [len(p) for p in players]
+    assert all(p[0]["track_id"] == 5 and p[0]["display_held"] is False for p in players if p)
+    assert json.loads(frames[2]["players_display"])["model_width"] == 640
+    print("PASS players: shown from the 3rd sighting, reset by the cut", flush=True)
+    # The hoop on frames 0, 3, 6, 9, held 2 frames between: always shown, held on the others.
+    assert all(len(h) == 1 for h in hoops), [len(h) for h in hoops]
+    assert [h[0]["display_held"] for h in hoops] == [i % 3 != 0 for i in range(FRAMES)]
+    assert json.loads(frames[1]["hoop_display"])["model_width"] == 960
+    print("PASS hoop: held between the detector's frames", flush=True)
+    for name, params in {
+        "no displays": {},
+        "empty displays": {"displays": []},
+        "same key": {"displays": [{"metadata_key_in": "a", "metadata_key_out": "a"}]},
+        "key written twice": {"displays": [{"metadata_key_in": "a", "metadata_key_out": "c"},
+                                           {"metadata_key_in": "b", "metadata_key_out": "c"}]},
+        "alpha 0": {"displays": [{"metadata_key_in": "a", "metadata_key_out": "c", "alpha": 0}]},
+    }.items():
+        assert refused(params), f"accepted: {name}"
+    print("PASS refused parameters", flush=True)
+
+
+if __name__ == "__main__":
+    main()

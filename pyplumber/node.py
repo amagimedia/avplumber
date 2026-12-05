@@ -254,6 +254,10 @@ class ObjectTracker(InternalNode):
     TYPE = "object_tracker"
 
 
+class DetectionDisplay(InternalNode):
+    TYPE = "detection_display"
+
+
 class LumaDiff(InternalNode):
     TYPE = "luma_diff"
 
