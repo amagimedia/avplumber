@@ -1,4 +1,5 @@
 #include "../../node_common.hpp"
+#include "frame_metadata.hpp"
 
 extern "C" {
 #include <libavutil/dict.h>
@@ -109,24 +110,11 @@ class ObjectTracker : public NodeSISO<av::VideoFrame, av::VideoFrame>, public II
     bool readShotInfo(const av::VideoFrame& frm, std::string& shot_type_out, bool& transition_out) const {
         shot_type_out.clear();
         transition_out = false;
-        if (camera_shot_metadata_key_.empty()) return false;
-
-        const AVFrame* raw = frm.raw();
-        if (!raw || !raw->metadata) return false;
-
-        AVDictionaryEntry* shot_entry = av_dict_get(raw->metadata, camera_shot_metadata_key_.c_str(), nullptr, 0);
-        if (!shot_entry || !shot_entry->value) return false;
-
-        try {
-            Parameters shot_md = Parameters::parse(shot_entry->value);
-            shot_type_out = shot_md.value("camera_shot_type", std::string());
-            transition_out = shot_md.value("camera_shot_transition", false);
-            return true;
-        } catch (...) {
-            shot_type_out.clear();
-            transition_out = false;
-            return false;
-        }
+        const auto shot = tracking_metadata::readShotInfo(frm.raw(), camera_shot_metadata_key_);
+        if (!shot) return false;
+        shot_type_out = shot->type;
+        transition_out = shot->transition;
+        return true;
     }
 
     void stripTrackAnnotation(Parameters& det) const {

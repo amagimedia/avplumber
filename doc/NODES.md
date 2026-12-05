@@ -1446,6 +1446,38 @@ Parameters:
 - `camera_shot_metadata_key` (string, optional) - reset tracks on shot transitions
 - `predict_on_empty`, `emit_lost_tracks` (bool, optional) - lost-track output behavior
 
+### `detection_display`
+
+Make detections payloads steady for drawing, each written under another key of the same frame:
+the payloads it reads are left as they are, and nothing but a draw layer should read what it
+writes. Tracker boxes drawn as they come jitter at the frame rate, blink on the frames a detector
+skips, and near-tie classes flip colour every sample. One node serves every payload of a camera
+(players, hoop, activity), each with its own settings, so a camera's debug view costs one node.
+
+For each track (`track_id`, or `bytetrack_id` or `id`, within `track_epoch`) a display keeps one
+box: the tracker's `predicted_xyxy` where there is one, else `xyxy` or `bbox`, smoothed with an
+alpha-beta filter per corner, shown from its `min_observations`th sighting on, and moved on its
+velocity for up to `hold_frames` unseen frames. A track's label is its first labelled sighting's,
+and a different label replaces it after `label_switch_samples` labelled sightings in a row;
+sightings without a label keep it. Detections without a track id are shown as they come; on a
+frame without the payload's key at all (a detector that skips frames leaves it off) the last ones
+are shown again for up to `hold_frames` frames. A frame whose `shot_metadata_key` record has
+`camera_shot_transition` forgets every track of every display first. Each output detection carries
+`display_held`: true when it was not seen on this frame. The other fields of the last payload
+(coordinate space, model size) are kept on the output.
+
+1 input: `av::VideoFrame`, 1 output: the same frame with every display's `metadata_key_out` set on every frame
+
+Parameters:
+- `displays` (array, required): one object per payload:
+  - `metadata_key_in`, `metadata_key_out` (string, required, different; no key written twice or both read and written)
+  - `alpha` (number, default `0.70`) - share of a sighting's error the box takes, in (0, 1]
+  - `beta` (number, default `0.12`) - share of it the box's velocity takes; `0`: a box held unseen stays where it was
+  - `min_observations` (int, default `3`), `hold_frames` (int, default `3`)
+  - `label_switch_samples` (int, default `1`: every new label shows at once)
+  - `placeholder_label` (string, default none) - the label shown before a track's first labelled sighting
+- `shot_metadata_key` (string, default `camera_shot_info`; empty: never reset)
+
 ### `draw_bbox`, `draw_bbox_labels`, `draw_trail`, `draw_keypoints`, `draw_segmask`
 
 Draw detection results that are already attached to a video frame as JSON
