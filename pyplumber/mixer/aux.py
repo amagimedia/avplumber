@@ -76,6 +76,10 @@ class AuxBus:
         for pad, edge in zip(cfg.pad_names(), self.edges):
             mixer.add_aux_destination(pad, edge)
 
+    @property
+    def on_demand(self):
+        return self.local and thumbnail.is_thumbnail({"layout": self.layout})
+
     def inputs(self):
         return [*self.edges, self.pgm_edge] if self.pgm_edge else self.edges
 
@@ -119,6 +123,11 @@ class AuxBus:
             raise ConfigError(f"aux {self.bus.id}: pgm_delay_frames * aux frame + latency_ms must exceed the main "
                               f"latency_ms ({self.main_latency_ms():g}) by a program frame ({floor:.1f} ms) at least, "
                               f"for the program frame to reach the bus in time")
+        r = self.rendition
+        monitor_dir = getattr(options, "dmabuf_monitor_dir", "")
+        self.local = bool(monitor_dir and getattr(options, "local_aux_previews", False) and r.target == "janus")
+        # A local-only atlas has exactly one consumer. A bus feeding an encoder must keep drawing.
+        peer_demand = self.node_name if self.on_demand else None
         inputs = self.inputs()
         # The compositor already stamps the canvas colour contract. SDR in the output's storage
         # (NV12; P210 for v210 to MXL) can go straight to the encoder chain without a
@@ -141,6 +150,7 @@ class AuxBus:
             "output_hwaccel": self.hwaccel,
             "aux_mode": True, "subscriptions": inputs,
             "max_layers": self.bus.max_layers,
+            **({"peer_demand": peer_demand, "gpu_handoff": False} if peer_demand else {}),
             "group": self.group, "auto_restart": "off", "on_error": "off",
             **({"mixer": self.mixer.name} if not self.external else {}),
             **({"pgm_delay_frames": self.pgm_delay_frames} if self.pgm_delay_frames else {}),
@@ -149,7 +159,6 @@ class AuxBus:
             **initial["base"],
         }
         self.avp.addNode(self.mixer.canvas_compositor(compositor, api=self.api), early_create=True)
-        r = self.bus.renditions[0]
         if needs_conversion:
             self.avp.addNode(self.api.FilterVideo({
                 "name": converted, "src": self.output_edge, "dst": converted,
@@ -158,19 +167,16 @@ class AuxBus:
                 "graph": self.mixer.backend.conversion("sdr", storage, source=self.cfg.out_color,
                                           source_format=self.cfg.working_format, tonemap=r.tonemap or "clip"),
             }))
-        monitor_dir = getattr(options, "dmabuf_monitor_dir", "")
-        # Watched in the desktop app only: the bus needs no encoder, Janus stream or RTCP listener.
-        local = self.local = bool(monitor_dir and getattr(options, "local_aux_previews", False) and r.target == "janus")
         if monitor_dir:
             from .dmabuf_outputs import tap_monitor
             converted = tap_monitor(self.avp, self.api, self.mixer.backend, monitor_dir,
                                     "aux_" + self.bus.id, converted, Color.parse("sdr"),
-                                    storage, self.group, self.hwaccel, through=not local)
+                                    storage, self.group, self.hwaccel, through=not self.local, peer_demand=peer_demand)
         if r.target == "mxl":
             from .application import _build_record_output
             _build_record_output(self.avp, self.api, converted, r, codec=r.codec, enc_format=storage, color={},
                                  prefix=self.prefix, group=self.group, failure_mode="off")
-        self.listener = None if local or r.target == "mxl" else build_janus_output(
+        self.listener = None if self.local or r.target == "mxl" else build_janus_output(
             self.avp, self.api, converted,
             JanusVideoConfig(host=options.janus_host, video_port=r.port,
                              bitrate_kbps=r.bitrate_kbps, ssrc=options.janus_video_ssrc + r.port,

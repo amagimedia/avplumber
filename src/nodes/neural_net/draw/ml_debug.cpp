@@ -1,10 +1,5 @@
 #include "cuda_overlay_base.hpp"
-#include "draw_bbox_items.hpp"
-#include "draw_keypoint_items.hpp"
-#include "draw_label_items.hpp"
-#include "draw_skeleton_items.hpp"
-#include "draw_trail_items.hpp"
-#include "ml_debug_renderer.hpp"
+#include "ml_debug_layers.hpp"
 
 #include <atomic>
 #include <variant>
@@ -21,15 +16,12 @@ using namespace cuda_overlay;
 // as it would from a chain of those nodes in the same order, for one kernel launch that visits
 // only the 16x16-pixel tiles something is drawn in.
 class MlDebug : public CudaOverlayBase {
-    using Layer = std::variant<BBoxItems, LabelItems, KeypointItems, TrailItems, SkeletonItems>;
+    using Layer = MlDebugLayer;
 
     std::vector<Layer> layers_;
     MlDebugRenderer renderer_;
+    MlDebugCollector collector_;
     CUfunction kernel_ = nullptr;
-    // Scratch of one frame, kept for its capacity.
-    std::vector<BatchedBBox> boxes_;
-    std::vector<KeypointPos> points_;
-    std::vector<LineSegment> segments_;
     // What the last frame drew; see getObject.
     std::atomic<uint64_t> last_items_{0}, last_tiles_{0}, drawn_frames_{0};
 
@@ -38,36 +30,6 @@ class MlDebug : public CudaOverlayBase {
     void onKernelsUnloaded() override {
         kernel_ = nullptr;
         renderer_.release(cu_ctx_);
-    }
-
-    void collect(BBoxItems& layer, FramePayloads& payloads) {
-        boxes_.clear();
-        layer.collect(payloads, geometry(), frame_counter_, boxes_);
-        for (const BatchedBBox& box : boxes_) renderer_.addBox(box);
-    }
-
-    void collect(LabelItems& layer, FramePayloads& payloads) {
-        const size_t first = renderer_.labels().size();
-        layer.collect(payloads, geometry(), frame_counter_, renderer_.labels(), renderer_.text());
-        renderer_.addLabels(first);
-    }
-
-    void collect(KeypointItems& layer, FramePayloads& payloads) {
-        points_.clear();
-        layer.collect(payloads, geometry(), frame_counter_, points_);
-        for (const KeypointPos& point : points_) renderer_.addDot(point, layer.radius(), layer.color());
-    }
-
-    void collect(TrailItems& layer, FramePayloads& payloads) {
-        segments_.clear();
-        layer.collect(payloads, geometry(), frame_counter_, segments_);
-        for (const LineSegment& segment : segments_) renderer_.addSegment(segment, layer.thickness(), layer.color());
-    }
-
-    void collect(SkeletonItems& layer, FramePayloads& payloads) {
-        segments_.clear();
-        layer.collect(payloads, geometry(), frame_counter_, segments_);
-        for (const LineSegment& segment : segments_) renderer_.addSegment(segment, layer.thickness(), layer.color());
     }
 
     void drawOnFrame(const av::VideoFrame& input, av::VideoFrame& output) override {
@@ -79,9 +41,7 @@ class MlDebug : public CudaOverlayBase {
         // A metadata key that several layers read is parsed once.
         FramePayloads payloads(input.raw());
         renderer_.begin(output.width(), output.height());
-        for (Layer& layer : layers_) {
-            std::visit([&](auto& items) { collect(items, payloads); }, layer);
-        }
+        collector_.collect(layers_, payloads, geometry(), frame_counter_, renderer_);
         if (!renderer_.draw(cu_ctx_, cuda_dev_ctx_->stream, kernel_, output.raw(), nodeName())) {
             throw Error("ml_debug: failed to draw");
         }
@@ -124,23 +84,10 @@ public:
         auto src_edge = edges.find<av::VideoFrame>(params["src"]);
         const auto upstream = resolveUpstreamInfo(src_edge, params);
 
-        if (!params.count("layers") || !params["layers"].is_array() || params["layers"].empty()) {
+        if (!params.count("layers")) {
             throw Error("ml_debug: layers must be a non-empty list of {\"kind\": ..., ...}");
         }
-        std::vector<Layer> layers;
-        for (const auto& layer : params["layers"]) {
-            if (!layer.is_object() || !layer.contains("kind") || !layer["kind"].is_string()) {
-                throw Error("ml_debug: every layer needs a kind: boxes, labels, keypoints, skeleton or trail");
-            }
-            const std::string kind = layer["kind"].get<std::string>();
-            const std::string name = "ml_debug " + kind + " layer " + std::to_string(layers.size());
-            if (kind == "boxes") layers.emplace_back(BBoxItems::fromParams(layer, name));
-            else if (kind == "labels") layers.emplace_back(LabelItems::fromParams(layer, name));
-            else if (kind == "keypoints") layers.emplace_back(KeypointItems::fromParams(layer, name));
-            else if (kind == "trail") layers.emplace_back(TrailItems::fromParams(layer, name));
-            else if (kind == "skeleton") layers.emplace_back(SkeletonItems::fromParams(layer, name));
-            else throw Error("ml_debug: unknown layer kind " + kind + ": boxes, labels, keypoints, skeleton or trail");
-        }
+        std::vector<Layer> layers = parseMlDebugLayers(params["layers"], "ml_debug");
 
         return NodeSISO<av::VideoFrame, av::VideoFrame>::template createCommon<MlDebug>(
             edges, params, std::move(layers), upstream.input_params, upstream.frame_rate, upstream.timebase);

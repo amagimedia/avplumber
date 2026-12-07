@@ -1,4 +1,4 @@
-#include "node_common.hpp"
+#include "format_input.hpp"
 #include "stream_routing.hpp"
 #include <mutex>
 #include <string_view>
@@ -53,15 +53,15 @@ static const std::unordered_map<std::string, unsigned> frame_metadata_keys = {
     {"frame_no", fm_frame_no}, {"frame_ts", fm_frame_ts}, {"sample_rate", fm_sample_rate}
 };
 
+// Playback of files, recordings and replays: seek tables, timestamp offsets, start/stop,
+// loop, speed, pause, seek teams. Opening, probing and reading the input are FormatInput's,
+// shared with the plain forward reader `input`; add only playback control here.
 class RecordingInput: public NodeSingleOutput<av::Packet>, public IStreamsInput, public ReportsFinishByFlag, public IPlaybackControl,
                    public IStoppable, public IInterruptible, public IReturnsObjects, public IInputsObjects, public ISeekAt, public ISpeed {
 protected:
-    av::FormatContext ictx_;
-    std::atomic_bool should_end_ {false};
-    std::atomic_bool eof_requested_ {false};
+    FormatInput input_;
+    av::FormatContext &ictx_ = input_.ctx(); // for seeking and stream lookup; read through input_
     bool input_url_set_ = false;
-    AVTS wait_start_;
-    AVTS wait_max_ = AV_NOPTS_VALUE;
     av::Timestamp node_stop_ts_ = NOTS;
     av::Timestamp stop_delay_ = {0, {1, 1}};
     av::Timestamp first_video_ts_;
@@ -128,103 +128,7 @@ protected:
     StreamRoutingSink *routes_ = nullptr; // the sink when `routing` replaces `dst`
 
     av::Timestamp shift_ = NOTS;
-    Parameters streams_object_, programs_object_;
-    void probeLiveMpegtsVideo(const Parameters &params) {
-        // findStreamInfo buffers packets for playback, but its byte/time budget can end
-        // before a mid-GOP join sees video headers. Give the next probe a fresh demuxer
-        // and a bounded packet buffer while continuing on the very same live transport.
-        for (;;) {
-            std::error_code err;
-            ictx_.findStreamInfo(err);
-            auto *ctx = ictx_.raw();
-            auto *io = ctx->pb;
-            const auto interrupt = ctx->interrupt_callback;
-            if (interrupt.callback(interrupt.opaque)) {
-                throw std::system_error(AVERROR_EXIT, av::ffmpeg_category());
-            }
-            if (err && err.value() != -1 && err.value() != AVERROR_INVALIDDATA) {
-                throw std::system_error(err);
-            }
-            for (unsigned i = 0; i < ctx->nb_streams; ++i) {
-                const auto *par = ctx->streams[i]->codecpar;
-                if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
-                    if (!err && par->width > 0 && par->height > 0 && par->format != AV_PIX_FMT_NONE) {
-                        return;
-                    }
-                    break;
-                }
-            }
-            if (!io || io->seekable || std::string_view(ctx->iformat->name) != "mpegts") {
-                throw Error("input_rec: missing video headers outside a live MPEG-TS input");
-            }
-            if (io->error || io->eof_reached) {
-                throw std::system_error(io->error ? io->error : AVERROR_EOF, av::ffmpeg_category());
-            }
-            logstream << "input_rec: waiting for live MPEG-TS video headers";
-            const auto format = ictx_.inputFormat();
-            // avcpp's close() allocates a fresh format context. Borrow the socket
-            // through the reset and return ownership to libavformat after openInput.
-            ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
-            std::unique_ptr<AVIOContext, decltype(&avio_close)> transport(io, avio_close);
-            ictx_.close();
-            ictx_.raw()->interrupt_callback = interrupt;
-            ictx_.raw()->pb = transport.get();
-            av::Dictionary options;
-            if (params.count("options")) {
-                options = parametersToDict(params["options"]);
-            }
-            ictx_.openInput(params["url"], options, format);
-            ictx_.raw()->flags &= ~AVFMT_FLAG_CUSTOM_IO;
-            transport.release();
-        }
-    }
-    av::Packet readPacket() {
-        std::error_code error;
-        av::Packet packet = ictx_.readPacket(error);
-        // A live MXL writer may miss several grain periods without ending its flow, and a read
-        // can catch a grain it has opened but not yet committed (the demuxer's "invalid data").
-        while ((error == std::error_code(AVERROR(EAGAIN), av::ffmpeg_category()) ||
-                error == std::error_code(AVERROR_INVALIDDATA, av::ffmpeg_category())) &&
-               std::string_view(ictx_.inputFormat().name()) == "mxl") {
-            const auto &interrupt = ictx_.raw()->interrupt_callback;
-            if (interrupt.callback(interrupt.opaque)) {
-                error = std::error_code(AVERROR_EXIT, av::ffmpeg_category());
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            packet = ictx_.readPacket(error);
-        }
-        if (!error) {
-            return packet;
-        }
-        if (!eof_requested_ || error != std::error_code(AVERROR_EXIT, av::ffmpeg_category())) {
-            throw std::system_error(error);
-        }
-        if (packet.isNull()) {
-            // av_read_frame has exhausted its PES and codec-parser buffers.
-            return packet;
-        }
-        // avcpp reports pb->error even when av_read_frame successfully returns
-        // a buffered packet, before setting its time base/completeness. During
-        // explicit EOF drain, retain that packet and finish avcpp's bookkeeping.
-        // This context does not enable avcpp's subtract-start-time option.
-        if (ictx_.raw()->pb && ictx_.raw()->pb->error == AVERROR_EXIT &&
-            packet.streamIndex() >= 0 && size_t(packet.streamIndex()) < ictx_.streamsCount()) {
-            packet.setTimeBase(ictx_.stream(packet.streamIndex()).timeBase());
-            packet.setComplete(true);
-            return packet;
-        }
-        throw std::system_error(error);
-    }
-    void closeInput(bool warn = true) {
-        try {
-            ictx_.close();
-        } catch (std::exception &e) {
-            if (warn) {
-                logstream << "WARNING: closing input failed: " << e.what();
-            }
-        }
-    }
+
 
     void seekThreadFun() {
         bool first_run = true;
@@ -528,38 +432,15 @@ private:
         }
     }
 public:
-    RecordingInput(std::unique_ptr<Sink<av::Packet>> &&sink): NodeSingleOutput<av::Packet>(std::move(sink)) {
+    RecordingInput(std::unique_ptr<Sink<av::Packet>> &&sink): NodeSingleOutput<av::Packet>(std::move(sink)),
+        input_([this]() { this->finished_ = true; }) {
         routes_ = dynamic_cast<StreamRoutingSink*>(sink_.get());
-        ictx_.setInterruptCallback([this]() -> int {
-            if (eof_requested_) {
-                // Interrupt further reads, not the processing loop: demuxers
-                // can still return their final PES/parser packets after this.
-                return 1;
-            }
-            if ( (wait_max_!=AV_NOPTS_VALUE) && ((wallclock.pts() - wait_start_) > wait_max_) ) {
-                logstream << "Timeout " << wait_max_ << " exceeded";
-                this->finished_ = true;
-                //closeInput();
-                return 1;
-            }
-            if (should_end_) {
-                //closeInput();
-                return 1;
-            }
-            // closeInput() shouldn't be needed here because it's called in destructor
-            // and in future maybe it will be called when null packet is got in process()
-            return 0;
-        });
     }
     av::FormatContext& ctx() {
         return ictx_;
     }
     virtual void forEachOutput(std::function<void(Sink<av::Packet>*)> cb) override {
-        if (routes_) {
-            routes_->forEachOutput(cb);
-        } else {
-            NodeSingleOutput<av::Packet>::forEachOutput(cb);
-        }
+        forEachInputOutput(*sink_, cb);
     }
     virtual void setFrameMetadataTimestamps(av::AudioSamples& frame) override {
         if (frame_metadata_ & fm_frame_ts) {
@@ -676,12 +557,10 @@ public:
         return ictx_.stream(id);
     }
     virtual void discardAllStreams() {
-        for (size_t i=0; i<ictx_.streamsCount(); i++) {
-            ictx_.stream(i).raw()->discard = AVDISCARD_ALL;
-        }
+        input_.discardAllStreams();
     }
     virtual void enableStream(size_t index) {
-        ictx_.stream(index).raw()->discard = AVDISCARD_DEFAULT;
+        input_.enableStream(index);
     }
     virtual void seekAndPause(StreamTarget target) {
         auto lock = std::lock_guard<decltype(seek_mutex_)>(seek_mutex_);
@@ -830,7 +709,7 @@ public:
     virtual void process() {
         if (notify_eof_) {
             this->sink_->put(createEofPacket(video_stream_));
-            if (stop_on_eof_ || eof_requested_) {
+            if (stop_on_eof_ || input_.eofRequested()) {
                 doStop();
                 eof_sent_ = false;
             }
@@ -928,8 +807,7 @@ public:
                 }
             }
         }
-        wait_start_ = wallclock.pts();
-        av::Packet pkt = readPacket();
+        av::Packet pkt = input_.read();
 
         if (play_direction_ == IPlaybackControl::EPlaybackDirection::pd_Backward) {
             // read only video frames, discard all other frames
@@ -938,11 +816,11 @@ public:
             while (!pkt.isNull() && rep--) {
                 if (pkt.streamIndex() == video_stream_)
                     break;
-                pkt = readPacket();
+                pkt = input_.read();
             }
         }
 
-        if (pkt.isNull() && loop_ && !eof_requested_ && (play_direction_ == EPlaybackDirection::pd_Forward)) {
+        if (pkt.isNull() && loop_ && !input_.eofRequested() && (play_direction_ == EPlaybackDirection::pd_Forward)) {
             loopForward();
             return;
         }
@@ -950,21 +828,14 @@ public:
             if (!eof_sent_) {
                 // we are at the end os recording
                 logstream << "end of video reached";
-                notify_eof_ = send_eof_ || eof_requested_;
+                notify_eof_ = send_eof_ || input_.eofRequested();
                 eof_sent_ = true;
             }
             std::this_thread::sleep_for(5ms);
             return;
         } else {
-            if (!pkt.isComplete()) {
-                logstream << "Got incomplete packet, dropping";
-                return;
-            }
-            if (pkt.dts().isNoPts() && pkt.pts().isNoPts()) {
-                logstream << "Got packet without PTS & DTS, dropping";
-                return;
-            }
-            if (should_end_ || this->finished_) return;
+            if (!usablePacket(pkt)) return;
+            if (input_.aborted() || this->finished_) return;
         }
         //logstream << "PKT OUT";
         #if 0
@@ -1084,22 +955,12 @@ public:
         }
     }
     virtual void stop() {
-        logstream << "Setting should_end_ to true";
-        should_end_ = true;
+        logstream << "Stopping input";
+        input_.abort();
         this->finished_ = true;
     }
     virtual void interrupt() {
         stop();
-    }
-    void setTimeout(int64_t timeout) {
-        if (timeout < 0) {
-            wait_max_ = AV_NOPTS_VALUE;
-            return;
-        }
-        wait_start_ = wallclock.pts();
-        wait_max_ = timeout * wallclock.timeBase().den / wallclock.timeBase().num;
-        logstream << "Set wait_max_ to " << wait_max_ << "s";
-        //ictx_.setSocketTimeout(timeout);
     }
     void speedChanged() override {
         speed_skip_frames_ = std::max(int(fabs(speed_team_->getSpeed()) + 0.5) - 1, 0);
@@ -1110,14 +971,7 @@ public:
             seek_thread_terminate_.signal();
             seek_read_thread_.join();
         }
-        #if 0 // see comment in process() "Got null packet"
-        if (ictx_.isOpened()) {
-            logstream << "BUG: input context still opened in destructor, closing";
-            closeInput(true);
-        }
-        #else
-        closeInput(true);
-        #endif
+        input_.close();
     }
     void setPlaybackDirection(IPlaybackControl::EPlaybackDirection dir) override {
         if (play_direction_ != dir) {
@@ -1198,16 +1052,7 @@ public:
     static std::shared_ptr<RecordingInput> create(NodeCreationInfo &nci) {
         EdgeManager &edges = nci.edges;
         const Parameters &params = nci.params;
-        std::unique_ptr<Sink<av::Packet>> sink;
-        if (params.count("routing") > 0) {
-            if (params.count("dst") > 0) {
-                throw Error("input_rec: routing replaces dst, give one of them");
-            }
-            sink = make_unique<StreamRoutingSink>();
-        } else {
-            sink = make_unique<EdgeSink<av::Packet>>(edges.find<av::Packet>(params["dst"]));
-        }
-        auto r = std::make_shared<RecordingInput>(std::move(sink));
+        auto r = std::make_shared<RecordingInput>(makeInputSink(edges, params));
         if (params.count("team")) {
             r->team_ = InstanceSharedObjects<InputSeekTeam>::get(nci.instance, params["team"]);
             r->team_->addSeekTarget(r);
@@ -1225,25 +1070,6 @@ public:
         if (!routes_) {
             NodeSingleOutput<av::Packet>::init(edges, params);
         }
-        av::InputFormat ifmt;
-        if (params.count("format") > 0) {
-            ifmt.setFormat(params["format"]);
-        }
-        av::Dictionary opts;
-        if (params.count("options") > 0) {
-            opts = parametersToDict(params["options"]);
-        }
-
-        int timeout = 5;
-        if (params.count("timeout") > 0) {
-            timeout = (int)params["timeout"];
-        }
-        int initial_timeout = timeout;
-        if (params.count("initial_timeout") > 0) {
-            initial_timeout = (int)params["initial_timeout"];
-        }
-        setTimeout(initial_timeout);
-
         if (params.count("preseek")) {
             preseek_ = params["preseek"];
         }
@@ -1267,68 +1093,17 @@ public:
             return;
         }
 
-        ictx_.openInput(params["url"], opts, ifmt);
-        warnUnusedInputOptions(opts);
-        if (params.value("wait_for_video_headers", false)) {
-            probeLiveMpegtsVideo(params);
-        } else {
-            ictx_.findStreamInfo();
-        }
-        logstream << "Opened URL " << params["url"] << " . Streams:";
-        for (unsigned i=0; i<ictx_.streamsCount(); i++) {
-            av::Stream stream = ictx_.stream(i);
-            logstream << i << ": " << ( stream.isVideo() ? "video" : (stream.isAudio() ? "audio" : "???") ) << " tb " << stream.timeBase();
-        }
-        setTimeout(timeout);
-
+        input_.open(params);
         for (size_t i=0; i<ictx_.streamsCount(); i++) {
-            Parameters obj;
             av::Stream stream = ictx_.stream(i);
-            obj["index"] = i;
-            obj["type"] = mediaTypeToString(stream.mediaType());
-            AVCodecParameters &cpar = *stream.raw()->codecpar;
-            obj["codec"] = avcodec_get_name(cpar.codec_id);
             if (stream.isVideo()) {
-                if (video_stream_<0) {
-                    video_stream_ = i;
-                    first_video_ts_ = stream.startTime();
-                }
-                obj["fps"] = std::to_string(stream.frameRate().getNumerator()) + '/' + std::to_string(stream.frameRate().getDenominator());
-                obj["width"] = cpar.width;
-                obj["height"] = cpar.height;
-                obj["pixel_format"] = av::PixelFormat((AVPixelFormat)cpar.format).name();
-                obj["field_order"] = fieldOrderToString(cpar.field_order);
-                obj["sar"] = std::to_string(cpar.sample_aspect_ratio.num) + '/' + std::to_string(cpar.sample_aspect_ratio.den);
-            } else if (stream.isAudio()) {
-                obj["sample_rate"] = cpar.sample_rate;
-                char chlayout[64] = {0};
-#if API_NEW_CHANNEL_LAYOUT
-                av_channel_layout_describe(&cpar.ch_layout, chlayout, 63);
-                obj["channels_count"] = cpar.ch_layout.nb_channels;
-#else
-                av_get_channel_layout_string(chlayout, 63, cpar.channels, cpar.channel_layout);
-                obj["channels_count"] = cpar.channels;
-#endif
-                obj["channel_layout"] = chlayout;
-                obj["sample_format"] = av::SampleFormat((AVSampleFormat)cpar.format).name();
+                video_stream_ = i;
+                first_video_ts_ = stream.startTime();
+                break;
             }
-            streams_object_.push_back(obj);
-        }
-        for (size_t i=0; i<ictx_.raw()->nb_programs; i++) {
-            AVProgram *program = ictx_.raw()->programs[i];
-            Parameters obj;
-            obj["index"] = i;
-            Parameters streams;
-            for (size_t j=0; j<program->nb_stream_indexes; j++) {
-                streams.push_back(program->stream_index[j]);
-            }
-            obj["streams"] = streams;
-            programs_object_.push_back(obj);
         }
         if (routes_) {
-            connectStreamRoutes(edges, *this, this->shared_from_this(), params, [this](av::Stream stream, std::shared_ptr<Edge<av::Packet>> edge) {
-                routes_->add(stream.index(), edge);
-            });
+            connectInputRoutes(edges, *this, this->shared_from_this(), *routes_, params);
         }
 
         if (params.count("seek_table") > 0) {
@@ -1393,12 +1168,21 @@ public:
         if (params.count("stop_delay") > 0) {
             stop_delay_ = av::Timestamp(params["stop_delay"].get<int64_t>(), {1, 1000});
         }
+        // MXL and NDI flows are live whatever their I/O: an NDI device has no AVIOContext at all.
+        const AVIOContext *io = ictx_.raw()->pb;
+        const std::string_view format = ictx_.inputFormat().name();
+        const bool live = format == "mxl" || format == "libndi_newtek" || (io && !io->seekable);
+        const bool playback = loop_ || params.count("start_ts") || params.count("stop_ts") || !seek_table_url_.empty() ||
+                              !ts_offsets_url_.empty() || team_ || pause_team_ || speed_team_;
+        if (live && !playback) {
+            logstream << "WARNING: input_rec reads a live input without playback control; use the `input` node";
+        }
     }
     virtual Parameters getObject(const std::string name) {
         if (name=="streams") {
-            return streams_object_;
+            return input_.streams();
         } else if (name=="programs") {
-            return programs_object_;
+            return input_.programs();
         } else if (name == "stream-limits" ) {
             Parameters res;
             auto lock = std::lock_guard<decltype(seek_table_mutex_)>(seek_table_mutex_);
@@ -1438,7 +1222,7 @@ public:
             if (!p.is_boolean() || !p.get<bool>()) {
                 throw Error("request-eof expects true; EOF cannot be cancelled");
             }
-            eof_requested_ = true;
+            input_.requestEof();
         } else if (name == "stream-limits") {
             if (p.count("start") > 0) {
                 if (p["start"].is_null()) {

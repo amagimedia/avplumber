@@ -134,6 +134,7 @@ def test_an_input_group_cycles_its_codecs_and_reference_structures_per_source(re
     for path, writer in jobs.items():
         if path.suffix == ".mp4":
             writer(path)
+    options = [command for command in options if "-bf" in command]
     encoders = [command[command.index("-c:v") + 1] for command in options]
     assert encoders == ["hevc_nvenc", "h264_nvenc", "hevc_nvenc", "h264_nvenc"]
     assert [command[command.index("-bf") + 1] for command in options] == ["0", "0", "3", "3"]
@@ -285,9 +286,10 @@ def test_alpha_overlay_preserves_blend_and_requires_browser(recipe, tmp_path):
     recipe["layouts"] = {"alpha_overlay": 1}
     with pytest.raises(ValueError, match="browser"):
         plan(recipe, tmp_path)
-    recipe["inputs"][-1]["weight"] = 4
+    recipe["inputs"][-1].update(weight=4, has_audio=True)
     doc = plan(recipe, tmp_path)[0]
     cfg = parse(doc)
+    assert all(source.has_audio for source in cfg.sources if source.kind == "browser")
     for scene in cfg.scenes:
         layers = list(scene_layers(cfg, scene).values())
         assert layers[0]["z"] == 0 and layers[1]["z"] == 1

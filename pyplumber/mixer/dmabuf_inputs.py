@@ -166,7 +166,7 @@ def open_windows(base_url: str, windows: List[dict]) -> None:
     existing = {w["id"]: w for w in status.get("windows", [])}
     changed = []
     for spec in windows:
-        wanted = {**spec, "audio": False}
+        wanted = {"audio": False, **spec}
         current = existing.get(spec["id"])
         if current and current.get("stats", {}).get("quarantinedFrameCount", 0):
             raise RuntimeError(f"Browser {spec['id']} has quarantined DMA-BUF frames; restart its browser worker")

@@ -28,7 +28,9 @@ DMA_BROWSER_FORCE_NVIDIA=1 npm start
 ```
 
 On NVIDIA, `bin/run.sh` always preloads the shim and refuses to start when it is
-not built. The shim is native to the host CPU architecture. `bin/run.sh` also
+not built. The shim drops `GBM_BO_USE_LINEAR` and requests scanout and rendering
+usage, so capture buffers stay renderable. Linear YUV buffers (CPU-written video
+frames) pass through unchanged. The shim is native to the host CPU architecture. `bin/run.sh` also
 applies the Wayland, EGL/GBM, and DRM settings; hardware video decoding stays
 disabled.
 
@@ -129,7 +131,7 @@ baseline; calls within 500 ms of a sample return that sample again. The mixer po
 
 Frames go to `/tmp/dma-page/{id}.sock` (dmabuf FD + 48-byte TexInfo header; layout in
 `addons/fdpass/texinfo.h`).
-Audio (when `audio: true`) goes to `/tmp/dma-page/{id}-audio.sock` (raw interleaved float32 PCM).
+Audio (when `audio: true`) goes to `/tmp/dma-page/{id}-audio.sock` (48 kHz stereo interleaved float32 PCM).
 
 A main-frame load failure, a load exceeding `DMA_BROWSER_LOAD_WATCHDOG_MS` (30 s by default), or a
 renderer crash reloads the page after 1 s, doubling up to 30 s while reloads keep failing. The

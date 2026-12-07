@@ -1971,6 +1971,9 @@ extern tcuTexObjectCreate               *cuTexObjectCreate;
 extern tcuTexObjectDestroy              *cuTexObjectDestroy;
 extern tcuTexObjectGetResourceDesc      *cuTexObjectGetResourceDesc;
 extern tcuPointerGetAttribute           *cuPointerGetAttribute;
+typedef CUresult CUDAAPI tcuMemsetD2D32Async(CUdeviceptr dst, size_t pitch, unsigned int value,
+                                          size_t width, size_t height, CUstream stream);
+extern tcuMemsetD2D32Async *cuMemsetD2D32Async;
 
 // These functions could be using the CUDA 3.2 interface (_v2)
 extern tcuMemcpyHtoD                   *cuMemcpyHtoD;

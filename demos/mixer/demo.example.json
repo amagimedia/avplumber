@@ -7,7 +7,7 @@
     "working_format": "p210le", "color": "hlg",
     "raw_upload": "direct"
   },
-  "generation": {"seconds": 2},
+  "generation": {"seconds": 2, "audio": true},
   "inputs": [
     {"id": "sdr420", "kind": "generated", "color": "sdr", "chroma": "420", "weight": 8},
     {"id": "hlg420", "kind": "generated", "color": "hlg", "chroma": "420", "weight": 4},

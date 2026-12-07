@@ -103,6 +103,7 @@ class FakeMixer:
         self.initial_scene = None
         self.aux_routes = []
         self.fps_num, self.fps_den = parameters.get("fps", (30, 1))
+        self.latency_ms = parameters.get("latency_ms", 0)
         self.hwaccel = parameters.get("hwaccel")
         (self.canvas_w, self.canvas_h), self.working_format = parameters["canvas"], parameters["working_format"]
         self.color = Color.parse(parameters["color"])
@@ -330,13 +331,18 @@ def test_host_sync_stamps_record_outputs_on_show_time(monkeypatch):
 
 def test_host_sync_inputs_keep_the_source_timestamps(monkeypatch):
     """Two hosts join a live stream at different moments; started at zero, the same picture would
-    carry different timestamps on each and land in different show ticks."""
-    options = GraphOptions(inputs=("udp://127.0.0.1:6400",), output="program.ts", fps="30000/1001")
-    plain = build_application(options, api=fake_api())
-    assert "keep_source_ts" not in {n.parameters["name"]: n.parameters for n in plain.avp.nodes}["input_0"]
+    carry different timestamps on each and land in different show ticks. A live feed is read by
+    `input`, which always keeps them; a played-back file keeps them under host sync only."""
+    def input_0(url):
+        app = build_application(GraphOptions(inputs=(url,), output="program.ts", fps="30000/1001"), api=fake_api())
+        return {n.parameters["name"]: n.parameters for n in app.avp.nodes}["input_0"]
+    live, played = input_0("udp://127.0.0.1:6400"), input_0("clip.mp4")
+    assert live["type"] == "input" and "keep_source_ts" not in live
+    assert played["type"] == "input_rec" and "keep_source_ts" not in played
     monkeypatch.setenv("AVP_CLOCK_ORIGIN", "tai")
-    synced = build_application(options, api=fake_api())
-    assert {n.parameters["name"]: n.parameters for n in synced.avp.nodes}["input_0"]["keep_source_ts"] is True
+    live, played = input_0("udp://127.0.0.1:6400"), input_0("clip.mp4")
+    assert live["type"] == "input" and "keep_source_ts" not in live
+    assert played["keep_source_ts"] is True
 
 
 def test_janus_only_output_builds_video_rtp_and_feedback():
@@ -1147,6 +1153,21 @@ def test_build_input_keeps_the_demux_hop_unless_told():
     assert chains[False] == ["input_rec", "dec_video", "realtime", "force_fps"]
 
 
+def test_build_input_reads_live_feeds_with_input_and_playback_with_input_rec():
+    from pyplumber.mixer.inputs import build_input
+    for url, node in (("srt://127.0.0.1:9000", "input"), ("udp://127.0.0.1:6400", "input"),
+                      ("mxl:///dev/shm/mxl?id=f", "input"), ("clip.mp4", "input_rec"),
+                      ("https://example.org/clip.m3u8", "input_rec")):
+        for demux in (True, False):
+            avp = FakeAvp()
+            build_input(avp, fake_api(), "pl", url, group="pl", fps=30, demux=demux, loop=True, frame_metadata=[])
+            first = avp.nodes[0].parameters
+            assert first["type"] == node, url
+            assert ("routing" in first) == (not demux), url
+            if node == "input":
+                assert not {"loop", "loop_continuous_ts", "frame_metadata", "keep_source_ts"} & first.keys(), url
+
+
 def test_build_input_stamps_every_frame_metadata_key_unless_told():
     from pyplumber.mixer.inputs import build_input
     for keys, expected in ((None, {}), (["frame_ts"], {"frame_metadata": ["frame_ts"]})):
@@ -1308,7 +1329,9 @@ def test_recipe_builds_all_independent_input_chains_and_renditions(tmp_path):
     path.write_text(json.dumps(doc))
     application = build_application(GraphOptions(config=str(path), janus_output=True), api=fake_api())
     nodes = {node.parameters.get("name"): node.parameters for node in application.avp.nodes}
-    assert len([n for n in nodes if n and n.startswith("decode_")]) == 16  # video plus gray-wrapped v210
+    assert all(f"decode_{i}" in nodes for i in range(16))  # video plus gray-wrapped v210
+    assert len(nodes["audio_mixer"]["source_ids"]) == 12
+    assert nodes["janus_audio_encoder"]["codec"] == "libopus"
     assert len([n for n in nodes if n and n.startswith("unpack_")]) == 4
     mixer = FakeMixer.instances[-1]
     assert len(mixer.sources) == 16 and len(mixer.scenes) == 24
@@ -1566,14 +1589,15 @@ def test_janus_keyframe_limit_is_configurable(minimum):
 @pytest.mark.parametrize("declared", [False, True])
 def test_janus_chain_has_no_node_that_only_passes_data(declared):
     """The encoder feeds the RTP muxer (NVENC repeats its parameter sets in-band), and a source that
-    declares its own format needs no assume_video_format node."""
+    declares its own format needs no assume_video_format node. A local Janus (the default host)
+    gets its pictures paced by the frame clock in between."""
     from pyplumber.mixer.janus import JanusVideoConfig, build_janus_output
     avp = FakeAvp()
     build_janus_output(avp, fake_api(), "program", JanusVideoConfig(), fps=30, width=1920, height=1080,
                        source_declares_format=declared)
     nodes = {n.parameters["name"]: n.parameters for n in avp.nodes}
     assert list(nodes) == ["janus_fps", "janus_force_keyframe", *([] if declared else ["janus_format"]),
-                           "janus_encoder", "janus_mux", "janus_rtp_output"]
+                           "janus_encoder", "janus_paced_video", "janus_mux", "janus_rtp_output"]
     chain = [nodes[name] for name in nodes]
     assert chain[0]["src"] == "program" and chain[-2]["src"] == [chain[-3]["dst"]]
     assert all(below["src"] == above["dst"] for above, below in zip(chain[:-3], chain[1:-2]))
@@ -1624,7 +1648,7 @@ def test_janus_rejects_invalid_keyframe_limit(minimum):
 
 
 @pytest.mark.parametrize("bitrate,pacing", [(3000, "9000000"), (8000, "24000000")])
-@pytest.mark.parametrize("host,burst", [("127.0.0.1", "230400"), ("127.0.0.2", "230400"),
+@pytest.mark.parametrize("host,burst", [("127.0.0.1", None), ("127.0.0.2", None), ("::1", None),
                                       ("192.0.2.1", "38400"), ("janus.example", "38400")])
 def test_janus_paces_rtp_without_reducing_encoding_quality(bitrate, pacing, host, burst):
     from urllib.parse import parse_qs, urlsplit
@@ -1639,9 +1663,15 @@ def test_janus_paces_rtp_without_reducing_encoding_quality(bitrate, pacing, host
     assert output["options"]["rtpflags"] == "skip_rtcp"
     assert url.port == 5004
     query = parse_qs(url.query)
-    assert query["bitrate"] == [pacing]
     assert query["pkt_size"] == ["1200"]
-    assert query["burst_bits"] == [burst]
+    if burst is None:   # local: the frame clock paces, UDP sends each picture at once
+        assert "bitrate" not in query and "burst_bits" not in query
+        assert nodes["janus_paced_video"]["src"] == "janus_encoded"
+        assert nodes["janus_mux"]["src"] == ["janus_paced_video"]
+    else:
+        assert query["bitrate"] == [pacing]
+        assert query["burst_bits"] == [burst]
+        assert "janus_paced_video" not in nodes
     assert nodes["janus_encoder"]["options"]["b"] == f"{bitrate}k"
     assert nodes["janus_encoder"]["options"]["bufsize"] == f"{bitrate}k"
 

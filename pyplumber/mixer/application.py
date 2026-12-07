@@ -29,7 +29,7 @@ from .audio_gain import AudioGainController, register_audio_gain_commands
 from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, open_windows, paint_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
-from .inputs import ALPHA_CODEC_MAP, build_input, build_v210_input, build_raw420_input
+from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v210_input, build_raw420_input
 from .browser_control import BrowserController, register_browser_commands
 from .source_control import (SETTABLE_KINDS, SourceController, SourceUrls, chain_teams,
                              register_source_commands, source_pads)
@@ -268,9 +268,9 @@ class MixerApplication:
     start_stable_sec: float = START_STABLE_SEC
     start_stable_timeout_sec: float = START_STABLE_TIMEOUT_SEC
     compositor_inputs: tuple[tuple[int, ...], ...] = ()   # a compositor's inputs per input_edges entry; routed: none
-    # Input nodes of live sources that restart their own group when a read times out (NDI): their
+    # Input nodes that restart their own group when a read times out (NDI, with live_timeout): their
     # failure while the show starts is that restart, not the start's.
-    live_inputs: tuple[str, ...] = ()
+    restarting_inputs: tuple[str, ...] = ()
     input_slots: InputSlots | None = None   # a config show's sources, for mixer.input; --input shows: none
     # Record/SRT chains whose Output open waits for a peer (LISTEN_OUTPUT_GROUP); started
     # after setReady so preheat is not blocked on a client that has not connected yet.
@@ -284,6 +284,16 @@ class MixerApplication:
     _audio_preheat_drain: tuple[str, ...] = field(default=(), init=False, repr=False)
     optional_input_edges: tuple[str, ...] = ()
     control_port: int = 0   # the engine's control server (MixerOptions.remote_control_port); 0: none
+    # Decoded sources (files, live feeds) start only once everything that reads them runs: compositors,
+    # router, encoders, AUX buses, wipes. Started earlier, their realtime pacing releases frames into
+    # edges nobody reads yet; the frames come out late, and a realtime team resyncs over and over.
+    # Browser pages still start first: the warm-up paints with them. A routed show has no fixed
+    # compositor input to release meanwhile, so it starts every source first as before.
+    start_sources_last: bool = True
+    # Called once every source gave a frame, before the stability window, e.g. to fix a realtime
+    # team's offset found with nothing else starting. Control requests are not served yet: use
+    # avp.node(...).getObject and executeCommandsFromString.
+    after_sources: Callable[["MixerApplication"], None] | None = None
 
     def control(self) -> MixerControl:
         """The mixer's commands (MixerControl) from this process. The engine runs a command given to it
@@ -335,33 +345,48 @@ class MixerApplication:
                   f"{(time.monotonic() - started) * 1000:.0f} ms", flush=True)
         clipcache.require_cached(self.avp, MIXER_NAME, clips)
 
-    def _start_inputs(self) -> tuple[str, ...]:
-        """Starts every source. A source that cannot start stays out of the show, which goes on
-        without it; returns the edges of those. With none left there is no show to go on."""
+    def _deferred_sources(self) -> tuple[str, ...]:
+        """The edges of the sources start_sources_last holds back until the show runs."""
+        if not (self.start_sources_last and self.compositor_inputs):
+            return ()
+        browsers = set(self.browser_input_edges)
+        return tuple(edge for edge in self.input_edges if edge not in browsers)
+
+    def _start_inputs(self, edges: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        """Starts the sources of *edges* (all by default). A source that cannot start stays out of
+        the show, which goes on without it; returns the edges of those. With none left there is no
+        show to go on."""
         failed = []
         for group, edge in zip(self.input_groups, self.input_edges):
+            if edges is not None and edge not in edges:
+                continue
             try:
                 self.avp.group(group).startNodes()
             except Exception as exc:
                 log.warning("Source group %s did not start; the show goes on without it: %s", group, exc)
                 failed.append(edge)
-        if self.input_edges and len(failed) == len(self.input_edges):
+        started = self.input_edges if edges is None else edges
+        if started and len(failed) == len(started):
             raise RuntimeError(f"no source started; {len(failed)} failed")
         return tuple(failed)
 
-    def _release_absent_inputs(self) -> None:
-        """No tick waits for a source that never gave a frame: scenes showing it draw the rest."""
-        if not self.absent_inputs or not self.compositor_inputs:   # a routed input has no fixed input
+    def _release_absent_inputs(self, held: tuple[str, ...] = ()) -> None:
+        """No tick waits for a source that never gave a frame, nor for one not started yet (*held*):
+        scenes showing it draw the rest. A held source shows from its first frame on."""
+        released = (*self.absent_inputs, *(edge for edge in held if edge not in self.absent_inputs))
+        if not released or not self.compositor_inputs:   # a routed input has no fixed input
             return
         index = self.input_edges.index
         if self.input_slots is not None:
-            self.input_slots.release_absent([self.input_groups[index(edge)] for edge in self.absent_inputs],
+            self.input_slots.release_absent([self.input_groups[index(edge)] for edge in released],
                                             [self.input_groups[index(edge)] for edge in self.failed_inputs])
         else:   # an --input show: no slots, and neither AUX buses nor flattened scenes
             self.avp.executeCommandsFromString("\n".join(release_input_commands(
                 (f"{MIXER_NAME}_comp_a", f"{MIXER_NAME}_comp_b"),
-                [i for edge in self.absent_inputs for i in self.compositor_inputs[index(edge)]])))
-        log.warning("Going on air without %d source(s): %s", len(self.absent_inputs), ", ".join(self.absent_inputs))
+                [i for edge in released for i in self.compositor_inputs[index(edge)]])))
+        if self.absent_inputs:
+            log.warning("Going on air without %d source(s): %s", len(self.absent_inputs),
+                        ", ".join(self.absent_inputs))
 
     def _wait_for_edges(self, edges: tuple[str, ...], phase: str, data_type: str | None = None,
                         *, browser_pages: dict[str, str] | None = None,
@@ -419,7 +444,7 @@ class MixerApplication:
         original = self.avp.on_exception
         self._startup_error = None
         def failed(name, kind, message):
-            if self._startup_error is None and name not in self.live_inputs:
+            if self._startup_error is None and name not in self.restarting_inputs:
                 self._startup_error = f"Mixer startup failed at {name} ({kind}): {message}"
             original(name, kind, message)
         self.avp.on_exception = failed
@@ -451,24 +476,35 @@ class MixerApplication:
                         log.warning("Browser painting did not resume after the failed start: %s", exc)
                 painting.push(resume_painting)
             self._audio_preheat_drain = tuple(edge for _source, edge in self.audio_edges)
-            failed = self._start_inputs()
+            held = self._deferred_sources()
+            first = tuple(edge for edge in self.input_edges if edge not in held)
+            failed = self._start_inputs(first) if first else ()
             if windows:
                 refresh_windows(self.dmabuf_rest, windows)
             # Freeze each page once its own first frame is usable; waiting for the
             # slowest decoder lets early pages churn through entire capture pools.
-            waiting = tuple(edge for edge in self.input_edges
+            waiting = tuple(edge for edge in first
                             if edge not in failed and edge not in self.optional_input_edges)
             silent = self._wait_for_edges(waiting, "input readiness", browser_pages=pages, required=False,
                                           browser_before=browser_before, on_ready=pause_ready if windows else None)
-            self.absent_inputs, self.failed_inputs = (*failed, *silent, *self.optional_input_edges), failed
-            log.info("Inputs ready: %d in %.1f s", len(waiting) - len(silent), time.monotonic() - started)
+            optional = tuple(edge for edge in self.optional_input_edges if edge not in held)
+            self.absent_inputs, self.failed_inputs = (*failed, *silent, *optional), failed
+            log.info("Inputs ready: %d in %.1f s%s", len(waiting) - len(silent), time.monotonic() - started,
+                     f"; {len(held)} decoded source(s) held until the show runs" if held else "")
             remaining = [name for name in windows if name not in paused]
             if remaining:
                 paint_windows(self.dmabuf_rest, remaining, False)
-            self._warm_outputs()
+            self._warm_outputs(held)
             # Painting is still paused: retire every unused startup allocation before
             # capture can refill the pool, including buffers released by the last AUX.
             self._purge_idle_imports(wait=True, idle_ms=0)
+        if held:
+            self._start_held_sources(held)
+        if self.after_sources is not None:
+            try:   # a failed follow-up step is reported, never a failed start
+                self.after_sources(self)
+            except Exception:
+                log.exception("after_sources failed; the show starts without it")
         self._go_on_air()
         # Warm-up counters are retained separately from the on-air measurement baseline.
         self.avp.registerControlCommand("mixer.startup", lambda _arg: json.dumps(self.startup) + "\n", True, True)
@@ -481,7 +517,35 @@ class MixerApplication:
         log.info("Generic mixer preheat complete: compositors and transition ready in %.1f s",
                  time.monotonic() - started)
 
-    def _warm_outputs(self) -> None:
+    def _aux_pads(self, edges: tuple[str, ...]) -> list[int]:
+        """The AUX buses' inputs (pads) of the sources of *edges*."""
+        if self.input_slots is None:   # an --input show has no AUX buses
+            return []
+        groups = {self.input_groups[self.input_edges.index(edge)] for edge in edges}
+        return [slot.pad for slot in self.input_slots.slots.values() if slot.group in groups and slot.pad >= 0]
+
+    def _start_held_sources(self, held: tuple[str, ...]) -> None:
+        """Starts the decoded sources together, now that everything reading them runs, and waits for
+        a frame from each. The stability window (_go_on_air) comes after, with them decoding."""
+        started = time.monotonic()
+        failed = self._start_inputs(held)
+        waiting = tuple(edge for edge in held if edge not in failed and edge not in self.optional_input_edges)
+        silent = self._wait_for_edges(waiting, "source readiness", required=False) if waiting else ()
+        optional = tuple(edge for edge in self.optional_input_edges if edge in held)
+        absent = (*failed, *silent, *optional)
+        self.failed_inputs = (*self.failed_inputs, *failed)
+        if absent:
+            # Released while held already: nothing waits for them, the slots learn which failed.
+            self.absent_inputs = (*self.absent_inputs, *absent)
+            if self.input_slots is not None and failed:
+                index = self.input_edges.index
+                self.input_slots.release_absent([self.input_groups[index(edge)] for edge in absent],
+                                                [self.input_groups[index(edge)] for edge in failed])
+            log.warning("Going on air without %d source(s): %s", len(absent), ", ".join(absent))
+        log.info("Decoded sources ready: %d of %d in %.1f s", len(waiting) - len(silent), len(held),
+                 time.monotonic() - started)
+
+    def _warm_outputs(self, held: tuple[str, ...] = ()) -> None:
         # Browser inputs repeat their first usable frames while CUDA surface pools open.
         self._purge_idle_imports(wait=True, idle_ms=0)
         if self.routed_inputs:
@@ -497,7 +561,7 @@ class MixerApplication:
             "mixer_out_sel_transition",
         ):
             self._wait_for_node(node)
-        self._release_absent_inputs()
+        self._release_absent_inputs(held)
         self.mixer.begin_transition_preheat()
         try:
             self._wait_for_edges(("mixer_trans_out",), "transition warm-up")
@@ -534,11 +598,23 @@ class MixerApplication:
             # Encoder initialization stalls the shared CUDA context. Let each bus
             # drain its first frames before opening the next one's surface pool.
             self._purge_idle_imports(wait=True, idle_ms=0)
-            # A bus on its local monitor only has no encoder: its compositor's first frame says it runs.
-            self.aux_buses.start(lambda bus: self._wait_for_edges((bus.output_edge,), "auxiliary output")
-                                 if getattr(bus, "local", False) else self._wait_for_edges(
-                (f"{bus.prefix}_encoded",), "auxiliary output", "packet"))
+            def ready(bus):
+                if held:   # a bus's compositor exists only once it started: no tick of it waits for them
+                    self._wait_for_node(bus.node_name)
+                    self.avp.executeCommandsFromString("\n".join(release_input_commands(
+                        (bus.node_name,), self._aux_pads(held))))
+                self._wait_for_aux_output(bus)
+            self.aux_buses.start(ready)
         self._check_startup()
+
+    def _wait_for_aux_output(self, bus):
+        if bus.on_demand:
+            # The listening socket is ready before the first viewer connects.
+            self._wait_for_node("monitor_" + bus.prefix)
+        elif bus.local:
+            self._wait_for_edges((bus.output_edge,), "auxiliary output")
+        else:
+            self._wait_for_edges((f"{bus.prefix}_encoded",), "auxiliary output", "packet")
 
     def _go_on_air(self) -> None:
         """Release the show once it has been stable.
@@ -567,8 +643,9 @@ class MixerApplication:
                 break
             self._wait_until_settled(compositors, SETTLE_WINDOW_SEC, SETTLE_TIMEOUT_SEC)
         # The PVW slot is built with no active input and does not tick until a scene is loaded
-        # into it: one program slot drawing is the program drawing. Every bus must draw.
-        ticking = [tuple(program), *((bus,) for bus in buses)]
+        # into it: one program slot drawing is the program drawing. An unwatched atlas may stay idle.
+        on_demand = {bus.node_name for bus in self.aux_buses or () if bus.on_demand}
+        ticking = [tuple(program), *((bus,) for bus in buses if bus not in on_demand)]
         managed_browser = bool(self.browser_windows and "AVP_MIXER_STARTUP_FD" in os.environ)
         report = self._wait_until_settled(compositors, self.start_stable_sec, self.start_stable_timeout_sec,
                                           ticking, strict=managed_browser)
@@ -1196,8 +1273,9 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
         open_windows(options.dmabuf_rest, [{"id": s.id, "url": s.location, "width": s.width,
                                             "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
                                             "ringSize": cfg.browser_frame_queue,
-                                            "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
-        wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}.sock" for s in browsers.values()],
+                                            "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
+        wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
+                          for suffix in (("", "-audio") if s.has_audio else ("",))],
                          options.preheat_timeout_sec)
 
     # Browser REST failures must occur before native control threads exist;
@@ -1219,7 +1297,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     next_input = 0
     demux = cfg.input_routing == "demux"
     audio_edges: list[tuple[str, str]] = []  # (source.id, audio edge), only sources with has_audio
-    live_inputs: list[str] = []
+    restarting_inputs: list[str] = []
     for index, source in enumerate(cfg.sources):
         if source.kind == "scene":   # a flattened scene: the mixer renders it on its flatten slot (below)
             continue
@@ -1242,6 +1320,11 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                 event_loop=_pacing_loop(index))
             for node in nodes:
                 avp.addNode(node)
+            if source.has_audio:
+                audio_edge = build_browser_audio(avp, api, str(index),
+                                                 f"{options.dmabuf_socket_dir}/{source.id}-audio.sock",
+                                                 group=group, event_loop=_pacing_loop(index))
+                audio_edges.append((source.id, audio_edge))
         else:
             fps_num, fps_den = mixer_config.rate_pair(cfg.fps)
             file_params: dict[str, Any] = dict(group=group, fps=fps_num, fps_den=fps_den, hwaccel=HWACCEL, loop=source.loop,
@@ -1270,7 +1353,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                 ndi = source.kind == "ndi"
                 srt_live = source.location.lower().startswith("srt://")
                 if ndi or srt_live:
-                    live_inputs.append(f"input_{index}")
+                    restarting_inputs.append(f"input_{index}")
                 still = source.alpha and source.alpha_params.still
                 key_fill = alpha_inputs.is_key_fill(source)
                 # The pixel format that sends an alpha source to the fallback chain, None on the native one.
@@ -1658,7 +1741,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                         browser_input_edges=tuple(input_edges[i] for i in browsers),
                         delivery_monitor=True,
                         aux_buses=aux, audio_edges=tuple(audio_edges), optional_input_edges=tuple(optional_input_edges),
-                        live_inputs=tuple(live_inputs), input_slots=input_slots,
+                        restarting_inputs=tuple(restarting_inputs), input_slots=input_slots,
                         deferred_output_groups=tuple(deferred_output_groups))
 
 

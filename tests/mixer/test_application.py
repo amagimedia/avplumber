@@ -40,7 +40,8 @@ def test_local_monitor_taps_program_before_encoding(tmp_path):
     assert sink["type"] == "ipc_dmabuf_sink"
 
 
-def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boundary, tmp_path):
+@pytest.mark.parametrize("layout", ["source_pages", "source_thumbnails"])
+def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boundary, tmp_path, layout):
     """The desktop app's AUX monitor is the bus's only reader; without the option or a monitor directory it is encoded."""
     class Engine(NativeEngine):
         def addNode(self, node, **kwargs):
@@ -50,8 +51,10 @@ def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boun
             pass
 
     cfg = show()
-    cfg = replace(cfg, aux_buses=config.parse_aux_buses([{
-        "id": "mv", "renditions": [{"id": "monitor", "port": 5012}]}], cfg))
+    bus = {"id": "mv", "layout": {"preset": layout}, "renditions": [{"id": "monitor", "port": 5012}]}
+    if layout == "source_thumbnails":
+        bus["renditions"][0].update(width=1024, height=576, fps=15, profile="baseline")
+    cfg = replace(cfg, aux_buses=config.parse_aux_buses([bus], cfg))
     def build(**options):
         api = fake_api()
         api.AVPlumber, api.MixerGraphBuilder = Engine, native_boundary[1]
@@ -64,10 +67,19 @@ def test_local_aux_previews_replace_the_bus_encoder_with_its_monitor(native_boun
     assert sink["src"] == bus.output_edge and "subscription" not in sink and "monitor_aux_mv_tap" not in local
     assert not [name for name in local if name.startswith("aux_mv") and "enc" in name]
     assert "monitor_program_tap" in local and any(n.get("type") == "enc_video" for n in local.values())   # the program is encoded
+    comp = local[bus.node_name]
+    if layout == "source_thumbnails":
+        assert sink["peer_demand"] == comp["peer_demand"] == bus.node_name
+        assert comp["gpu_handoff"] is False
+    else:
+        assert "peer_demand" not in sink and "peer_demand" not in comp and "gpu_handoff" not in comp
     app, encoded = build(dmabuf_monitor_dir=str(tmp_path))
     assert not next(iter(app.aux_buses)).local and "monitor_aux_mv_tap" in encoded
+    assert "peer_demand" not in encoded["monitor_aux_mv"]
+    assert "peer_demand" not in encoded[bus.node_name] and "gpu_handoff" not in encoded[bus.node_name]
     assert set(local) < set(encoded)
     _, plain = build(local_aux_previews=True)
+    assert "peer_demand" not in plain[bus.node_name] and "gpu_handoff" not in plain[bus.node_name]
     assert set(plain) == {name for name in encoded if not name.startswith("monitor_")}
 
 
@@ -102,6 +114,34 @@ def test_cuda_ipc_override_only_opens_remaining_browser(native_boundary, monkeyp
     assert app.browser_windows == ("idle",)
     assert app.browser_importers == ("input_1_to_cuda",)
     assert app.browser_input_edges == (app.input_edges[1],)
+
+
+def test_browser_audio_is_requested_and_routed_per_page(native_boundary, monkeypatch):
+    cfg = config.parse({
+        "canvas": CONFIG["canvas"], "renditions": [{"id": "record", "target": "program.ts"}],
+        "sources": [{"id": sid, "kind": "browser", "url": f"about:blank#{sid}",
+                     "width": 1280, "height": 720, "color": "sdr", "has_audio": index == 0}
+                    for index, sid in enumerate(("cam", "idle"))],
+        "scenes": [{"id": "two", "items": CONFIG["scenes"][1]["items"][1:]}],
+    })
+    from pyplumber.mixer import dmabuf_inputs
+
+    windows, sockets = [], []
+    def request(base, method, path, body=None):
+        if path == "/window/open":
+            windows.append(body)
+        return body or {}
+    monkeypatch.setattr(dmabuf_inputs, "rest_request", request)
+    monkeypatch.setattr(mixer_application, "wait_for_sockets", lambda paths, timeout: sockets.extend(paths))
+    api = fake_api()
+    api.MixerGraphBuilder = native_boundary[1]
+    app = build_application(cfg, api=api)
+    assert [(w["id"], w["audio"]) for w in windows] == [("cam", True), ("idle", False)]
+    assert [Path(path).name for path in sockets] == ["cam.sock", "cam-audio.sock", "idle.sock"]
+    nodes = {n.parameters["name"]: n.parameters for n in app.avp.nodes}
+    assert nodes["input_0"]["url"] == "unix:" + sockets[1]
+    assert nodes["input_0"]["format"] == "f32le"
+    assert app.audio_edges == (("cam", "input_0_audio_realtime"),)
 
 
 def test_public_import_needs_neither_demo_nor_native_engine(tmp_path):
@@ -159,8 +199,9 @@ def test_an_mxl_writer_restart_never_ends_the_program(native_boundary, color, st
         # The demuxer's timestamps run on across a stall: a frame of jitter buffer after arrival.
         assert nodes["realtime_0"]["jitter_margin"] == 1 / 60 and "tai_delay" not in nodes["realtime_0"]
         assert nodes["unpack_0"]["graph"].startswith(f"hwupload_cuda=v210_width=1920:v210_format={storage},")
-        # Live: never looped; a recreated flow restarts the source's chain.
-        assert (nodes["input_0"]["url"], nodes["input_0"]["format"]) == ("mxl:///dev/shm/mxl?id=f", "mxl")
+        # Live: read by `input`, never `input_rec`, never looped; a recreated flow restarts the source's chain.
+        assert (nodes["input_0"]["type"], nodes["input_0"]["url"], nodes["input_0"]["format"]) == (
+            "input", "mxl:///dev/shm/mxl?id=f", "mxl")
         assert nodes["input_0"]["options"] == {"blocking": "1", "grain_index_init": "head", "on_too_late": "reset",
                                                "reset_on_drop": "1"}
         assert "loop" not in nodes["input_0"] and nodes["input_0"]["auto_restart"] == nodes["decode_0"]["auto_restart"] == "group"
@@ -269,7 +310,7 @@ def test_an_ndi_source_is_received_converted_to_nv12_and_uploaded(native_boundar
         "input_0_av_sync", received["dst"], ["input_0_video_packets"])
     assert (silent["max_buffered"], silent["min_buffered"]) == (3.5 * period, 1.5 * period)
     # Its restart while the show starts does not fail the start.
-    assert app.live_inputs == ("input_0",)
+    assert app.restarting_inputs == ("input_0",)
     assert nodes["decode_0"]["auto_restart"] == "group" and nodes["decode_0"]["hwaccel_only_for_codecs"] == []
     assert "codec_map" not in nodes["decode_0"]   # NDI frames are wrapped, not decoded
     upload = nodes["ndi_upload_0"]
@@ -606,7 +647,7 @@ def go_on_air(monkeypatch, counters, buses=("aux_1",), *, start=True, **options)
     engine = CountingEngine(clock, counters)
     app = mixer_application.MixerApplication(
         avp=engine, mixer=None, input_groups=(), input_edges=(), routed_inputs=False, preheat_timeout_sec=1,
-        held_outputs=("janus",), aux_buses=[SimpleNamespace(prefix=prefix, listener=True) for prefix in buses], **options)
+        held_outputs=("janus",), aux_buses=[SimpleNamespace(prefix=prefix, listener=True, on_demand=False) for prefix in buses], **options)
     if start:
         app._go_on_air()
     return app, engine, clock

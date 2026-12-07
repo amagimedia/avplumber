@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 
 from demos.mixer import graphics_pack, ndi_senders
-from demos.mixer.sdr_patterns import GENERATORS, GOP_SHAPES, input_kbps, encoding_options, render
+from demos.mixer.sdr_patterns import GENERATORS, GOP_SHAPES, input_kbps, encoding_options, render, tone_hz
 from demos.mixer.demo_recipe import COMBO_PAGES, DSK_WINDOWS, allocate, dsk_ref_source, scenes, validate_dsk, write_atomic
 from demos.mixer.hdr_patterns import write_hlg
 from pyplumber.mixer import scene_edits
@@ -101,6 +101,14 @@ def dsk_rects(width: int, height: int) -> dict:
             "lower_third": (margin, ticker_y - margin - plate_h, plate_w, plate_h),
             "bug_left": (margin, margin, bug_w, bug_h),
             "bug_right": (width - margin - clock_w, margin, clock_w, clock_h)}
+
+
+def add_test_audio(ffmpeg, video, output, source_id, seconds):
+    # The pitch follows the audio-follow-video demo. Stream-copy the cached picture so
+    # adding sound to an existing show does not consume another NVENC session.
+    subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", str(video), "-f", "lavfi", "-i",
+                    f"sine=frequency={tone_hz(source_id)}:sample_rate=48000:duration={seconds}", "-map", "0:v:0",
+                    "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-ac", "2", str(output)], check=True)
 
 
 def ensure_asset(path: Path, writer) -> None:
@@ -385,6 +393,12 @@ def plan(recipe, media_dir, runtime_media_dir=None, ffmpeg="ffmpeg", *, vpx_ffmp
                         out.parent, out.stem, GENERATORS[pattern], size, fps, seconds, encoder, ffmpeg,
                         id_overlay(sid, asset_width, asset_height, seconds), kbps, gop)
                 jobs[path] = writer
+                if extension == "mp4" and generation.get("audio", False):
+                    video = path
+                    path = path.with_stem(path.stem + "_stereo")
+                    jobs[path] = lambda out, video=video, sid=source["id"]: add_test_audio(
+                        ffmpeg, video, out, sid, seconds)
+                    source["has_audio"] = True
                 source.update(kind=raw or ("v210" if chroma == "422" else "video"),
                               path=runtime_path(path), width=asset_width, height=asset_height)
                 if spec.get("mxl"):
@@ -415,6 +429,8 @@ def plan(recipe, media_dir, runtime_media_dir=None, ffmpeg="ffmpeg", *, vpx_ffmp
                     source["capture_cadence"] = "continuous" if motion == "dynamic" else "on_change"
                 else:
                     url = spec["url"]
+                if "has_audio" in spec:
+                    source["has_audio"] = spec["has_audio"]
                 source.update(kind="browser", url=url, width=spec.get("width", width), height=spec.get("height", height), color="sdr")
             else:
                 if kind == "download":

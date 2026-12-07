@@ -129,6 +129,7 @@
     </div>
     <div class="tools">
       <div class="gv-legend">
+        {#if model.mlCount}<span title="Inference nodes and source groups containing them"><i style="border-color:var(--c-ml-s)"></i>ML ({model.mlCount})</span>{/if}
         <span><i style="border-color:var(--pvw)"></i>frames</span><span><i style="border-color:var(--wipe)"></i>packets</span><span><i style="border-color:var(--accent)"></i>near full</span><span><i style="border-color:var(--pgm)"></i>dropped</span><span><b class="tally"></b>drawn now</span>
       </div>
       {#if !noGl}<button class="icon-btn" data-tip="Fullscreen graph (Shift+F)" on:click={toggleMax}>{max ? '⤡ Exit fullscreen' : '⤢ Fullscreen'}</button>{/if}

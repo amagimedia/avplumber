@@ -315,7 +315,7 @@ once, out of the flow's ring into page-locked memory, the device takes it from t
 into `storage`, and `realtime` puts the frame on the host clock. CUDA does not register the ring's
 read-only shared mapping, so that one copy is the least a grain costs. All the readers of a process
 share one libmxl instance per domain. `canvas.mxl_reader: "demuxer"` is the earlier chain, kept to
-fall back on and to compare with: `input_rec` opens the same URL with FFmpeg's `mxl` demuxer,
+fall back on and to compare with: the live `input` node opens the same URL with FFmpeg's `mxl` demuxer,
 `dec_video` takes each grain as gray rows of the v210 stride and
 `hwupload_cuda=v210_width=<width>:v210_format=<storage>` unpacks it, which copies each grain twice on
 the CPU (into a packet, then into the filter's staging memory). A v210 file is read by that chain.
@@ -369,9 +369,9 @@ before the mixer and stops after it; an Apply restarts both, and a writer that e
 
 ## Input CPU and scheduling
 
-The config-driven mixer defaults to `canvas.input_routing: "input"`: `input_rec`
-routes packets straight to decoder edges, eliminating a separate demux node,
-thread and intermediate packet queue per source. It requests `frame_metadata: []`
+The config-driven mixer defaults to `canvas.input_routing: "input"`: the input node
+(`input` for a live feed, `input_rec` for playback) routes packets straight to decoder edges, eliminating a separate demux node,
+thread and intermediate packet queue per source. For `input_rec` it requests `frame_metadata: []`
 because its input chain does not consume those dictionary entries. Shared input
 helpers keep the older metadata and demux defaults for other applications;
 speed control and synchronized replay consumers may still require `frame_ts`.
@@ -1537,4 +1537,7 @@ a video-only Janus RTP mountpoint.
 
 Browser overlays use the same application API: declare `kind: "browser"` sources
 and configure `MixerOptions.dmabuf_rest` / `dmabuf_socket_dir`.
+Set `"has_audio": true` on a browser source or browser recipe input to mix sound from
+the page’s `<audio>` and `<video>` elements into one stereo mixer input under the
+source ID. Browser audio defaults to off.
 [Shared DMA-BUF services and Chromium notes](dmabuf.md) live outside demos.

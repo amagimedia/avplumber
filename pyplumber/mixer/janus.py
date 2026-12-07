@@ -8,7 +8,6 @@ from ipaddress import ip_address
 from .color import TEN_BIT_FORMATS, default_codec
 
 RTP_PACKET_SIZE = 1_200
-LOCAL_RTP_BURST_PACKETS = 24
 DEFAULT_KEYFRAME_MIN_INTERVAL_MS = 150
 # Periodic IDR period. Viewers joining or losing packets get an IDR through
 # RTCP PLI (RtcpFeedbackListener) and Janus retransmits on NACK, so a longer
@@ -54,21 +53,25 @@ class JanusVideoConfig:
         return self.video_port + 1
 
     @property
+    def local_video(self) -> bool:
+        try:
+            return ip_address(self.host).is_loopback
+        except ValueError:
+            return False  # A hostname may resolve outside this machine.
+
+    @property
     def rtp_url(self) -> str:
         # The RTP muxer still supplies packetization. Use UDP directly because
         # FFmpeg's rtp:// wrapper does not forward UDP's pacing options. RTCP
         # feedback has its own socket in RtcpFeedbackListener below.
-        # Three times the average rate drains keyframe bursts without building
-        # a sustained backlog or reducing the encoder's detail budget.
-        # A local Janus can receive roughly one 6 Mbps/30 fps frame without
-        # per-packet timer wakes. Longer bursts still follow the same rate limit.
-        try:
-            loopback = ip_address(self.host).is_loopback
-        except ValueError:
-            loopback = False  # Keep network pacing for names without resolving them here.
-        burst_packets = LOCAL_RTP_BURST_PACKETS if loopback else 4
-        return (f"udp://{self.host}:{self.video_port}?pkt_size={RTP_PACKET_SIZE}"
-                f"&bitrate={self.bitrate_kbps * 3000}&burst_bits={RTP_PACKET_SIZE * 8 * burst_packets}"
+        # Over a network, three times the average rate drains keyframe bursts without building
+        # a sustained backlog or reducing the encoder's detail budget. A local Janus gets one
+        # picture at a time from the frame clock (build_janus_output): a second, byte-rate clock
+        # in UDP would stretch large keyframes over later pictures.
+        pacing = "" if self.local_video else \
+            f"&bitrate={self.bitrate_kbps * 3000}&burst_bits={RTP_PACKET_SIZE * 8 * 4}"
+        host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        return (f"udp://{host}:{self.video_port}?pkt_size={RTP_PACKET_SIZE}{pacing}"
                 "&buffer_size=2097152&fifo_size=8192")
 
 
@@ -231,8 +234,20 @@ def build_janus_output(avp, api, src_edge: str, janus: JanusVideoConfig, *, fps:
                 **dpb_options(dpb_size), **(color or {}),
             },
         }),
+    ]
+    mux_input = node_name("encoded")
+    if janus.local_video:
+        paced = node_name("paced_video")
+        # NVENC emits one packet per access unit with B-frames disabled. Schedule by DTS without
+        # rewriting it, so RTP and cut measurements keep their clock.
+        specs.append(("Realtime", {"name": paced, "src": mux_input, "dst": paced,
+                                   "event_loop": "janus_video_pacing", "forward_eof": True,
+                                   "jitter_margin": fps_den / (4 * fps),
+                                   "negative_time_tolerance": fps_den / (2 * fps)}))
+        mux_input = paced
+    specs += [
         ("MuxNb" if packet_loop else "Mux", {
-            "name": node_name("mux"), "src": [node_name("encoded")], "dst": node_name("video_rtp_mux"),
+            "name": node_name("mux"), "src": [mux_input], "dst": node_name("video_rtp_mux"),
             "ts_sort_wait": 0, "auto_restart": "on" if failure_mode == "panic" else "off", "on_error": failure_mode,
             **on_loop}),
         ("OutputNb" if packet_loop else "Output", {

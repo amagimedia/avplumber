@@ -6,7 +6,7 @@ extern "C" {
 #include "node_common.hpp"
 
 // Packet edges keyed by stream index: the outputs of a node that gives each stream of a
-// container its own edge (demux, input_rec with `routing`). A packet goes to the edge of
+// container its own edge (demux, input and input_rec with `routing`). A packet goes to the edge of
 // its stream, an EOF marker to every edge as that stream's EOF; a packet of a stream
 // without an edge is dropped.
 class StreamRoutingSink: public Sink<av::Packet> {
@@ -161,5 +161,34 @@ inline void connectStreamRoutes(EdgeManager &edges, IStreamsInput &input, std::s
         } else {
             throw Error("No stream " + sourcespec + " found!");
         }
+    }
+}
+
+// The packet sink of a node that reads a container (input, input_rec): the `dst` edge, or with
+// `routing` a StreamRoutingSink whose routes connectInputRoutes() adds once the input is open.
+inline std::unique_ptr<Sink<av::Packet>> makeInputSink(EdgeManager &edges, const Parameters &params) {
+    if (params.count("routing") > 0) {
+        if (params.count("dst") > 0) {
+            throw Error("routing replaces dst, give one of them");
+        }
+        return make_unique<StreamRoutingSink>();
+    }
+    return make_unique<EdgeSink<av::Packet>>(edges.find<av::Packet>(params["dst"]));
+}
+
+// Connects `params["routing"]` of an opened input to its StreamRoutingSink (connectStreamRoutes).
+inline void connectInputRoutes(EdgeManager &edges, IStreamsInput &input, std::shared_ptr<Node> producer,
+                               StreamRoutingSink &routes, const Parameters &params) {
+    connectStreamRoutes(edges, input, producer, params, [&routes](av::Stream stream, std::shared_ptr<Edge<av::Packet>> edge) {
+        routes.add(stream.index(), edge);
+    });
+}
+
+// forEachOutput of a node whose sink came from makeInputSink(): every routed edge, or the `dst` edge.
+inline void forEachInputOutput(Sink<av::Packet> &sink, const std::function<void(Sink<av::Packet>*)> &cb) {
+    if (auto *routes = dynamic_cast<StreamRoutingSink*>(&sink)) {
+        routes->forEachOutput(cb);
+    } else {
+        cb(&sink);
     }
 }
