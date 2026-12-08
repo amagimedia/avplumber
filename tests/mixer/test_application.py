@@ -273,6 +273,23 @@ def test_an_alpha_source_reaches_the_canvas_as_straight_rgba(native_boundary):
         show(alpha=True, color="hlg")
 
 
+def test_a_network_source_that_stalls_or_fails_restarts_its_group():
+    """An SRT (or UDP, RTMP...) feed whose sender stops, or whose connection stalls with only
+    keepalives, read nothing and waited forever; one that failed (EIO) ended its chain for good.
+    Its reads time out as NDI's do, and the input restarts its group; a file still waits."""
+    srt = "srt://203.0.113.7:9001?mode=caller&latency=200000"
+    app = build_application(show(path=srt, has_audio=True), api=fake_api())
+    nodes = {n.parameters["name"]: n.parameters for n in app.avp.nodes}
+    received = nodes["input_0"]
+    assert (received["type"], received["url"]) == ("input", srt)
+    assert received["timeout"] == mixer_application.LIVE_READ_TIMEOUT_S and received["auto_restart"] == "group"
+    assert nodes["demux_0"]["src"] == received["dst"] and nodes["demux_0"]["auto_restart"] == "group"
+    # Its restart while the show starts does not fail the start.
+    assert app.restarting_inputs == ("input_0",)
+    played = {n.parameters["name"]: n.parameters for n in build_application(show(), api=fake_api()).avp.nodes}["input_0"]
+    assert played["type"] == "input_rec" and played["timeout"] > 10**9 and "auto_restart" not in played
+
+
 def test_an_ndi_source_is_received_converted_to_nv12_and_uploaded(native_boundary):
     """FFmpeg's libndi_newtek device receives the named source (found at extra_ips besides mDNS);
     its packed 4:2:2 is wrapped in software, uploaded after pacing and unpacked to tagged NV12 there, and
