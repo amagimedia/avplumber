@@ -9,6 +9,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <set>
 #include <thread>
 #include <chrono>
 #ifdef PYTHON_MODULE
@@ -734,6 +735,7 @@ void NodeGroup::stopNodesAndWait() {
 decltype(NodeGroup::start_id_)::value_type NodeGroup::startNodesInternal() {
     try {
         auto lock = getLock();
+        clearInternalEdges();
         decltype(start_id_)::value_type start_id = start_id_.load(std::memory_order_acquire);
         doWithNodes([this, start_id](NodeWrapper &n) {
             if (start_id == start_id_.load()) {
@@ -882,6 +884,32 @@ void NodeGroup::sort() {
         auto lock = getLock();
         NodeGroupUtils::sort(sorted_nodes_, nodes_);
         is_sorted_ = true;
+    }
+}
+
+/// Empty the edges this group both produces and consumes before its nodes start again. All their
+/// producers are stopped here, so anything in them is left over from the previous run: a producer
+/// that stops after its consumer leaves that consumer's input with frames and an end-of-stream
+/// marker, and the next run's consumer would read the stale marker first and end at once (a
+/// restarted input group came back without its analysis lanes). Edges fed from another group keep
+/// what they hold: a still's one picture may be waiting there.
+void NodeGroup::clearInternalEdges() {
+    std::set<std::string> produced, consumed;
+    for (Item &item : nodes_) {
+        SolidItem node = item.lock();
+        if (node == nullptr) continue;
+        for (const std::string &edge : NodeGroupUtils::offers(node->parameters())) produced.insert(edge);
+        for (const std::string &edge : NodeGroupUtils::needs(node->parameters())) consumed.insert(edge);
+    }
+    for (const std::string &name : consumed) {
+        if (produced.count(name) == 0) continue;
+        std::shared_ptr<EdgeBase> edge = manager_->edges()->findAny(name);
+        if (edge == nullptr) continue;
+        const int left = edge->occupied();
+        if (left > 0) {
+            edge->clear();
+            logstream << "Cleared " << left << " item(s) a previous run left in edge " << name;
+        }
     }
 }
 
