@@ -793,6 +793,17 @@ namespace NodeGroupUtils {
         } else if (params.count("dst")==1) {
             we_offer = jsonToStringList(params["dst"]);
         }
+        // cuda_transform names its edges in an `outputs` array of {dst, ...} instead of dst. Without
+        // this the group did not know it produced them: a restart left the previous run's frames in
+        // them, and their old PTS held the PTS joins of a sports lane until it deadlocked. (Other
+        // nodes' `outputs` is a mask or an object: not edges.)
+        if (params.count("outputs")==1 && params["outputs"].is_array()) {
+            for (const Parameters &spec : params["outputs"]) {
+                if (spec.is_object() && spec.contains("dst") && spec["dst"].is_string()) {
+                    we_offer.push_back(spec["dst"].get<std::string>());
+                }
+            }
+        }
         // A second named output edge, as fabric_source's alpha_dst is to its dst. Without this the
         // sort would not know that the key chain reads from this node, and a consumer of that edge
         // could be created before the producer that publishes its stream metadata.
