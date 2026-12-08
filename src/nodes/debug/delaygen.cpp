@@ -11,7 +11,7 @@ protected:
 public:
     using NodeSISO<T, T>::NodeSISO;
     virtual void process() {
-        AVTS time_to_wait = delay_line_.empty() ? -1 : std::max(0L, delay_line_.front().emit_time - wallclock.pts());
+        AVTS time_to_wait = delay_line_.empty() ? -1 : std::max<AVTS>(0, delay_line_.front().emit_time - wallclock.pts());
         bool have_input = this->source_->peek(time_to_wait);
         if (have_input) {
             T data = this->source_->get();

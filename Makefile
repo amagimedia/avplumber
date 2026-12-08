@@ -67,10 +67,34 @@ else
 OPTIMIZATION_FLAGS = -O3 -flto
 endif
 
-override CXXFLAGS += -g -rdynamic -fPIC -std=c++17 -Ideps/include -I/usr/local/include -Ideps/cpr/build/cpr_generated_includes $(OPTIMIZATION_FLAGS)
+# macOS provides neither GNU ld's -rdynamic nor libdl, and Homebrew keeps Boost, OpenSSL and curl
+# somewhere pkg-config knows. Everything else in this Makefile is POSIX.
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+# Boost.Stacktrace looks for `_GNU_SOURCE`; on Darwin `_Unwind_Backtrace` needs no such macro.
+PLATFORM_CXXFLAGS = -DBOOST_STACKTRACE_GNU_SOURCE_NOT_REQUIRED
+PLATFORM_LIBS =
+# There is no gcc-ar/gcc-ranlib on macOS; clang builds use the toolchain's ar and ranlib.
+PLATFORM_AR := $(shell which ar)
+PLATFORM_RANLIB := $(shell which ranlib)
+BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
+ifneq ($(BREW_PREFIX),)
+# -idirafter: Homebrew's headers (and its nlohmann/json) must not shadow the bundled ones.
+override CXXFLAGS += -idirafter $(BREW_PREFIX)/include $(shell pkg-config --cflags openssl libcurl 2>/dev/null)
+override LFLAGS += -L$(BREW_PREFIX)/lib -Wl,-rpath,$(BREW_PREFIX)/lib $(shell pkg-config --libs openssl libcurl 2>/dev/null)
+endif
+else
+PLATFORM_CXXFLAGS = -rdynamic
+PLATFORM_LIBS = -ldl
+PLATFORM_AR := $(shell which gcc-ar)
+PLATFORM_RANLIB := $(shell which gcc-ranlib)
+endif
+
+override CXXFLAGS += -g $(PLATFORM_CXXFLAGS) -fPIC -std=c++17 -Ideps/include -I/usr/local/include -Ideps/cpr/build/cpr_generated_includes $(OPTIMIZATION_FLAGS)
 override LFLAGS += -L/usr/local/lib -Wl,-rpath,/usr/local/lib $(OPTIMIZATION_FLAGS)
 PYTHON_MODULE_EXTRA_CXXFLAGS = -Ideps/json/single_include -Ideps/pybind11/include -Ideps/pybind11_json/include $(shell python3-config --includes) -fvisibility=hidden
-PYTHON_MODULE_EXTRA_LFLAGS = $(shell python3-config --ldflags)
+# On Darwin an extension module must leave Python's own symbols to the interpreter that loads it.
+PYTHON_MODULE_EXTRA_LFLAGS = $(shell python3-config --ldflags) $(if $(filter Darwin,$(UNAME_S)),-undefined dynamic_lookup)
 PKG_CONFIG_PATH := /usr/local/lib/pkgconfig$(if PKG_CONFIG_PATH,:)$(PKG_CONFIG_PATH)
 
 BUILD_DATE_FILE = builddate.h
@@ -126,7 +150,7 @@ CPPSRC = avplumber.cpp util.cpp avutils.cpp graph_core.cpp graph_mgmt.cpp stats.
 DEPS_LIBS = deps/cpr/build/lib/libcpr.a deps/avcpp/build/src/libavcpp.a
 # Python extension links via PYTHON_MODULE_EXTRA_LFLAGS (python3-config; -lpython3 is not a valid soname on many distros).
 # Boost.System is header-only since Boost 1.69; Fedora 44 (Boost 1.90) ships no libboost_system stub to link.
-LIBS_FLAGS = -lpthread -lcurl -lssl -lcrypto -lboost_thread -lavcodec -lavfilter -lavutil -lavformat -lavdevice -lswscale -lswresample -ldl -lz
+LIBS_FLAGS = -lpthread -lcurl -lssl -lcrypto -lboost_thread -lavcodec -lavfilter -lavutil -lavformat -lavdevice -lswscale -lswresample $(PLATFORM_LIBS) -lz
 
 ifeq ($(HAVE_LIBFABRIC),1)
 override CXXFLAGS += -DHAVE_LIBFABRIC=1
@@ -493,12 +517,12 @@ clean_deps:
 
 deps/cpr/build/lib/libcpr.a:
 	mkdir -p deps/cpr/build
-	cd deps/cpr/build && cmake -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DUSE_SYSTEM_CURL=ON -DCPR_FORCE_USE_SYSTEM_CURL=ON -DBUILD_CPR_TESTS=OFF -DCPR_BUILD_TESTS=OFF -DCPR_BUILD_TESTS_SSL=OFF -DCMAKE_AR=`which gcc-ar` -DCMAKE_RANLIB=`which gcc-ranlib` .. && make VERBOSE=1
+	cd deps/cpr/build && cmake -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DUSE_SYSTEM_CURL=ON -DCPR_FORCE_USE_SYSTEM_CURL=ON -DBUILD_CPR_TESTS=OFF -DCPR_BUILD_TESTS=OFF -DCPR_BUILD_TESTS_SSL=OFF -DCMAKE_AR=$(PLATFORM_AR) -DCMAKE_RANLIB=$(PLATFORM_RANLIB) .. && make VERBOSE=1
 
 deps/avcpp/build/src/libavcpp.a:
 	rm -r deps/avcpp/build || true
 	mkdir -p deps/avcpp/build
-	cd deps/avcpp/build && PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DCMAKE_AR=`which gcc-ar` -DCMAKE_RANLIB=`which gcc-ranlib` ..
+	cd deps/avcpp/build && PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DCMAKE_AR=$(PLATFORM_AR) -DCMAKE_RANLIB=$(PLATFORM_RANLIB) ..
 	$(MAKE) -C deps/avcpp/build avcpp-static VERBOSE=1
 
 deps/cuda_loader/cuda_drvapi_dynlink.o: deps/cuda_loader/cuda_drvapi_dynlink.c

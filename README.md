@@ -137,6 +137,23 @@ Public API is contained in [`src/avplumber.hpp`](src/avplumber.hpp).
 
 Example: `library_examples/obs-avplumber-source` - source plugin for [OBS](https://github.com/obsproject/obs-studio) supporting video decoder to texture direct VRAM copy.
 
+### macOS (CPU only)
+
+The graph and the CPU nodes build on macOS; the CUDA nodes do not. With Homebrew's Boost, OpenSSL and
+curl installed, and an FFmpeg built into a prefix, build without CUDA and point the build at that
+prefix:
+
+    make -j`sysctl -n hw.ncpu` HAVE_CUDA=0 \
+        CXXFLAGS="-I<ffmpeg-prefix>/include" \
+        LFLAGS="-L<ffmpeg-prefix>/lib -Wl,-rpath,<ffmpeg-prefix>/lib" \
+        PKG_CONFIG_PATH="<ffmpeg-prefix>/lib/pkgconfig"
+    make -j`sysctl -n hw.ncpu` HAVE_CUDA=0 python_module <the same flags>
+
+The two goals need separate `make` invocations: `python_module` switches the generated node list. The
+Makefile supplies the Darwin differences by itself (no `-rdynamic` or libdl, `ar`/`ranlib` instead of
+`gcc-ar`/`gcc-ranlib`, `-undefined dynamic_lookup` for the extension module); the event layer uses
+kqueue and a self-pipe in place of epoll and eventfd.
+
 ## Developing custom nodes
 
 See [doc/developing_nodes.md](doc/developing_nodes.md)

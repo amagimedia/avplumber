@@ -14,7 +14,11 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
 #include <sys/epoll.h>
+#endif
 #include <unistd.h>
 #include <avcpp/timestamp.h>
 
@@ -41,8 +45,12 @@ protected:
     // Work the loop hands itself (a node yielding after each frame): only its own thread touches it.
     std::deque<Callable> local_todo_;
     // What to run when a descriptor becomes readable, once: the kernel holds the waits
-    // (EPOLLONESHOT), so a pass costs what is ready, not what is waited for.
+    // (EPOLLONESHOT / EV_ONESHOT), so a pass costs what is ready, not what is waited for.
+#ifdef __APPLE__
+    int kq_ = -1;
+#else
     int epoll_fd_ = -1;
+#endif
     std::unordered_map<int, Callable> todo_when_fd_readable_;
     std::mutex todo_when_fd_readable_busy_;
     std::multimap<AVTS, Callable> scheduled_;   // by time; equal times keep the order they were set in
@@ -83,6 +91,14 @@ protected:
     // Readable once more wakes the loop once more. A descriptor closed since its last wait has
     // left the kernel's set by itself, and its number may be a new event's by now.
     void arm(int fd) {
+#ifdef __APPLE__
+        struct kevent wait;
+        EV_SET(&wait, fd, EVFILT_READ, EV_ADD | EV_ONESHOT | EV_ENABLE, 0, 0,
+               reinterpret_cast<void*>(static_cast<intptr_t>(fd)));
+        if (kevent(kq_, &wait, 1, nullptr, 0, nullptr) != 0) {
+            throw Error("event loop: cannot wait for descriptor " + std::to_string(fd) + ": " + strerror(errno));
+        }
+#else
         struct epoll_event wait = {};
         wait.events = EPOLLIN | EPOLLONESHOT;
         wait.data.fd = fd;
@@ -90,10 +106,15 @@ protected:
         if (errno == ENOENT && epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &wait) == 0) return;
         if (errno == EEXIST && epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &wait) == 0) return;
         throw Error("event loop: cannot wait for descriptor " + std::to_string(fd) + ": " + strerror(errno));
+#endif
     }
     void threadFunction() {
         loop_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+#ifdef __APPLE__
+        std::vector<struct kevent> ready(64);
+#else
         std::vector<struct epoll_event> ready(64);
+#endif
         std::vector<Callable> due;
         while (should_work_) {
             passes_.fetch_add(1, std::memory_order_relaxed);
@@ -111,7 +132,18 @@ protected:
                 }
             }
             AVTS before_wait = wallclock.pts();
+#ifdef __APPLE__
+            struct timespec ts;
+            struct timespec *tsp = nullptr;
+            if (timeout_ms >= 0) {
+                ts.tv_sec = timeout_ms / 1000;
+                ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
+                tsp = &ts;
+            }
+            int ret = kevent(kq_, nullptr, 0, ready.data(), static_cast<int>(ready.size()), tsp);
+#else
             int ret = epoll_wait(epoll_fd_, ready.data(), static_cast<int>(ready.size()), timeout_ms);
+#endif
             AVTS diff = timeout_ms>=0 ? (wallclock.pts() - before_wait - timeout_ms) : 0;
             if ( debug_timing_ && ( (ret==0 && abs(diff)>=debug_timing_tolerance_) || (diff>=debug_timing_tolerance_) ) ) {
                 logstream << "kernel is cheating on us! epoll_wait returned after ms diff " << diff << " timeout_ms " << timeout_ms;
@@ -122,7 +154,7 @@ protected:
             }
             if (ret<0) {
                 if (errno == EINTR) continue;
-                throw Error("epoll_wait error in event loop thread");
+                throw Error("event loop: wait error");
             }
             {
                 std::lock_guard<decltype(scheduled_busy_)> lock(scheduled_busy_);
@@ -141,7 +173,11 @@ protected:
                 }
             }
             for (int i=0; i<ret; i++) {
+#ifdef __APPLE__
+                const int fd = static_cast<int>(reinterpret_cast<intptr_t>(ready[i].udata));
+#else
                 const int fd = ready[i].data.fd;
+#endif
                 int64_t blackhole;
                 if (read(fd, &blackhole, sizeof blackhole) < 0 && errno != EAGAIN) continue;   // closed meanwhile
                 Event::consumed(fd);
@@ -171,6 +207,17 @@ public:
         if (debug_timing_) {
             debug_timing_tolerance_ = atoi(envstr);
         }
+#ifdef __APPLE__
+        kq_ = kqueue();
+        if (kq_ < 0) throw Error("event loop: kqueue error");
+        struct kevent wake;
+        EV_SET(&wake, wakeup_.fd(), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0,
+               reinterpret_cast<void*>(static_cast<intptr_t>(wakeup_.fd())));
+        if (kevent(kq_, &wake, 1, nullptr, 0, nullptr) != 0) {
+            close(kq_);
+            throw Error("event loop: kevent error");
+        }
+#else
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         if (epoll_fd_ < 0) throw Error("event loop: epoll_create1 error");
         struct epoll_event wake = {};
@@ -180,6 +227,7 @@ public:
             close(epoll_fd_);
             throw Error("event loop: epoll_ctl error");
         }
+#endif
         delegated_execution_thread_ = start_thread("EventLoop", [this]() {
             threadFunction();
         });
@@ -188,7 +236,11 @@ public:
         should_work_ = false;
         wakeup_.signal();
         delegated_execution_thread_.join();
+#ifdef __APPLE__
+        close(kq_);
+#else
         close(epoll_fd_);
+#endif
         Callable blackhole;
         if (!local_todo_.empty() || todo_.try_dequeue(blackhole)) {
             logstream << "still have something in todo queue when shutting down event loop";
