@@ -24,6 +24,51 @@ the caller.
 Runtime control: `node.object.set <name> request-eof true` ends a live input whose publisher has
 finished: as on `input_rec` (below), it drains the buffered packets, then sends EOF and finishes.
 
+### `decklink_input`
+
+1 output: `av::Packet`
+
+Blackmagic DeckLink SDI/HDMI capture through FFmpeg's `decklink` input device. The FFmpeg in use
+must be built with `--enable-decklink` against the DeckLink SDK (see
+[DeckLink I/O](../README.md#decklink-sdihdmi-io)); without it the node fails to create and says so.
+Packets carry raw video (v210 for `raw_format: "yuv422p10"`, otherwise UYVY 4:2:2) and PCM audio, so
+decode them like any other capture:
+
+    node.add {"type": "decklink_input", "device": "DeckLink SDI 4K", "dst": "capture"}
+    node.add {"type": "demux", "src": "capture", "routing": {"v:0": "video", "a:0": "audio"}}
+    node.add {"type": "dec_video", "src": "video", "dst": "frames"}
+    node.add {"type": "dec_audio", "src": "audio", "dst": "samples"}
+
+The card is selected by the name printed by `ffmpeg -sources decklink`, which the node logs with
+`"list_devices": true` (node creation then stops), not by an index. Unlike `input`, a live capture
+never ends by itself: `eof_mode` is `none` and both timeouts default to waiting forever.
+
+-   `device` (string) - mandatory, display name or unique handle of the card (alias: `url`)
+-   `format_code` (string) - fourcc of the video mode (`ffmpeg -f decklink -list_formats 1 -i <device>`
+    lists them, or pass `"list_formats": true`). Without it the mode is detected from the signal when
+    the node opens, which needs a locked signal
+-   `raw_format` (string, default `auto`) - pixel format the card returns: `auto` and `uyvy422` are
+    8-bit, `yuv422p10` is 10-bit v210 and is what an SDI workflow should use, `argb`, `bgra` and
+    `rgb10` are computer formats
+-   `video_input` (string) - `unset`, `sdi`, `hdmi`, `optical_sdi`, `component`, `composite`, `s_video`
+-   `audio_input` (string) - `unset`, `embedded`, `aes_ebu`, `analog`, `analog_xlr`, `analog_rca`,
+    `microphone`
+-   `channels` (int, 2, 8 or 16, default 2) - number of embedded audio channels to capture
+-   `audio_depth` (int, 16 or 32, default 16) - bits per audio sample
+-   `video_pts`, `audio_pts` (string) - timestamp source: `audio`, `video`, `reference`, `wallclock`,
+    `abs_wallclock`
+-   `timecode_format` (string) - `none`, `rp188vitc`, `rp188vitc2`, `rp188ltc`, `rp188any`, `vitc`,
+    `vitc2`, `serial`, `rp188hfr`; `wait_for_tc` (bool) drops frames until a timecode arrives
+-   `signal_loss_action` (string, default `repeat`) - `none`, `bars` (only in an 8-bit `raw_format`) or
+    `repeat`, which holds the last frame and is the default so that a 10-bit capture keeps sending
+    frames without a signal
+-   `timestamp_align` (duration), `queue_size` (int), `enable_klv` (bool), `teletext_lines` (int),
+    `duplex_mode` (string) - passed to the device as in FFmpeg
+-   `list_formats` (bool) - logs the modes the card supports and stops node creation
+-   `options` (dictionary) - anything else, passed to libavdevice as is
+-   `timeout`, `initial_timeout` (int, seconds, default `-1`) - wait forever for a packet or for the
+    device to open
+
 ### `input_rec`
 
 1 output: `av::Packet`
@@ -919,6 +964,39 @@ Format of text seek table: values as above separated by space, each record in on
 
 Pending seek-table entries are flushed and the canonical seek-table links are
 published when a finite input reaches EOF, including a final partial batch.
+
+### `decklink_output`
+
+1 input: `av::Packet` from `mux`
+
+Blackmagic DeckLink SDI/HDMI playout through FFmpeg's `decklink` output device. The FFmpeg in use
+must be built with `--enable-decklink` against the DeckLink SDK (see
+[DeckLink I/O](../README.md#decklink-sdihdmi-io)).
+
+The muxer takes raw packets, not a bitstream: video must be v210 (`enc_video` with
+`"codec": "v210"` over `yuv422p10le` frames) and audio `pcm_s16le` at 48 kHz with 2, 8 or 16
+channels. The video stream's width, height, frame rate and field order select the output mode, so the
+rate must be an exact SMPTE one (`30000/1001`, not `30`): set it with `force_fps` or a source that
+already carries it. A card whose signal path has no audio may be fed video alone.
+
+    node.add {"type": "mux", "src": ["video_packets", "audio_packets"], "dst": "muxed"}
+    node.add {"type": "decklink_output", "device": "DeckLink SDI 4K", "src": "muxed"}
+
+The card plays each frame on its own clock and buffers about a second of video, so the graph must
+deliver packets at the signal rate; without a `realtime` node or a live input, the buffer fills and
+the whole graph stalls. `preroll` (seconds, default 0.5) covers the start of playout.
+
+-   `device` (string) - mandatory, display name or unique handle of the card (alias: `url`);
+    `"list_devices": true` logs the names and stops node creation
+-   `duplex_mode` (string) - `unset`, `half`, `full`, `one_sub_device_full`, `one_sub_device_half`,
+    `two_sub_device_full`, `four_sub_device_half`
+-   `link` (string) - `unset`, `single`, `dual`, `quad`: SDI link configuration for 4K modes
+-   `sqd` (bool) - square division instead of 2-sample interleave for a dual/quad link
+-   `level_a` (bool) - SMPTE 425 Level A mapping instead of Level B
+-   `timing_offset` (int) - genlock timing offset in pixels
+-   `preroll` (float, seconds), `vanc_queue_size` (int) - as in FFmpeg
+-   `list_formats` (bool) - logs the modes the card supports and stops node creation
+-   `options` (dictionary) - anything else, passed to libavdevice as is
 
 ### `jack_sink`
 

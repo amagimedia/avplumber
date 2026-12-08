@@ -129,6 +129,50 @@ Feature gates:
 -   `HAVE_GL` is auto-enabled when `HAVE_VAAPI=1`
 
 
+### DeckLink (SDI/HDMI) I/O
+
+`decklink_input` and `decklink_output` (see [doc/NODES.md](doc/NODES.md)) use FFmpeg's own DeckLink
+devices; avplumber needs no extra build flag, but the FFmpeg it links against must be built with
+`--enable-decklink` and the Blackmagic DeckLink SDK. Blackmagic publishes the SDK as a zip behind a
+download form, so fetch it from
+[blackmagicdesign.com/support/family/capture-and-playback](https://www.blackmagicdesign.com/support/family/capture-and-playback)
+together with the Desktop Video driver for the host, then:
+
+    # driver: the card and libDeckLinkAPI.so come from this package
+    dpkg -i desktopvideo_*.deb                # or the equivalent for the distribution
+    sudo ldconfig
+    BlackmagicFirmwareUpdater status          # update the card if it says so
+
+    # SDK headers: FFmpeg compiles the SDK's own dispatch source, so the whole include dir is used
+    deps/ffmpeg/install-decklink-sdk.sh ~/Downloads/Blackmagic_DeckLink_SDK_16.6.zip
+
+Blackmagic also publishes a macOS SDK; the steps below apply to either host.
+
+FFmpeg n9.1, the version `deps/ffmpeg/` patches, drives the versioned `*_v14_2_1` DeckLink
+interfaces, which current SDKs still ship: SDK 16.6 was tested end to end on an UltraStudio 4K Mini
+(4Kp60 capture in 8- and 10-bit, playout of v210 with `pcm_s16le`). Point both compile checks at the
+SDK, because configure's decklink probe is C++ and does not see `--extra-cflags` alone:
+
+    /path/to/FFmpeg/configure ... --enable-decklink \
+        --extra-cflags="-I/opt/decklink/include" --extra-cxxflags="-I/opt/decklink/include"
+
+On macOS the include dir is `<SDK>/Mac/include` and the link also needs
+`--extra-libs="-framework CoreFoundation"`, which the SDK's dispatcher uses to load
+`/Library/Frameworks/DeckLinkAPI.framework`. A driver older than the SDK headers logs "Installed
+DeckLink drivers are too old" (16.4 driver with 16.6 headers was tested) and keeps working; SDK
+releases older than 10.11 are rejected by configure. Once FFmpeg is rebuilt,
+`ffmpeg -sources decklink` and `ffmpeg -sinks decklink` list the cards; avplumber addresses a card by
+that name:
+
+    node.add {"type": "decklink_input", "device": "DeckLink SDI 4K", "dst": "capture"}
+    node.add {"type": "decklink_output", "device": "DeckLink SDI 4K", "src": "muxed"}
+
+Note that a running avplumber registers libavdevice's devices at startup, so `input` and `output`
+also accept `"format": "decklink"` with the same options in `"options"`; the device nodes add
+checked option names, a device listing and live-capture defaults. `tests/smoke_decklink.py` captures
+from and plays out to a card.
+
+
 ### Using as a library
 
 avplumber can be built as a static library: `make static_library` will make `libavplumber.a` which your app or library can link to. [`library_examples/obs-avplumber-source/CMakeLists.txt`](library_examples/obs-avplumber-source/CMakeLists.txt) is an example of CMake integration.

@@ -350,6 +350,10 @@ class Output(InternalNode):
     TYPE = "output"
 
 
+class DeckLinkOutput(InternalNode):
+    TYPE = "decklink_output"
+
+
 class MuxNb(InternalNode):
     TYPE = "mux_nb"
 
@@ -375,6 +379,8 @@ class MixerDelivery(InternalNode):
     TYPE = "mixer_delivery"
 class MixerKeyer(InternalNode):
     TYPE = "mixer_keyer"
+class DeckLinkInput(InternalNode):
+    TYPE = "decklink_input"
 class ResampleAudio(InternalNode):
     TYPE = "resample_audio"
 class ResampleAudioForwardChannels(InternalNode):
