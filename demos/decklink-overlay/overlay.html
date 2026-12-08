@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>avplumber lower third</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// One deterministic drawing at time t = frame / fps, scaled to whatever the window is. In a live
+// browser the page animates on its own clock (fps only fixes the timecode's frame field); the
+// headless renderer asks for a frame number instead, so both use the same picture.
+//   ?bg=00ff00  fills the page with a key colour for chroma keying the capture
+//   ?frame=N    draws that frame; without it the page animates in real time
+const params = new URLSearchParams(location.search);
+const fps = parseFloat(params.get("fps") || "30");
+const loopSeconds = parseFloat(params.get("loop") || "4");
+const fixedFrame = params.has("frame") ? parseInt(params.get("frame"), 10) : null;
+const bg = params.get("bg");
+
+const ctx = document.getElementById("c").getContext("2d");
+const baseW = 1920, baseH = 1080;
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function draw(t) {
+  const canvas = ctx.canvas;
+  ctx.setTransform(canvas.width / baseW, 0, 0, canvas.height / baseH, 0, 0);
+  ctx.clearRect(0, 0, baseW, baseH);
+  if (bg) {
+    ctx.fillStyle = "#" + bg;
+    ctx.fillRect(0, 0, baseW, baseH);
+  }
+  const loop = (t % loopSeconds) / loopSeconds;      // 0..1 within the loop
+
+  // Slide in during the first 10% of the loop, hold, slide out over the last 10%.
+  const slide = 1 - Math.min(1, Math.max(0, (loop - 0.9) / 0.1));
+  const boxW = 1180, boxH = 190, boxX = 90 - (1 - slide) * (boxW + 120), boxY = baseH - boxH - 90;
+
+  // Panel
+  ctx.save();
+  roundRect(boxX, boxY, boxW, boxH, 24);
+  // Opaque: the page is keyed out by colour, so a translucent panel would pick up the key.
+  ctx.fillStyle = "rgb(8, 12, 20)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+
+  // Accent bar, breathing
+  const accent = 10 + 8 * (0.5 + 0.5 * Math.sin(loop * Math.PI * 4));
+  ctx.fillStyle = "#22d3ee";
+  roundRect(boxX + 26, boxY + 28, accent, boxH - 56, accent / 2);
+  ctx.fill();
+
+  // ON AIR badge
+  const pulse = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t * Math.PI * 2));
+  ctx.fillStyle = `rgba(239, 68, 68, ${pulse.toFixed(3)})`;
+  ctx.beginPath();
+  ctx.arc(boxX + 96, boxY + 58, 15, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.font = "600 30px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+  ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+  ctx.fillText("ON AIR", boxX + 126, boxY + 69);
+
+  // Title and subtitle
+  ctx.font = "700 58px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("AVPLUMBER", boxX + 100, boxY + 128);
+  ctx.font = "400 30px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+  ctx.fillStyle = "#9fb3c8";
+  ctx.fillText("live SDI + HTML5 overlay", boxX + 100, boxY + 166);
+
+  // Timecode from the page's own clock (or the requested frame)
+  const total = Math.round(t * fps);
+  const ff = total % Math.round(fps);
+  const ss = Math.floor(t) % 60;
+  const mm = Math.floor(t / 60) % 60;
+  const tc = [mm, ss, ff].map(n => String(n).padStart(2, "0")).join(":");
+  ctx.font = "500 44px 'SF Mono', Menlo, Consolas, monospace";
+  ctx.fillStyle = "#22d3ee";
+  ctx.textAlign = "right";
+  ctx.fillText(tc, boxX + boxW - 44, boxY + 118);
+  ctx.textAlign = "left";
+
+  // Loop progress line under the panel
+  ctx.fillStyle = "rgba(34, 211, 238, 0.85)";
+  ctx.fillRect(boxX, boxY + boxH - 6, boxW * loop, 6);
+
+  // A rotating ring, top right, to show the animation is live
+  ctx.save();
+  ctx.translate(baseW - 180, 170);
+  ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.arc(0, 0, 62, t * 2.4, t * 2.4 + Math.PI * 1.35);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function resize() {
+  ctx.canvas.width = window.innerWidth;
+  ctx.canvas.height = window.innerHeight;
+}
+window.addEventListener("resize", resize);
+resize();
+
+if (fixedFrame === null) {
+  const started = performance.now();
+  const tick = () => {
+    draw((performance.now() - started) / 1000);
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+} else {
+  draw(fixedFrame / fps);
+}
+</script>
+</body>
+</html>
