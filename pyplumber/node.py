@@ -205,6 +205,10 @@ class IpcDmabufSink(InternalNode):
     TYPE = "ipc_dmabuf_sink"
 
 
+class IOSurfaceSink(InternalNode):
+    TYPE = "iosurface_sink"
+
+
 class DrmPrimeToCuda(InternalNode):
     TYPE = "drm_prime_to_cuda"
 

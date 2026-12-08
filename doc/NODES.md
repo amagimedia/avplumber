@@ -1360,6 +1360,25 @@ connection. ACK counters reset on reconnection; the received count does
 not. Lifecycle drain markers also count as sent messages. Pending ACKs distinguish
 frames already released by the graph from frames still referenced downstream.
 
+### `iosurface_sink`
+
+1 input: `av::VideoFrame` (pixel format must be `bgra`), macOS only
+
+Copies each frame into a global IOSurface and publishes its ID, for another process to map and
+display (or import into Metal) without copying again — the macOS counterpart of the dma-buf hand-off
+that `ipc_cuda_source` provides on Linux. `demos/iosurface-monitor` maps it with Metal in a window.
+
+    node.add {"type": "iosurface_sink", "src": "frames_bgra", "path": "/tmp/avplumber-iosurface.id"}
+
+-   `src` (string) - input edge, `filter_video` with `"graph": "format=bgra"` (or a `rescale_video`
+    with `"dst_pixel_format": "bgra"`) must be in front of it
+-   `path` (string) - file that receives `<id> <width> <height> <bytes-per-row>`, rewritten when the
+    surface changes; the viewer polls it
+
+The surface is created with `kIOSurfaceIsGlobal`, so the ID alone is enough to look it up in the same
+login session. On other platforms the node exists but fails to create with a message pointing at the
+dma-buf/IPC nodes.
+
 ### `ipc_socket_audio_source`
 
 Receive audio frames over a UNIX domain socket. Expects a simple header followed by interleaved float32 PCM.

@@ -77,6 +77,8 @@ PLATFORM_LIBS =
 # There is no gcc-ar/gcc-ranlib on macOS; clang builds use the toolchain's ar and ranlib.
 PLATFORM_AR := $(shell which ar)
 PLATFORM_RANLIB := $(shell which ranlib)
+# iosurface_sink hands frames to a viewer through an IOSurface.
+override LFLAGS += -framework CoreFoundation -framework IOSurface
 BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
 ifneq ($(BREW_PREFIX),)
 # -idirafter: Homebrew's headers (and its nlohmann/json) must not shadow the bundled ones.
