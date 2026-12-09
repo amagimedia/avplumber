@@ -15,7 +15,7 @@ import os
 import sys
 import time
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from . import clipcache
 from . import config as mixer_config
@@ -1001,11 +1001,13 @@ def _hdr_metadata(r: "mixer_config.Rendition", target) -> dict | None:
 def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, codec: str,
                          enc_format: str, color: dict, output_format=None, hdr_metadata=None,
                          prefix: str = "", group: str = OUTPUT_GROUP, failure_mode: str = "panic",
-                         metal: bool = False) -> None:
+                         metal: bool = False, audio_edge: str | None = None) -> None:
     """``force_fps -> assume_format -> nvenc -> mux -> output``, nodes named ``<prefix or id>_*``.
     An MXL target is packed to v210 on the GPU instead of encoded (``cuda_to_v210`` in place of
     ``assume_format -> nvenc``) and published as the video flow ``r.flow`` of the domain ``r.url``.
-    On the metal backend the frames are VideoToolbox CVPixelBuffers, not CUDA arrays."""
+    On the metal backend the frames are VideoToolbox CVPixelBuffers, not CUDA arrays.
+    *audio_edge* (an ``audio_mixer`` bus, fltp/48 kHz) is encoded alongside the picture and
+    muxed into the same file."""
     name = lambda suffix: f"{prefix or r.id}_{suffix}"  # noqa: E731
     mxl = r.target == "mxl"
     if mxl and metal:
@@ -1019,6 +1021,20 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
     # enc_video show_keyframes; forced-idr makes NVENC's forced picture an IDR). MPEG-TS wraps the
     # large show timestamps the same way on both hosts; an MP4 or FLV would start months in.
     show = os.environ.get("AVP_CLOCK_ORIGIN") == "tai" and output_format == "mpegts"
+    audio_streams = []
+    audio_nodes = []
+    if audio_edge is not None:
+        # The encoder re-blocks the bus's fltp/48 kHz blocks to AAC's 1024-sample frames.
+        audio_streams = [name("audio_encoded")]
+        audio_nodes = [
+            ("ResampleAudio", {"name": name("audio_resample"), "src": audio_edge,
+                               "dst": name("audio_pcm"), "dst_sample_rate": 48_000,
+                               "dst_channel_layout": "stereo", "dst_sample_format": "fltp",
+                               "compensation": 0}),
+            ("EncAudio", {"name": name("audio_encoder"), "src": name("audio_pcm"),
+                          "dst": name("audio_encoded"), "codec": "aac",
+                          "options": {"b": "192k"}}),
+        ]
     add_nodes(avp, api, [
         # The MXL muxer writes each packet to the next grain, so force_fps's constant rate is the flow's.
         ("ForceFPS", {"name": name("fps"), "src": edge, "dst": name("fps"), "fps": mixer_config.rate_text(r.fps)}),
@@ -1036,7 +1052,10 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
                                   "g": gop, "bf": 0, "preset": r.preset,
                                   "tune": "ll", "profile": profile, **dpb_options(r.dpb_size), **color,
                                   **({"forced-idr": 1} if show else {})}})]),
-        ("Mux", {"name": name("mux"), "src": [name("encoded")], "dst": name("muxed"), "ts_sort_wait": 0,
+        *audio_nodes,
+        # With audio, wait long enough for the other stream's packet to interleave them.
+        ("Mux", {"name": name("mux"), "src": [name("encoded"), *audio_streams], "dst": name("muxed"),
+                 "ts_sort_wait": 100 if audio_streams else 0,
                  **({"show_time": True} if show else {})}),
         ("Output", {"name": name("output"), "src": name("muxed"), "url": r.url if mxl else r.target,
                     "format": output_format, **({"options": {"video_flow_id": r.flow}} if mxl else {}),
@@ -1051,7 +1070,8 @@ def _rendition_target(r, working_format, color, backend="cuda"):
 
 
 def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
-                      canvas, working_format: str, color: Color | str = "sdr", backend=None, held=None):
+                      canvas, working_format: str, color: Color | str = "sdr", backend=None, held=None,
+                      audio_edges: Mapping[str, str] | None = None):
     """One encoder per rendition, all fed from the single composited program.
 
     The compositor renders once at the canvas rate, so an extra rendition costs an
@@ -1133,7 +1153,8 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
         if r.target != "janus":
             _build_record_output(avp, api, scaled, r, codec=codec, enc_format=enc_format,
                                  color=target.tags, output_format=options.output_format,
-                                 hdr_metadata=_hdr_metadata(r, target), metal=metal)
+                                 hdr_metadata=_hdr_metadata(r, target), metal=metal,
+                                 audio_edge=(audio_edges or {}).get(r.id))
             continue
         if metal:
             raise NotImplementedError("metal: Janus renditions are not implemented yet")
@@ -1611,6 +1632,22 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     # connects to the source's socket: there is no dma-browser REST service to poll or repaint.
     metal_browser = getattr(options, "backend", "cuda") == "metal"
     importers = () if metal_browser else tuple(f"input_{index}_to_cuda" for index in browsers)
+    # The program audio bus feeds each file rendition's mux and, with Janus, the program output:
+    # an edge has one consumer, so split it when more than one reads it.
+    record_audio: dict[str, str] = {}
+    janus_audio_edge = program_audio_edge
+    if program_audio_edge:
+        records = [r for r in renditions if r.target not in ("janus", "mxl")]
+        readers = [r.id for r in records] + (["janus"] if options.janus_output else [])
+        if len(readers) > 1:
+            branches = [f"program_audio_{name}" for name in readers]
+            avp.addNode(api.Split({"name": "split_program_audio_inputs", "src": program_audio_edge,
+                                   "dst": branches, "group": OUTPUT_GROUP, "on_error": "panic",
+                                   "drop": True}))
+            record_audio = dict(zip((r.id for r in records), branches))
+            janus_audio_edge = branches[-1] if options.janus_output else None
+        else:
+            record_audio = {r.id: program_audio_edge for r in records}
     if options.cuda_ipc_output:
         from pyplumber.node import InternalNode
         sink_type = type("CudaIpcSink", (InternalNode,), {"TYPE": "cuda_ipc_sink"})
@@ -1621,10 +1658,11 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
         listener = _build_renditions(avp, api, options, renditions, feeds, canvas=canvas,
                                      working_format=("bgra" if getattr(options, "backend", "cuda") == "metal"
                                                      else cfg.working_format),
-                                     color=cfg.out_color, backend=mixer.backend, held=held)
+                                     color=cfg.out_color, backend=mixer.backend, held=held,
+                                     audio_edges=record_audio)
     else:
         listener = None   # a metal monitor-only show has no encoder
-    if program_audio_edge and options.janus_output:
+    if janus_audio_edge and options.janus_output:
         from .janus import JanusAudioConfig, build_janus_audio_output
         # Renditions beyond the legacy single audio leg that opt into their own audio_port (e.g.
         # "hdr") get the literal same program audio, duplicated: they encode the same composite as
@@ -1636,18 +1674,18 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             # into the node's "dst", which is what the dependency sort tracks.
             branches = [f"janus_audio_{r.id}_src" for r in duplicates]
             avp.addNode(api.Split({
-                "name": "split_program_audio", "src": program_audio_edge,
-                "dst": [program_audio_edge + "_split", *branches], "group": OUTPUT_GROUP, "on_error": "panic",
+                "name": "split_program_audio", "src": janus_audio_edge,
+                "dst": [janus_audio_edge + "_split", *branches], "group": OUTPUT_GROUP, "on_error": "panic",
                 "drop": True,   # a stopped audio output loses its own audio and holds back no other
             }))
-            program_audio_edge = program_audio_edge + "_split"
+            janus_audio_edge = janus_audio_edge + "_split"
             for r, branch in zip(duplicates, branches):
                 build_janus_audio_output(
                     avp, api, branch,
                     JanusAudioConfig(host=options.janus_host, audio_port=r.audio_port),
                     group=OUTPUT_GROUP, prefix=f"janus_audio_{r.id}")
         build_janus_audio_output(
-            avp, api, program_audio_edge,
+            avp, api, janus_audio_edge,
             JanusAudioConfig(host=options.janus_host),
             group=OUTPUT_GROUP, prefix="janus_audio")
     return _application(avp, mixer, options, input_edges, listener, compositor_inputs=tuple(compositor_inputs),
