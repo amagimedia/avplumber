@@ -5,7 +5,11 @@
 #include <cassert>
 #include <cstdlib>
 #include <thread>
+#ifdef __APPLE__
+#include <pthread.h>
+#else
 #include <sys/prctl.h>
+#endif
 #include <sys/time.h>
 #include <time.h>
 //#include <execinfo.h>
@@ -82,7 +86,13 @@ std::string format_log_line(
 }
 
 void set_thread_name_internal(const char* name) {
+#ifdef __APPLE__
+    // macOS names only the calling thread and truncates past 63 bytes; a name set from another
+    // thread is lost, which only affects diagnostics.
+    pthread_setname_np(name);
+#else
     prctl(PR_SET_NAME, (unsigned long)name, 0, 0, 0);
+#endif
 }
 
 void set_thread_name(const std::string &name) {

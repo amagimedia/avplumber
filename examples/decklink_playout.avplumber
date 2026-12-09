@@ -1,0 +1,35 @@
+# Play a file out to SDI/HDMI. Replace the device name with one from `ffmpeg -sinks decklink`
+# (or run the graph with "list_devices": true on decklink_output to have it logged).
+#
+# The card takes raw packets: v210 video and 48 kHz pcm_s16le audio, with the video frame rate equal
+# to a SMPTE mode (the file's rate here; "force_fps" can impose one). It plays on its own clock and
+# buffers about a second, so the graph is paced by "realtime" and must not run ahead.
+node.add {"type": "input", "group": "playout", "url": "clip.ts", "dst": "packets"}
+node.add {"type": "demux", "group": "playout", "src": "packets",
+          "routing": {"v:0": "v_in", "a:0": "a_in"}}
+node.add {"type": "dec_video", "group": "playout", "src": "v_in", "dst": "v_decoded"}
+node.add {"type": "dec_audio", "group": "playout", "src": "a_in", "dst": "a_decoded", "optional": true}
+
+# The muxer picks the output mode from the video stream's size, frame rate and field order, and the
+# rate must be an exact SMPTE one. force_fps also sets the encoder time base to 1/fps, which is what
+# the muxer compares; without it a transport stream's 1/90000 time base matches no mode.
+node.add {"type": "force_fps", "group": "playout", "src": "v_decoded", "dst": "v_fps", "fps": "25/1"}
+
+node.add {"type": "resample_audio", "group": "playout", "src": "a_decoded", "dst": "a_pcm",
+          "dst_sample_rate": 48000, "dst_channel_layout": "stereo", "dst_sample_format": "s16",
+          "compensation": 0}
+node.add {"type": "filter_video", "group": "playout", "src": "v_fps", "dst": "v_10bit",
+          "graph": "format=yuv422p10le", "dst_pixel_format": "yuv422p10le"}
+
+node.add {"type": "realtime", "group": "playout", "name": "pace_video", "team": "@playout",
+          "src": "v_10bit", "dst": "v_paced"}
+node.add {"type": "realtime", "group": "playout", "name": "pace_audio", "team": "@playout",
+          "src": "a_pcm", "dst": "a_paced"}
+
+node.add {"type": "enc_video", "group": "playout", "src": "v_paced", "dst": "v_packets", "codec": "v210"}
+node.add {"type": "enc_audio", "group": "playout", "src": "a_paced", "dst": "a_packets",
+          "codec": "pcm_s16le"}
+node.add {"type": "mux", "group": "playout", "src": ["v_packets", "a_packets"], "dst": "muxed"}
+node.add {"type": "decklink_output", "group": "playout", "device": "DeckLink SDI 4K", "src": "muxed"}
+
+group.start playout

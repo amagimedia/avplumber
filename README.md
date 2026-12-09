@@ -129,6 +129,89 @@ Feature gates:
 -   `HAVE_GL` is auto-enabled when `HAVE_VAAPI=1`
 
 
+### DeckLink (SDI/HDMI) I/O
+
+`decklink_input` and `decklink_output` (see [doc/NODES.md](doc/NODES.md)) use FFmpeg's own DeckLink
+devices; avplumber needs no extra build flag, but the FFmpeg it links against must be built with
+`--enable-decklink` and the Blackmagic DeckLink SDK. Blackmagic publishes the SDK as a zip behind a
+download form, so fetch it from
+[blackmagicdesign.com/support/family/capture-and-playback](https://www.blackmagicdesign.com/support/family/capture-and-playback)
+together with the Desktop Video driver for the host, then:
+
+    # driver: the card and libDeckLinkAPI.so come from this package
+    dpkg -i desktopvideo_*.deb                # or the equivalent for the distribution
+    sudo ldconfig
+    BlackmagicFirmwareUpdater status          # update the card if it says so
+
+    # SDK headers: FFmpeg compiles the SDK's own dispatch source, so the whole include dir is used
+    deps/ffmpeg/install-decklink-sdk.sh ~/Downloads/Blackmagic_DeckLink_SDK_16.6.zip
+
+Blackmagic also publishes a macOS SDK; the steps below apply to either host.
+
+FFmpeg n9.1, the version `deps/ffmpeg/` patches, drives the versioned `*_v14_2_1` DeckLink
+interfaces, which current SDKs still ship: SDK 16.6 was tested end to end on an UltraStudio 4K Mini
+(4Kp60 capture in 8- and 10-bit, playout of v210 with `pcm_s16le`). Point both compile checks at the
+SDK, because configure's decklink probe is C++ and does not see `--extra-cflags` alone:
+
+    /path/to/FFmpeg/configure ... --enable-decklink \
+        --extra-cflags="-I/opt/decklink/include" --extra-cxxflags="-I/opt/decklink/include"
+
+On macOS the include dir is `<SDK>/Mac/include` and the link also needs
+`--extra-libs="-framework CoreFoundation"`, which the SDK's dispatcher uses to load
+`/Library/Frameworks/DeckLinkAPI.framework`. A driver older than the SDK headers logs "Installed
+DeckLink drivers are too old" (16.4 driver with 16.6 headers was tested) and keeps working; SDK
+releases older than 10.11 are rejected by configure. Once FFmpeg is rebuilt,
+`ffmpeg -sources decklink` and `ffmpeg -sinks decklink` list the cards; avplumber addresses a card by
+that name:
+
+    node.add {"type": "decklink_input", "device": "DeckLink SDI 4K", "dst": "capture"}
+    node.add {"type": "decklink_output", "device": "DeckLink SDI 4K", "src": "muxed"}
+
+Note that a running avplumber registers libavdevice's devices at startup, so `input` and `output`
+also accept `"format": "decklink"` with the same options in `"options"`; the device nodes add
+checked option names, a device listing and live-capture defaults. `tests/smoke_decklink.py` captures
+from and plays out to a card.
+
+
+### DekTec (SDI / SMPTE ST 2110) I/O
+
+`dektec_input` and `dektec_output` (see [doc/NODES.md](doc/NODES.md)) drive DekTec's own `dektec`
+FFmpeg device, which talks to the cards through CDTAPI. The device sources are part of the FFmpeg
+patch series in `deps/ffmpeg/` (taken from
+[DekTec's FFmpeg](https://github.com/dektec-com/ffmpeg-dektec) at tag `n9.1-dektec1`), so the FFmpeg
+built with `deps/ffmpeg/apply.sh` has them once it is configured with `--enable-libcdtapi`.
+Nothing from them is compiled otherwise. CDTAPI is a separate, BSD-3-Clause dependency, found
+through pkg-config, and the DekTec driver (Downloads → SDK at
+[dektec.com](https://www.dektec.com/products/SDK/ffmpeg/)) must be installed on the host. Build
+CDTAPI (`v6.15.0` or newer; pin a tag) and point FFmpeg's configure at its pkg-config directory:
+
+    git clone --branch v6.15.0 https://github.com/dektec-com/cdtapi
+    cmake -S cdtapi -B cdtapi-build -DCMAKE_BUILD_TYPE=Release \
+        -DCDTAPI_BUILD_TESTS=OFF -DCDTAPI_BUILD_EXAMPLES=OFF \
+        -DCMAKE_INSTALL_PREFIX=/opt/cdtapi -DCMAKE_INSTALL_LIBDIR=lib
+    cmake --build cdtapi-build --parallel
+    cmake --install cdtapi-build
+
+    PKG_CONFIG_PATH=/opt/cdtapi/lib/pkgconfig \
+        /path/to/FFmpeg/configure ... --enable-libcdtapi
+
+On a system whose CMake puts libraries under `lib64`, use `-DCMAKE_INSTALL_LIBDIR=lib64` and the
+matching pkg-config directory. A machine without a card can add `-DCDTAPI_SIM_ONLY=ON`, which keeps
+the emulated DTA-2178 that DekTec's own tests use. CDTAPI, and therefore the device, supports Linux
+and Windows only; on macOS the nodes build but no `dektec` device exists, so they fail with a
+message saying so.
+
+Once FFmpeg is rebuilt, `ffmpeg -sources dektec` and `ffmpeg -sinks dektec` list the ports as
+`<serial>:<port>`, which is the name the nodes take (a missing port means port 1):
+
+    node.add {"type": "dektec_input", "device": "2178000132:4", "dst": "capture"}
+    node.add {"type": "dektec_output", "device": "2178000132:4", "src": "muxed"}
+
+`input` and `output` also accept `"format": "dektec"`, with the device options in `"options"`; the
+device nodes add checked option names, a device listing, and live-capture defaults
+(`signal_timeout` and both read timeouts wait forever).
+
+
 ### Using as a library
 
 avplumber can be built as a static library: `make static_library` will make `libavplumber.a` which your app or library can link to. [`library_examples/obs-avplumber-source/CMakeLists.txt`](library_examples/obs-avplumber-source/CMakeLists.txt) is an example of CMake integration.
@@ -136,6 +219,23 @@ avplumber can be built as a static library: `make static_library` will make `lib
 Public API is contained in [`src/avplumber.hpp`](src/avplumber.hpp).
 
 Example: `library_examples/obs-avplumber-source` - source plugin for [OBS](https://github.com/obsproject/obs-studio) supporting video decoder to texture direct VRAM copy.
+
+### macOS (CPU only)
+
+The graph and the CPU nodes build on macOS; the CUDA nodes do not. With Homebrew's Boost, OpenSSL and
+curl installed, and an FFmpeg built into a prefix, build without CUDA and point the build at that
+prefix:
+
+    make -j`sysctl -n hw.ncpu` HAVE_CUDA=0 \
+        CXXFLAGS="-I<ffmpeg-prefix>/include" \
+        LFLAGS="-L<ffmpeg-prefix>/lib -Wl,-rpath,<ffmpeg-prefix>/lib" \
+        PKG_CONFIG_PATH="<ffmpeg-prefix>/lib/pkgconfig"
+    make -j`sysctl -n hw.ncpu` HAVE_CUDA=0 python_module <the same flags>
+
+The two goals need separate `make` invocations: `python_module` switches the generated node list. The
+Makefile supplies the Darwin differences by itself (no `-rdynamic` or libdl, `ar`/`ranlib` instead of
+`gcc-ar`/`gcc-ranlib`, `-undefined dynamic_lookup` for the extension module); the event layer uses
+kqueue and a self-pipe in place of epoll and eventfd.
 
 ## Developing custom nodes
 

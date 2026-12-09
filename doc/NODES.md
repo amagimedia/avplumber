@@ -24,6 +24,98 @@ the caller.
 Runtime control: `node.object.set <name> request-eof true` ends a live input whose publisher has
 finished: as on `input_rec` (below), it drains the buffered packets, then sends EOF and finishes.
 
+### `decklink_input`
+
+1 output: `av::Packet`
+
+Blackmagic DeckLink SDI/HDMI capture through FFmpeg's `decklink` input device. The FFmpeg in use
+must be built with `--enable-decklink` against the DeckLink SDK (see
+[DeckLink I/O](../README.md#decklink-sdihdmi-io)); without it the node fails to create and says so.
+Packets carry raw video (v210 for `raw_format: "yuv422p10"`, otherwise UYVY 4:2:2) and PCM audio, so
+decode them like any other capture:
+
+    node.add {"type": "decklink_input", "device": "DeckLink SDI 4K", "dst": "capture"}
+    node.add {"type": "demux", "src": "capture", "routing": {"v:0": "video", "a:0": "audio"}}
+    node.add {"type": "dec_video", "src": "video", "dst": "frames"}
+    node.add {"type": "dec_audio", "src": "audio", "dst": "samples"}
+
+The card is selected by the name printed by `ffmpeg -sources decklink`, which the node logs with
+`"list_devices": true` (node creation then stops), not by an index. Unlike `input`, a live capture
+never ends by itself: `eof_mode` is `none` and both timeouts default to waiting forever.
+
+-   `device` (string) - mandatory, display name or unique handle of the card (alias: `url`)
+-   `format_code` (string) - fourcc of the video mode (`ffmpeg -f decklink -list_formats 1 -i <device>`
+    lists them, or pass `"list_formats": true`). Without it the mode is detected from the signal when
+    the node opens, which needs a locked signal
+-   `raw_format` (string, default `auto`) - pixel format the card returns: `auto` and `uyvy422` are
+    8-bit, `yuv422p10` is 10-bit v210 and is what an SDI workflow should use, `argb`, `bgra` and
+    `rgb10` are computer formats
+-   `video_input` (string) - `unset`, `sdi`, `hdmi`, `optical_sdi`, `component`, `composite`, `s_video`
+-   `audio_input` (string) - `unset`, `embedded`, `aes_ebu`, `analog`, `analog_xlr`, `analog_rca`,
+    `microphone`
+-   `channels` (int, 2, 8 or 16, default 2) - number of embedded audio channels to capture
+-   `audio_depth` (int, 16 or 32, default 16) - bits per audio sample
+-   `video_pts`, `audio_pts` (string) - timestamp source: `audio`, `video`, `reference`, `wallclock`,
+    `abs_wallclock`
+-   `timecode_format` (string) - `none`, `rp188vitc`, `rp188vitc2`, `rp188ltc`, `rp188any`, `vitc`,
+    `vitc2`, `serial`, `rp188hfr`; `wait_for_tc` (bool) drops frames until a timecode arrives
+-   `signal_loss_action` (string, default `repeat`) - `none`, `bars` (only in an 8-bit `raw_format`) or
+    `repeat`, which holds the last frame and is the default so that a 10-bit capture keeps sending
+    frames without a signal
+-   `timestamp_align` (duration), `queue_size` (int), `enable_klv` (bool), `teletext_lines` (int),
+    `duplex_mode` (string) - passed to the device as in FFmpeg
+-   `list_formats` (bool) - logs the modes the card supports and stops node creation
+-   `options` (dictionary) - anything else, passed to libavdevice as is
+-   `timeout`, `initial_timeout` (int, seconds, default `-1`) - wait forever for a packet or for the
+    device to open
+
+### `dektec_input`
+
+1 output: `av::Packet`
+
+DekTec SDI and SMPTE ST 2110 capture through FFmpeg's `dektec` input device. The FFmpeg in use must
+include DekTec's device sources and be built with `--enable-libcdtapi` against CDTAPI (see
+[DekTec I/O](../README.md#dektec-sdi--smpte-st-2110-io)); without it the node fails to create and
+says so. The sources are in this repository's FFmpeg patch series; CDTAPI and the DekTec driver
+remain external.
+
+On an SDI port the packets carry `yuv422p10le` `wrapped_avframe` video and `pcm_s24le` audio, in as
+many channels as the signal carries (up to 16), so decode them like any other capture. With `v210`
+the video is `v210` packets instead, which can be recorded without a conversion. A SMPTE 2110 port
+is selected with `url:v` and `url:a` and gives the same streams.
+
+    node.add {"type": "dektec_input", "device": "2178000132:4", "dst": "capture"}
+    node.add {"type": "demux", "src": "capture", "routing": {"v:0": "video", "a:0": "audio"}}
+    node.add {"type": "dec_video", "src": "video", "dst": "frames"}
+    node.add {"type": "dec_audio", "src": "audio", "dst": "samples"}
+
+A port is addressed as `<serial>[:<port>]`; without a port the device uses port 1. The names are
+printed by `"list_devices": true` (node creation then stops) and by `ffmpeg -sources dektec`. Unlike
+`input`, a live capture never ends by itself: `signal_timeout` defaults to waiting forever and both
+read timeouts default to `-1`. On a 3G level B port each field is a picture (50 to 60 a second),
+with its own audio.
+
+-   `device` (string) - mandatory, the card's serial number and port (alias: `url`)
+-   `sdi_standard` (string) - the SDI standard to expect, e.g. `HD1080i29_97` or, for 3G level B,
+    `3GB1080p50`; frames of another standard are left out. Unset: the standard the card detects
+-   `v210` (bool, default false) - give SDI video as `v210` packets instead of `wrapped_avframe`
+-   `smpte2038` (bool, default false) - give the ancillary data as an `smpte_2038` data stream
+-   `signal_timeout` (duration, default `-1`) - how long to wait for an SDI signal; negative waits
+    without a limit
+-   `timestamp_align` (duration) - start capture at a multiple of this wall-clock duration
+-   `threads` (string/int, default `auto`) - threads the SDI parser takes a frame apart over
+-   `url:v`, `url:a`, `url:a:0` ... `url:a:7` (string) - SMPTE 2110 stream addresses, e.g.
+    `239.0.0.5:5678`; `nmos` with `nmos_registry` lets a controller choose
+-   `pt` (int) - RTP payload type for SMPTE 2110, 96-127
+-   `sample_rate`, `bps`, `n_channels` (int) - audio format for a SMPTE 2110 audio stream;
+    `sample_rate` is 32000, 44100, 48000 or 96000, `bps` 16 or 24
+-   `nmos_registry`, `nmos_label`, `nmos_host`, `nmos_port`, `nmos_wait` - NMOS registration
+    (`--enable-libcdtapi-nmos`)
+-   `list_devices` (bool) - logs the ports and stops node creation
+-   `options` (dictionary) - anything else, passed to libavdevice as is
+-   `timeout`, `initial_timeout` (int, seconds, default `-1`) - wait forever for a packet or for the
+    device to open
+
 ### `input_rec`
 
 1 output: `av::Packet`
@@ -919,6 +1011,78 @@ Format of text seek table: values as above separated by space, each record in on
 
 Pending seek-table entries are flushed and the canonical seek-table links are
 published when a finite input reaches EOF, including a final partial batch.
+
+### `decklink_output`
+
+1 input: `av::Packet` from `mux`
+
+Blackmagic DeckLink SDI/HDMI playout through FFmpeg's `decklink` output device. The FFmpeg in use
+must be built with `--enable-decklink` against the DeckLink SDK (see
+[DeckLink I/O](../README.md#decklink-sdihdmi-io)).
+
+The muxer takes raw packets, not a bitstream: video must be v210 (`enc_video` with
+`"codec": "v210"` over `yuv422p10le` frames) and audio `pcm_s16le` at 48 kHz with 2, 8 or 16
+channels. The video stream's width, height, frame rate and field order select the output mode, so the
+rate must be an exact SMPTE one (`30000/1001`, not `30`): set it with `force_fps` or a source that
+already carries it. A card whose signal path has no audio may be fed video alone.
+
+    node.add {"type": "mux", "src": ["video_packets", "audio_packets"], "dst": "muxed"}
+    node.add {"type": "decklink_output", "device": "DeckLink SDI 4K", "src": "muxed"}
+
+The card plays each frame on its own clock and buffers about a second of video, so the graph must
+deliver packets at the signal rate; without a `realtime` node or a live input, the buffer fills and
+the whole graph stalls. `preroll` (seconds, default 0.5) covers the start of playout.
+
+-   `device` (string) - mandatory, display name or unique handle of the card (alias: `url`);
+    `"list_devices": true` logs the names and stops node creation
+-   `duplex_mode` (string) - `unset`, `half`, `full`, `one_sub_device_full`, `one_sub_device_half`,
+    `two_sub_device_full`, `four_sub_device_half`
+-   `link` (string) - `unset`, `single`, `dual`, `quad`: SDI link configuration for 4K modes
+-   `sqd` (bool) - square division instead of 2-sample interleave for a dual/quad link
+-   `level_a` (bool) - SMPTE 425 Level A mapping instead of Level B
+-   `timing_offset` (int) - genlock timing offset in pixels
+-   `preroll` (float, seconds), `vanc_queue_size` (int) - as in FFmpeg
+-   `list_formats` (bool) - logs the modes the card supports and stops node creation
+-   `options` (dictionary) - anything else, passed to libavdevice as is
+
+### `dektec_output`
+
+1 input: `av::Packet` from `mux`
+
+DekTec SDI and SMPTE ST 2110 playout through FFmpeg's `dektec` output device. The FFmpeg in use
+must include DekTec's device sources and be built with `--enable-libcdtapi` against CDTAPI (see
+[DekTec I/O](../README.md#dektec-sdi--smpte-st-2110-io)).
+
+The muxer takes `yuv422p10le` `wrapped_avframe` video or `v210`, and `pcm_s24le`, `pcm_s24be` or
+`pcm_s32le` audio at 48 kHz with up to 16 channels; each image goes out with the audio of its time.
+A mux of `v210` packets plays without a conversion, as does an `.sdi` recording copied through the
+graph. The video's width, height, frame rate and field order select the SDI mode, so the rate must
+be an exact SMPTE one (`30000/1001`, not `30`); `sdi_standard` forces one, `3GB...` for 3G level B.
+On a SMPTE 2110 port, `url:v` and `url:a` name the destinations.
+
+    node.add {"type": "mux", "src": ["video_packets", "audio_packets"], "dst": "muxed"}
+    node.add {"type": "dektec_output", "device": "2178000132:4", "src": "muxed"}
+
+The device plays in real time: it fills three quarters of its buffer before it starts sending, so
+the graph must deliver packets at the signal rate (a `realtime` node or a live input). A frame that
+comes too late drains the card; playout then restarts after refilling the buffer, and the node logs
+it.
+
+-   `device` (string) - mandatory, `<serial>[:<port>]` (alias: `url`); `"list_devices": true` logs
+    the ports and stops node creation
+-   `sdi_standard` (string) - force the output standard, e.g. `HD1080i50`, `3GB1080p50`, `12G2160p50`
+-   `threads` (string/int, default `auto`) - threads the SDI builder puts a frame together over
+-   `pf` (string, default `auto`) - `auto`, `8` or `10`: force an 8- or 10-bit output format
+-   `aspp` (int, default 48) - audio samples per RTP packet for SMPTE 2110
+-   `pm` (string, default `block`) - SMPTE 2110 packing mode: `block`, `line`, `general`
+-   `ps` (int) - RTP payload size for SMPTE 2110
+-   `pt` (int) - RTP payload type for SMPTE 2110, 96-127
+-   `sch` (string, default `gapped`) - SMPTE 2110 scheduling mode: `gapped`, `linear`
+-   `url:v`, `url:a`, `url:a:0` ... `url:a:7` (string) - SMPTE 2110 destinations
+-   `nmos_registry`, `nmos_label`, `nmos_host`, `nmos_port` - NMOS registration
+    (`--enable-libcdtapi-nmos`)
+-   `list_devices` (bool) - logs the ports and stops node creation
+-   `options` (dictionary) - anything else, passed to libavdevice as is
 
 ### `jack_sink`
 

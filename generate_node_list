@@ -22,9 +22,10 @@ if [ -f src/edge_types.hpp ]; then
 fi
 
 for fn in $*; do
-    sed -e 's/^DECLNODE(\([^, ]\+\), *\([^) ]\+\)).*/class \2;/; t; d' < $fn
-    sed -e 's/^DECLNODE_ATD\(_RAW\)\{0,1\}\(_ALIAS\)\{0,1\}(\([^, ]\+\), *\([^) ]\+\)).*/std::shared_ptr<Node> createNodeATD_\4(NodeCreationInfo\&);\ntemplate<typename> class \4;/; t; d' < $fn
-    sed -e 's/^DECLNODE_ATD_TYPES\(_ALIAS\)\{0,1\}(\([^, ]\+\), *\([^) ,]\+\)\(.*\)).*/std::shared_ptr<Node> createNodeATD_\3(NodeCreationInfo\&);\ntemplate<typename> class \3;/; t; d' < $fn
+    # perl, not sed: BSD sed reads the `t; d` idiom differently (macOS).
+    perl -ne 's/^DECLNODE\([^, ]+, *([^) ]+)\).*/class $1;\n/ && print' < "$fn"
+    perl -ne 's/^DECLNODE_ATD(?:_RAW)?(?:_ALIAS)?\([^, ]+, *([^) ]+)\).*/std::shared_ptr<Node> createNodeATD_$1(NodeCreationInfo\&);\ntemplate<typename> class $1;\n/ && print' < "$fn"
+    perl -ne 's/^DECLNODE_ATD_TYPES(?:_ALIAS)?\([^, ]+, *([^) ,]+)(.*)\).*/std::shared_ptr<Node> createNodeATD_$1(NodeCreationInfo\&);\ntemplate<typename> class $1;\n/ && print' < "$fn"
 done
 
 echo 'void initFactories(std::unordered_map<std::string, NodeFactoryFunction> &factories) {'

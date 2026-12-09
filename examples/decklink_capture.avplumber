@@ -1,0 +1,21 @@
+# Capture SDI/HDMI to a file. Replace the device name with one from `ffmpeg -sources decklink`
+# (or run the graph with "list_devices": true on decklink_input to have it logged).
+#
+# The input needs a locked signal: without "format_code" the card detects the mode when the node
+# opens. "raw_format": "yuv422p10" keeps 10-bit SDI; the packets are v210, decoded below as usual.
+node.add {"type": "decklink_input", "group": "capture", "name": "sdi_in",
+          "device": "DeckLink SDI 4K", "raw_format": "yuv422p10", "channels": 2, "dst": "captured"}
+
+node.add {"type": "demux", "group": "capture", "src": "captured",
+          "routing": {"v:0": "v_captured", "a:0": "a_captured"}}
+node.add {"type": "dec_video", "group": "capture", "src": "v_captured", "dst": "v_frames"}
+node.add {"type": "dec_audio", "group": "capture", "src": "a_captured", "dst": "a_samples", "optional": true}
+
+node.add {"type": "enc_video", "group": "capture", "src": "v_frames", "dst": "v_encoded",
+          "codec": "libx264", "options": {"preset": "veryfast", "crf": 23}}
+node.add {"type": "enc_audio", "group": "capture", "src": "a_samples", "dst": "a_encoded", "codec": "aac"}
+node.add {"type": "mux", "group": "capture", "src": ["v_encoded", "a_encoded"], "dst": "muxed"}
+node.add {"type": "output", "group": "capture", "format": "mpegts", "url": "decklink_capture.ts",
+          "src": "muxed"}
+
+group.start capture

@@ -74,3 +74,22 @@ def run_script():
         return subprocess.run([sys.executable, str(script), *map(str, args)],
                               capture_output=True, text=True, timeout=timeout, env=env)
     return run
+
+
+@pytest.fixture
+def require_device_node():
+    """Skip unless the linked FFmpeg has the libavdevice device behind a device node
+    (decklink_*, dektec_*). The probe creates the node with `list_devices`, which logs the
+    devices and stops node creation; a missing device fails first, with "this FFmpeg has no"."""
+    def require(node_class, parameters):
+        pytest.importorskip("_avplumber")
+        from pyplumber import AVPlumber
+        avp = AVPlumber()
+        try:
+            with pytest.raises(RuntimeError) as exc:
+                avp.addNode(node_class({**parameters, "list_devices": True}), early_create=True)
+        finally:
+            avp.shutdown()
+        if "this FFmpeg has no" in str(exc.value):
+            pytest.skip("the linked FFmpeg lacks the device")
+    return require
