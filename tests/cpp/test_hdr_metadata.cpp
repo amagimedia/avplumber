@@ -13,23 +13,42 @@ int main() {
     AVCodecContext *ctx = avcodec_alloc_context3(nullptr);
     assert(ctx);
     attachHdrMetadata(ctx, md);
+    const uint8_t *mastering_data = nullptr;
+    const uint8_t *light_data = nullptr;
+    size_t mastering_got = 0, light_got = 0;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 2, 100)
     assert(ctx->nb_decoded_side_data == 2);
     const AVFrameSideData *mastering = av_frame_side_data_get(ctx->decoded_side_data, ctx->nb_decoded_side_data,
                                                               AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
     const AVFrameSideData *light = av_frame_side_data_get(ctx->decoded_side_data, ctx->nb_decoded_side_data,
                                                           AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
     assert(mastering && light);
-    size_t mastering_size = 0, light_size = 0;
-    av_free(av_mastering_display_metadata_alloc_size(&mastering_size));
+    mastering_data = mastering->data;
+    light_data = light->data;
+    mastering_got = mastering->size;
+    light_got = light->size;
+#else
+    assert(ctx->nb_coded_side_data == 2);
+    const AVPacketSideData *mastering = av_packet_side_data_get(ctx->coded_side_data, ctx->nb_coded_side_data,
+                                                                AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    const AVPacketSideData *light = av_packet_side_data_get(ctx->coded_side_data, ctx->nb_coded_side_data,
+                                                            AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+    assert(mastering && light);
+    mastering_data = mastering->data;
+    light_data = light->data;
+    mastering_got = mastering->size;
+    light_got = light->size;
+#endif
+    size_t light_size = 0;
     av_free(av_content_light_metadata_alloc(&light_size));
-    assert(mastering->size == mastering_size && light->size == light_size);
-    const auto *mdm = reinterpret_cast<const AVMasteringDisplayMetadata *>(mastering->data);
+    assert(mastering_got == masteringDisplayBytes() && light_got == light_size);
+    const auto *mdm = reinterpret_cast<const AVMasteringDisplayMetadata *>(mastering_data);
     assert(mdm->has_primaries && mdm->has_luminance);
     assert(mdm->display_primaries[0][0].num == 35400 && mdm->display_primaries[0][0].den == 50000);   // 0.708
     assert(mdm->white_point[0].num == 15635 && mdm->white_point[1].num == 16450);                    // D65
     assert(mdm->max_luminance.num == 10000000 && mdm->max_luminance.den == 10000);                   // 1000 nits
     assert(mdm->min_luminance.num == 1);                                                              // 0.0001 nits
-    const auto *cll = reinterpret_cast<const AVContentLightMetadata *>(light->data);
+    const auto *cll = reinterpret_cast<const AVContentLightMetadata *>(light_data);
     assert(cll->MaxCLL == 1000 && cll->MaxFALL == 400);
     avcodec_free_context(&ctx);
 

@@ -217,6 +217,28 @@ protected:
         frame->color_range = AVCOL_RANGE_MPEG;
     }
 
+    // copySourceProps brings the source's side data with it. A canvas that declares its own
+    // colour must not keep side data that describes the source's colour. libavutil 59.53 names
+    // that set; earlier libraries list the color-dependent types they have.
+    static void dropColorDependentSideData(AVFrame *frame) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 53, 100)
+        av_frame_side_data_remove_by_props(&frame->side_data, &frame->nb_side_data,
+                                           AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
+#else
+        const AVFrameSideDataType types[] = {
+            AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+            AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+            AV_FRAME_DATA_ICC_PROFILE,
+            AV_FRAME_DATA_DYNAMIC_HDR_PLUS,
+            AV_FRAME_DATA_DYNAMIC_HDR_VIVID,
+            AV_FRAME_DATA_DOVI_RPU_BUFFER,
+            AV_FRAME_DATA_DOVI_METADATA,
+        };
+        for (AVFrameSideDataType type : types)
+            av_frame_remove_side_data(frame, type);
+#endif
+    }
+
     /// `configured_changed`: the configured layers differ from those the layer log last reported.
     /// A subclass's per-tick change to the merged layers (the mixer slots' zoom), on the render thread.
     virtual void adjustLayers(std::vector<LayerSpec> &, av::Timestamp, const std::vector<const av::VideoFrame *> &) {}
@@ -361,8 +383,7 @@ protected:
         }
         setCanvasColor(outf.raw());
         if (hasCanvasColor())
-            av_frame_side_data_remove_by_props(&outf.raw()->side_data, &outf.raw()->nb_side_data,
-                                               AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
+            dropColorDependentSideData(outf.raw());
         outf.setPts(pts);
 
         if (hand_off_) {

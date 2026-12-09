@@ -6,6 +6,7 @@
 #include "../../avbuffer.hpp"
 #include "../../hwaccel.hpp"
 #include "cuda_rect_draw.hpp"
+#include "../../frame_alpha_mode.hpp"
 #include "cuda_rect_texture.h"
 
 extern "C" {
@@ -98,7 +99,9 @@ inline void copySourceProps(av::VideoFrame &outf, const av::VideoFrame &src, con
     // Nor does a canvas inherit an alpha source's alpha: it has no alpha planes, and tagged
     // premultiplied it would be taken for an alpha layer that lost them (CudaRectDraw's guard).
     // A flatten node tags its own output after this.
+#if AVP_HAVE_FRAME_ALPHA_MODE
     outf.raw()->alpha_mode = AVALPHA_MODE_UNSPECIFIED;
+#endif
     av_dict_set(&outf.raw()->metadata, kAlphaRectsKey, nullptr, 0);
 }
 
