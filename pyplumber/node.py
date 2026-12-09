@@ -209,6 +209,30 @@ class IOSurfaceSink(InternalNode):
     TYPE = "iosurface_sink"
 
 
+class IOSurfaceSource(InternalNode):
+    TYPE = "iosurface_source"
+
+
+class MetalTestPattern(InternalNode):
+    TYPE = "metal_test_pattern"
+
+
+class MetalRectOverlay(InternalNode):
+    TYPE = "metal_rect_overlay"
+
+
+class MetalCompositor(InternalNode):
+    TYPE = "metal_compositor"
+
+
+class MetalUpload(InternalNode):
+    TYPE = "metal_upload"
+
+
+class MetalTransition(InternalNode):
+    TYPE = "metal_transition"
+
+
 class DrmPrimeToCuda(InternalNode):
     TYPE = "drm_prime_to_cuda"
 

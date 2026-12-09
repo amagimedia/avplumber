@@ -140,7 +140,10 @@ class MixerGraphBuilder:
         self.vmm_slots = vmm_slots
         self.working_format = working_format
         self.color = Color.parse(color)
-        self.color.validate_format(working_format)
+        # The Metal canvas is BGRA, which the mixer's YUV storage validation does not list.
+        self.metal = self.backend.name == "metal"
+        if not self.metal:
+            self.color.validate_format(working_format)
         self.wipe_color = Color.parse(wipe_color) if wipe_color is not None else None
         if self.wipe_color is not None and self.wipe_color != Color():
             raise ValueError("Alpha wipes currently require SDR; HDR alpha decode is unsupported")
@@ -718,6 +721,10 @@ class MixerGraphBuilder:
         return dict(source.color.tags) if graph == source.color.setparams else None
 
     def _color_edge(self, source, edge, label, graph=None):
+        if self.metal:
+            # The Metal compositor reads BGRA VideoToolbox frames: the source chain already
+            # converted them, and a CPU filter cannot sit on that edge.
+            return edge
         graph = graph or self._color_graph(source)
         if not source.packed_rgb and source.color_tagged and graph == source.color.setparams:
             return edge

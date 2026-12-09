@@ -4,7 +4,9 @@
 namespace avp::mixer {
 
 TransitionControl transitionControl(const std::string& backend) {
-    if (backend == "cuda") return cuda::fadeCommand;
+    // The commands carry their target, but the metal transition node reads only command/argument
+    // and ignores it, so the CUDA fade/dip schedule is reusable as is.
+    if (backend == "cuda" || backend == "metal") return cuda::fadeCommand;
     throw Error("mixer: unsupported backend: " + backend);
 }
 

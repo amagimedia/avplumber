@@ -102,7 +102,9 @@ public:
                 frmctx->sw_format = enc_.raw()->pix_fmt;
                 frmctx->width = enc_.raw()->width;
                 frmctx->height = enc_.raw()->height;
-                frmctx->format = AV_PIX_FMT_CUDA; // TODO deduce from somewhere
+                // CUDA for NVENC, VideoToolbox for the macOS encoder.
+                frmctx->format = hwaccel_->hardwarePixelFormat();
+                if (frmctx->format == AV_PIX_FMT_NONE) frmctx->format = AV_PIX_FMT_CUDA;
                 enc_.raw()->pix_fmt = frmctx->format;
                 int r = av_hwframe_ctx_init(enc_.raw()->hw_frames_ctx);
                 if (r != 0) {

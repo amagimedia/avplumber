@@ -77,8 +77,8 @@ PLATFORM_LIBS =
 # There is no gcc-ar/gcc-ranlib on macOS; clang builds use the toolchain's ar and ranlib.
 PLATFORM_AR := $(shell which ar)
 PLATFORM_RANLIB := $(shell which ranlib)
-# iosurface_sink hands frames to a viewer through an IOSurface.
-override LFLAGS += -framework CoreFoundation -framework IOSurface
+# IOSurface hand-off and the Metal compositor (src/metal/*.mm).
+override LFLAGS += -framework CoreFoundation -framework IOSurface -framework Metal -framework CoreVideo -framework Foundation
 BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
 ifneq ($(BREW_PREFIX),)
 # -idirafter: Homebrew's headers (and its nlohmann/json) must not shadow the bundled ones.
@@ -105,6 +105,12 @@ SRCDIR = src
 
 NODES_SRC = $(shell find $(SRCDIR)/nodes -maxdepth 1 -name '*.cpp')
 PYTHON_NODE_SRCS = $(shell find $(SRCDIR)/nodes/python -maxdepth 1 -name '*.cpp')
+# Objective-C++ sources (Metal/VideoToolbox) are macOS-only and listed explicitly: the node glob
+# above sees .cpp only.
+ifeq ($(UNAME_S),Darwin)
+METAL_SRC = $(wildcard $(SRCDIR)/metal/*.mm)
+METAL_OBJS = $(patsubst %.mm,objs/%.o,$(METAL_SRC))
+endif
 
 # Out-of-tree nodes are injected after the optional CUDA/PTX helpers and built-in
 # source lists are defined. See the EXTRA_NODES_MK include near CPPSRC_LIB.
@@ -418,7 +424,7 @@ override CXXFLAGS += $(addprefix -I,$(EXTRA_NODES_INCLUDES))
 
 EXE = avplumber
 STATIC_LIBRARY = libavplumber.a
-CPPSRC_LIB = $(addprefix src/,$(CPPSRC)) $(nodes_list_file) $(NODES_SRC) $(BYTETRACK_SRC)
+CPPSRC_LIB = $(addprefix src/,$(CPPSRC)) $(nodes_list_file) $(NODES_SRC) $(METAL_SRC) $(BYTETRACK_SRC)
 CPPSRC_EXE = src/main.cpp $(CPPSRC_LIB)
 # Python extension translation units (not linked into the avplumber binary/static library).
 CPPSRC_PYTHON = src/avplumber_pybind.cpp
@@ -431,7 +437,7 @@ PYTHON_MODULE := _avplumber$(PYTHON_EXT_SUFFIX)
 # Build python-specific variants for translation units that depend on PYTHON_MODULE.
 PYTHON_MODULE_DEFINE_SRCS = src/avplumber.cpp src/graph_mgmt.cpp $(PYTHON_NODE_SRCS)
 PYTHON_MODULE_DEFINE_OBJS = $(patsubst src/%.cpp,objs/python/src/%.o,$(PYTHON_MODULE_DEFINE_SRCS))
-PYTHON_MODULE_COMMON_OBJS = $(filter-out $(patsubst %.cpp,objs/%.o,$(PYTHON_MODULE_DEFINE_SRCS)),$(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB)))
+PYTHON_MODULE_COMMON_OBJS = $(filter %.o,$(filter-out $(patsubst %.cpp,objs/%.o,$(PYTHON_MODULE_DEFINE_SRCS)),$(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB)))) $(METAL_OBJS)
 PYTHON_MODULE_OBJS = $(PYTHON_MODULE_COMMON_OBJS) $(PYTHON_MODULE_DEFINE_OBJS) objs/src/app_version.o $(patsubst %.cpp,objs/%.o,$(CPPSRC_PYTHON))
 
 DEPFLAGS = -MT $@ -MMD -MP -MF $(DEPDIR)/$*.Td
@@ -453,9 +459,15 @@ $(patsubst %.cpp,objs/%.o,$(CPPSRC_PYTHON)): objs/%.o: %.cpp
 	$(CXX) $(CXXFLAGS) $(PYTHON_MODULE_EXTRA_CXXFLAGS) -DPYTHON_MODULE $(DEPFLAGS) -c -o $@ $<
 	$(POSTCOMPILE)
 
-$(patsubst %.cpp,objs/%.o,$(CPPSRC_COMPILE)): objs/%.o: %.cpp
+$(filter %.o,$(patsubst %.cpp,objs/%.o,$(CPPSRC_COMPILE))): objs/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
+	$(POSTCOMPILE)
+
+# Objective-C++ (Metal/VideoToolbox), macOS only.
+$(METAL_OBJS): objs/%.o: %.mm
+	@mkdir -p $(dir $@)
+	$(CXX) -x objective-c++ $(CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 	$(POSTCOMPILE)
 
 # Own dependency files under objs/python: these translation units are compiled twice (once
@@ -486,13 +498,13 @@ objs/src/nodes/mixer_compositor.o $(nodes_list_file): $(vmm_stamp)
 $(nodes_list_file): ./generate_node_list Makefile src/edge_types.hpp $(NODES_SRC)
 	./generate_node_list $(NODES_SRC) > $(nodes_list_file)
 
-$(EXE): $(patsubst %.cpp,objs/%.o,$(CPPSRC_EXE)) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
+$(EXE): $(filter %.o,$(patsubst %.cpp,objs/%.o,$(CPPSRC_EXE))) $(METAL_OBJS) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
 	$(CXX) $(CXXFLAGS) $(LFLAGS) -o $@ $^ $(LIBS_FLAGS)
 
 build: $(EXE) compile_flags.txt
 
 
-$(STATIC_LIBRARY): $(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB)) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
+$(STATIC_LIBRARY): $(filter %.o,$(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB))) $(METAL_OBJS) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
 	@rm -f $@.tmp
 	ar -rcs $@.tmp $^
 	mv -f $@.tmp $@
@@ -540,5 +552,5 @@ objs/src/rest_client.o: deps/cpr/build/lib/libcpr.a
 
 .PRECIOUS: objs/%.d
 
-include $(wildcard $(patsubst %.cpp,objs/%.d,$(CPPSRC_COMPILE) $(CPPSRC_PYTHON)))
+include $(wildcard $(filter %.d,$(patsubst %.cpp,objs/%.d,$(CPPSRC_COMPILE) $(CPPSRC_PYTHON))) $(patsubst %.mm,objs/%.d,$(METAL_SRC)))
 include $(wildcard $(patsubst %.o,%.d,$(PYTHON_MODULE_DEFINE_OBJS)))

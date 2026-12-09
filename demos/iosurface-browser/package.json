@@ -1,0 +1,14 @@
+{
+  "name": "avplumber-iosurface-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Publish an Electron/Chromium page as IOSurfaces into avplumber's iosurface_source",
+  "main": "main.js",
+  "scripts": {
+    "build": "./build.sh",
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "44.11.6"
+  }
+}

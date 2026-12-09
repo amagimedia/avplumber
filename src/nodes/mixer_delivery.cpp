@@ -21,11 +21,11 @@ public:
         auto* frame = this->source_->peek(100);
         if (!frame) return;
         // Parse before publication so malformed lineage cannot silently report perfect delivery.
-        auto lineage = frame->isValid() ? avp::mixer::sourceFrames(frame->raw()) : avp::mixer::SourceFrames{};
+        auto lineage = hasVideoData(*frame) ? avp::mixer::sourceFrames(frame->raw()) : avp::mixer::SourceFrames{};
         for (auto& [name, frames] : lineage)
             if (on_change_.count(name)) for (auto& capture : frames) capture.period_ns = 0;
         if (this->edgeSink()->tryPutForRetry(*frame)) {
-            if (frame->isValid() && frame->pts().isValid()) {
+            if (hasVideoData(*frame) && frame->pts().isValid()) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (enabled_) delivery_.observe(frame->pts().timestamp({1, 1000000000}), period_ns_, lineage);
                 if (!trace_source_.empty()) {

@@ -248,7 +248,9 @@ protected:
         publishHealth();
     }
     bool handleFrame(OutputFrame &frm, const av::Packet &pkt) {
-        if (!frm) {
+        // avcpp's operator bool needs data[0]; a VideoToolbox frame carries its CVPixelBuffer in
+        // data[3] instead, so test the frame object rather than operator bool.
+        if (frm.isNull()) {
             return false;
         }
         if (!pkt.isKeyPacket() && (last_pts_.isValid() && (last_pts_ > frm.pts()))) {
@@ -571,6 +573,24 @@ public:
                 const enum AVPixelFormat *p;
                 for (p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
                     if (*p == self.pixel_format_) {
+                        if (*p == AV_PIX_FMT_VIDEOTOOLBOX) {
+                            // VideoToolbox owns its CVPixelBuffer pool: the NVDEC surface gate and
+                            // its CUDA pool accounting do not apply. Let FFmpeg build the frames
+                            // context from the VT device.
+                            if (self.hwaccel_) {
+                                int r = avcodec_get_hw_frames_parameters(cc, self.hwaccel_->refDeviceContext(), *p, &cc->hw_frames_ctx);
+                                if (r < 0) {
+                                    logstream << "Failed to set up VideoToolbox frames: " << av::error2string(r);
+                                    return AV_PIX_FMT_NONE;
+                                }
+                                r = av_hwframe_ctx_init(cc->hw_frames_ctx);
+                                if (r < 0) {
+                                    logstream << "Failed to init VideoToolbox frames: " << av::error2string(r);
+                                    return AV_PIX_FMT_NONE;
+                                }
+                            }
+                            return *p;
+                        }
                         if (self.surface_gate_ && !self.reservePool(cc))
                             return AV_PIX_FMT_NONE;
                         #if 0 // not really needed

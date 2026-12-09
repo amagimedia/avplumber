@@ -91,7 +91,7 @@ int MixerOrchestrator::selectWipe(const std::vector<const av::VideoFrame*>& fram
     if (state_->transition_mode != MixerState::TransitionMode::Wipe) return state_->wipe_on_air ? active : 0;
     const auto pts = [&](int input) {
         const auto* frame = frames.at(input);
-        return frame && frame->isValid() && frame->pts().isValid()
+        return frame && hasVideoData(*frame) && frame->pts().isValid()
             ? frame->pts().timestamp({1, 1000000000}) : int64_t(0);
     };
     if (state_->take_phase == MixerState::TakePhase::WipeReady) {

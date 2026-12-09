@@ -154,13 +154,16 @@ Makefile supplies the Darwin differences by itself (no `-rdynamic` or libdl, `ar
 `gcc-ar`/`gcc-ranlib`, `-undefined dynamic_lookup` for the extension module); the event layer uses
 kqueue and a self-pipe in place of epoll and eventfd.
 
-`iosurface_sink` and `demos/iosurface-monitor` show a card capture in a local window without
-encoding or copying: each frame is written once into an IOSurface and the viewer binds that surface
-as a Metal texture (see the node in [doc/NODES.md](doc/NODES.md)). Build the viewer's window once with
+`iosurface_sink` / `iosurface_source` and `demos/iosurface-monitor` are the macOS counterpart of the
+DMA-BUF path: frames cross a local socket as IOSurfaces, a Mach port carries the handle, and the
+consumer acknowledges each frame after it is done with it (see [doc/iosurface.md](doc/iosurface.md)).
+The sink serves a viewer that binds the surface directly as a Metal texture; the source receives
+surfaces from an Electron/Chromium producer (`demos/iosurface-browser`). Build the viewer once with
 `demos/iosurface-monitor/build.sh`, then run
 `demos/iosurface-monitor/monitor.py --device <card> --seconds 20` (add `--overlay` for the offscreen
-HTML5 lower third). CALayer's `contents = IOSurfaceRef` no longer composites on current macOS, so the
-viewer uses a `CAMetalLayer` and draws a textured quad.
+HTML5 lower third; `--file` keeps the legacy publish-file hand-off). CALayer's
+`contents = IOSurfaceRef` no longer composites on current macOS, so the viewer uses a `CAMetalLayer`
+and draws a textured quad.
 
 ## Developing custom nodes
 

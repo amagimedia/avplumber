@@ -108,9 +108,14 @@ def conversion_graph(target, pixel_format, *, source=None, source_format=None,
                            tonemap=tonemap, sdr_white=sdr_white, hdr_peak=hdr_peak, desat=desat, param=param)
 
 
-def default_codec(pixel_format):
-    """The NVENC codec of an output that names none: HEVC for 10-bit storage, else H.264."""
-    return "hevc_nvenc" if pixel_format in TEN_BIT_FORMATS else "h264_nvenc"
+def default_codec(pixel_format, backend="cuda"):
+    """The codec of an output that names none: HEVC for 10-bit storage, else H.264.
+    NVENC on CUDA; on the macOS metal backend HEVC takes the BGRA canvas VideoToolbox
+    frames directly (h264_videotoolbox would need an NV12 conversion first)."""
+    ten_bit = pixel_format in TEN_BIT_FORMATS
+    if backend == "metal":
+        return "hevc_videotoolbox"
+    return "hevc_nvenc" if ten_bit else "h264_nvenc"
 
 
 def rendition_format(canvas_format, codec, color, profile=""):
@@ -124,10 +129,11 @@ def rendition_format(canvas_format, codec, color, profile=""):
 
 def rendition_color(canvas, codec, requested=None, tonemap=""):
     canvas = Color.parse(canvas)
-    if codec not in ("h264_nvenc", "hevc_nvenc", "v210"):
+    if codec not in ("h264_nvenc", "hevc_nvenc", "h264_videotoolbox", "hevc_videotoolbox", "v210"):
         raise ValueError(f"unsupported mixer output codec {codec!r}")
-    color = Color.parse(requested) if requested is not None else (Color() if tonemap or codec == "h264_nvenc" else canvas)
-    if codec == "h264_nvenc" and color.transfer != "sdr":
+    h264 = codec in ("h264_nvenc", "h264_videotoolbox")
+    color = Color.parse(requested) if requested is not None else (Color() if tonemap or h264 else canvas)
+    if h264 and color.transfer != "sdr":
         raise ValueError("H.264 renditions require SDR; use HEVC Main10 for HLG/PQ")
     if tonemap and color.transfer != "sdr":
         raise ValueError("rendition.tonemap requests SDR and contradicts the output color")

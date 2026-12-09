@@ -1,9 +1,9 @@
 """SDI in, zero-copy IOSurface out: a local window shows the capture without a pixel copy.
 
-avplumber's `iosurface_sink` copies each frame once into a global IOSurface and publishes its ID;
-the native viewer (`build.sh`) maps that surface by ID and hands it to CoreAnimation as the window
-layer's contents. This is the macOS counterpart of the Linux dma-buf hand-off: no encoder, no socket
-payload, no JPEG.
+`iosurface_sink` serves the viewer over a Unix socket: each frame is a `SurfaceInfo` plus an
+IOSurface Mach right, and the viewer acknowledges it after the GPU presents it. This is the macOS
+counterpart of the Linux dma-buf hand-off. `--file` keeps the legacy mode that copies each frame
+once into a global IOSurface and publishes its ID for the viewer to poll.
 
     ./build.sh                       # once
     PYTHONPATH=. python3 monitor.py --device "UltraStudio 4K Mini" --seconds 20
@@ -34,7 +34,12 @@ def main():
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--fps", default="30/1")
-    parser.add_argument("--publish", default="/tmp/avplumber-iosurface.id")
+    parser.add_argument("--socket", default="/tmp/avplumber-iosurface.sock",
+                        help="socket the sink serves and the viewer connects to")
+    parser.add_argument("--file", action="store_true",
+                        help="use the legacy publish-file hand-off instead of the socket")
+    parser.add_argument("--publish", default="/tmp/avplumber-iosurface.id",
+                        help="publish file for --file")
     parser.add_argument("--overlay", action="store_true",
                         help="composite the offscreen HTML5 overlay before publishing")
     parser.add_argument("--no-viewer", action="store_true",
@@ -44,10 +49,11 @@ def main():
     viewer_path = HERE / "viewer"
     if not args.no_viewer and not viewer_path.exists():
         parser.error(f"{viewer_path} is missing: run {HERE / 'build.sh'} first")
-    try:
-        os.unlink(args.publish)
-    except FileNotFoundError:
-        pass
+    if args.file:
+        try:
+            os.unlink(args.publish)
+        except FileNotFoundError:
+            pass
 
     overlay_source = None
     viewer = None
@@ -56,7 +62,9 @@ def main():
     fifo = "/tmp/avplumber-overlay.raw"
     try:
         if not args.no_viewer:
-            viewer = subprocess.Popen([str(viewer_path), args.publish, str(args.seconds)])
+            command = ([str(viewer_path), args.publish, str(args.seconds)] if args.file else
+                       [str(viewer_path), "--socket", args.socket, str(args.seconds)])
+            viewer = subprocess.Popen(command)
 
         avp = AVPlumber()
         avp.on_exception = lambda *error: errors.append(error)
@@ -103,7 +111,11 @@ def main():
         avp.addNode(n.RescaleVideo({**group, "src": video_src, "dst": "video_bgra",
                                     "dst_width": args.width, "dst_height": args.height,
                                     "dst_pixel_format": "bgra"}))
-        avp.addNode(n.IOSurfaceSink({**group, "src": "video_bgra", "path": args.publish}))
+        if args.file:
+            avp.addNode(n.IOSurfaceSink({**group, "src": "video_bgra", "path": args.publish}))
+        else:
+            avp.addNode(n.IOSurfaceSink({**group, "src": "video_bgra", "socket": args.socket,
+                                         "socket_mode": 0o600}))
 
         avp.group("monitor").startNodes()
         started = time.monotonic()
@@ -111,8 +123,9 @@ def main():
             assert not errors, errors
             time.sleep(0.1)
         assert not errors, errors
+        destination = args.publish if args.file else args.socket
         print(f"PASS iosurface monitor: {args.seconds:.0f}s, {args.width}x{args.height} "
-              f"published in {args.publish}", flush=True)
+              f"published on {destination}", flush=True)
     finally:
         if avp is not None:
             avp.shutdown()
