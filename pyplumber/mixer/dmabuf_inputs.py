@@ -179,7 +179,9 @@ def open_iosurface_windows(windows, options) -> list:
 
     Each process renders its page in an offscreen BrowserWindow and connects to the
     ``iosurface_source`` socket ``<dmabuf_socket_dir>/<id>.sock`` (retrying until the graph has
-    created it). Returns the processes; ``stop_iosurface_windows`` ends them.
+    created it). A source with audio also gets ``AVP_SURFACE_AUDIO_SOCKET``: the process listens
+    on ``<id>-audio.sock`` and publishes the page's PCM for ``build_browser_audio``.
+    Returns the processes; ``stop_iosurface_windows`` ends them.
     """
     log = logging.getLogger(__name__)
     binary = electron_binary()
@@ -188,6 +190,7 @@ def open_iosurface_windows(windows, options) -> list:
                     "demos/iosurface-browser, or set AVP_ELECTRON); start the publisher yourself")
         return []
     root = Path(__file__).resolve().parents[2]
+    os.makedirs(options.dmabuf_socket_dir, exist_ok=True)
     processes = []
     for window in windows:
         env = {**os.environ,
@@ -196,6 +199,8 @@ def open_iosurface_windows(windows, options) -> list:
                "AVP_SURFACE_WIDTH": str(window["width"]),
                "AVP_SURFACE_HEIGHT": str(window["height"]),
                "AVP_SURFACE_FPS": str(window["fps"])}
+        if window.get("audio"):
+            env["AVP_SURFACE_AUDIO_SOCKET"] = f"{options.dmabuf_socket_dir}/{window['id']}-audio.sock"
         output = subprocess.DEVNULL
         log_path = os.environ.get("AVP_MIXER_BROWSER_LOG")
         if log_path:

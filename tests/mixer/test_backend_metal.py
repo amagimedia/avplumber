@@ -1,4 +1,5 @@
 """The Metal backend selection and its node mapping (no native module needed)."""
+import os
 from types import SimpleNamespace
 
 from pyplumber.mixer.backend import mixer_backend
@@ -90,6 +91,25 @@ def test_metal_default_codec_takes_the_bgra_canvas():
     assert default_codec("bgra", "metal") == "hevc_videotoolbox"
     assert default_codec("p010le", "metal") == "hevc_videotoolbox"
     assert default_codec("nv12", "cuda") == "h264_nvenc"
+
+
+def test_a_metal_browser_source_with_audio_gets_its_audio_socket(tmp_path, monkeypatch):
+    """The publisher owns the audio socket; the mixer connects to it as a client."""
+    from pyplumber.mixer import dmabuf_inputs
+    monkeypatch.delenv("AVP_MIXER_BROWSER_LOG", raising=False)
+    monkeypatch.setattr(dmabuf_inputs, "electron_binary", lambda: "/bin/true")
+    envs = []
+    monkeypatch.setattr(dmabuf_inputs.subprocess, "Popen",
+                        lambda argv, **kwargs: envs.append(kwargs["env"]) or SimpleNamespace())
+    options = SimpleNamespace(dmabuf_socket_dir=str(tmp_path / "sockets"))
+    windows = [{"id": "page0", "url": "about:blank", "width": 640, "height": 360, "fps": 30, "audio": True},
+               {"id": "page1", "url": "about:blank", "width": 640, "height": 360, "fps": 30, "audio": False}]
+    dmabuf_inputs.open_iosurface_windows(windows, options)
+    sockets = str(tmp_path / "sockets")
+    assert envs[0]["AVP_SURFACE_SOCKET"] == f"{sockets}/page0.sock"
+    assert envs[0]["AVP_SURFACE_AUDIO_SOCKET"] == f"{sockets}/page0-audio.sock"
+    assert "AVP_SURFACE_AUDIO_SOCKET" not in envs[1]
+    assert os.path.isdir(sockets)   # the publisher creates its socket here
 
 
 def test_metal_browser_inputs_use_the_iosurface_source():

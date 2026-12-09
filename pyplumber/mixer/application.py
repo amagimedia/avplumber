@@ -754,7 +754,6 @@ class MixerApplication:
     def stop(self) -> None:
         started = time.monotonic()
         log.info("Stopping the graph")
-        stop_iosurface_windows(self.browser_processes)
         if self.aux_buses:
             self.aux_buses.stop()
         if self.rtcp_feedback_listener is not None:
@@ -767,6 +766,9 @@ class MixerApplication:
             # shutdown() joining groups that stop concurrently (its group order was never defined).
             for group in (*self.input_groups, *(bus.group for bus in self.aux_buses or ())):
                 self.avp.group(group).stopNodes()
+        # After the groups: a publisher's audio socket closing while its source group still runs
+        # looks like a dropped feed, and the group's restart races the shutdown.
+        stop_iosurface_windows(self.browser_processes)
         self.avp.shutdown()
         log.info("Graph stopped in %.1f s", time.monotonic() - started)
 
@@ -1247,6 +1249,13 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             # REST service and no window on screen.
             browser_processes = open_iosurface_windows(descriptors, options)
             on_error.callback(lambda: stop_iosurface_windows(browser_processes))
+            # The video socket has the graph as its server and the publisher retries; the audio
+            # socket has the publisher as its server, so the graph's input can only connect once
+            # the process has it open.
+            audio_sockets = [f"{options.dmabuf_socket_dir}/{s.id}-audio.sock"
+                             for s in browsers.values() if s.has_audio]
+            if audio_sockets and browser_processes:
+                wait_for_sockets(audio_sockets, options.preheat_timeout_sec)
         else:
             open_windows(options.dmabuf_rest, descriptors)
             wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
@@ -1303,7 +1312,9 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     event_loop=_pacing_loop(index))
             for node in nodes:
                 avp.addNode(node)
-            if source.has_audio and not metal:
+            if source.has_audio:
+                # Both publishers (dma-browser and the iOSurface Electron capture) own the
+                # audio socket and stream raw f32le stereo; the mixer connects as a client.
                 audio_edge = build_browser_audio(avp, api, str(index),
                                                  f"{options.dmabuf_socket_dir}/{source.id}-audio.sock",
                                                  group=group, event_loop=_pacing_loop(index))
