@@ -249,8 +249,10 @@ protected:
     }
     bool handleFrame(OutputFrame &frm, const av::Packet &pkt) {
         // avcpp's operator bool needs data[0]; a VideoToolbox frame carries its CVPixelBuffer in
-        // data[3] instead, so test the frame object rather than operator bool.
-        if (frm.isNull()) {
+        // data[3] instead, so test the frame object rather than operator bool. A decode that
+        // produced no frame (EAGAIN, priming) leaves it allocated but incomplete; passing it on
+        // would look like an EOF marker to anything that tests the frame for media data.
+        if (frm.isNull() || !frm.isComplete()) {
             return false;
         }
         if (!pkt.isKeyPacket() && (last_pts_.isValid() && (last_pts_ > frm.pts()))) {
