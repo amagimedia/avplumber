@@ -160,8 +160,8 @@ consumer acknowledges each frame after it is done with it (see [doc/iosurface.md
 The sink serves a viewer that binds the surface directly as a Metal texture; the source receives
 surfaces from an Electron/Chromium producer (`demos/iosurface-browser`). Build the viewer once with
 `demos/iosurface-monitor/build.sh`, then run
-`demos/iosurface-monitor/monitor.py --device <card> --seconds 20` (add `--overlay` for the offscreen
-HTML5 lower third; `--file` keeps the legacy publish-file hand-off). CALayer's
+`demos/iosurface-monitor/monitor.py --device <DeckLink card> --seconds 20` (`--file` keeps the legacy
+publish-file hand-off). CALayer's
 `contents = IOSurfaceRef` no longer composites on current macOS, so the viewer uses a `CAMetalLayer`
 and draws a textured quad.
 
