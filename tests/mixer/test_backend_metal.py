@@ -1,8 +1,6 @@
 """The Metal backend selection and its node mapping (no native module needed)."""
 from types import SimpleNamespace
 
-import pytest
-
 from pyplumber.mixer.backend import mixer_backend
 from pyplumber.mixer.backends.metal import MetalMixerBackend
 
@@ -26,14 +24,17 @@ def test_metal_backend_returns_metal_nodes():
     assert calls == [("compositor", {"name": "c"}), ("overlay", {})]
 
 
-def test_metal_backend_builds_the_keyer_and_defers_wipes():
+def test_metal_backend_builds_the_keyer_and_uploads_wipes():
     from pyplumber import node
+    from pyplumber.mixer.color import Color
     backend = MetalMixerBackend()
     keyer = backend.compositor({"name": "k"}, keyer=True)
     assert isinstance(keyer, node.MetalKeyer)
     assert keyer.parameters["type"] == "metal_keyer"
-    with pytest.raises(NotImplementedError):
-        backend.wipe_upload("sdr")
+    # CPU alpha decode; the MetalUpload node that follows makes the VideoToolbox frames.
+    assert backend.wipe_upload(None) == "format=bgra"
+    assert backend.wipe_upload(Color.parse("sdr")) == (
+        "setparams=color_trc=bt709:color_primaries=bt709:colorspace=bt709:range=tv,format=bgra")
 
 
 def test_metal_backend_returns_a_transition_node():

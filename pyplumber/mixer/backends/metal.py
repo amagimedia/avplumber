@@ -2,7 +2,8 @@
 
 The compositor and the downstream keyer draw VideoToolbox frames on a Metal canvas. The mixer's
 CUDA filters, NVENC encoders and Janus outputs are not available on macOS, so a local show is
-expected to output through ``iosurface_sink``; media wipes are not implemented yet.
+expected to output through ``iosurface_sink``. Media wipes are supported: their alpha clips decode
+on the CPU and a ``MetalUpload`` node hands them to the compositor as BGRA VideoToolbox frames.
 """
 from ..color import Color, validate_conversion
 
@@ -52,4 +53,6 @@ class MetalMixerBackend:
         return ",".join(parts)
 
     def wipe_upload(self, color):
-        raise NotImplementedError("metal: wipes are not implemented yet")
+        # Alpha media codecs (qtrle, ProRes 4444) decode on the CPU; the filter converts to
+        # packed BGRA with its alpha and a MetalUpload node hands it to the compositor.
+        return (color.setparams + "," if color else "") + "format=bgra"

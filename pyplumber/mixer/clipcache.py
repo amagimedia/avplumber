@@ -26,6 +26,10 @@ STORE = "clips"
 # between its nodes. Its last node feeds the cache.
 LOADER_NODES = ("wipe_input", "wipe_demux", "wipe_dec", "wipe_fmt", "wipe_rt")
 LOADER_EDGES = ("wipe_raw_pkt", "wipe_v_pkt", "wipe_dec_out", "wipe_fmt_out")
+# A compositor that reads device frames (Metal) uploads the CPU filter's output
+# between it and the pacer; the wait and the clears below skip nodes/edges a graph lacks.
+DEVICE_LOADER_NODES = ("wipe_upload",)
+DEVICE_LOADER_EDGES = ("wipe_dev_out",)
 DECODED_EDGE = "wipe_dec_out"
 CACHE_INPUT_EDGE = "wipe_rt_out"
 CACHE_NODE = "wipe_cache"
@@ -109,10 +113,23 @@ def preload(avp, mixer_name: str, clip: str, *, timeout_sec: float, poll_sec: fl
         # what they left between them, and lets the cache discard what reached it.
         group.stopNodes()
         deadline = time.monotonic() + timeout_sec   # its own: a load that ended in time is not failed by its stop
-        wait(lambda: not any(avp.node(f"{mixer_name}_{node}").isWorking for node in LOADER_NODES),
+
+        def working(node: str) -> bool:
+            try:
+                return avp.node(f"{mixer_name}_{node}").isWorking
+            except Exception:   # a backend whose loader chain has no such node
+                return False
+
+        wait(lambda: not any(working(node) for node in (*LOADER_NODES, *DEVICE_LOADER_NODES)),
              "the loader to stop after", deadline)
-        for edge in LOADER_EDGES:
-            avp.getEdge(f"{mixer_name}_{edge}").clear()
+        for edge in (*LOADER_EDGES, *DEVICE_LOADER_EDGES):
+            try:
+                found = avp.getEdge(f"{mixer_name}_{edge}", "VideoFrame")
+            except Exception:   # a backend whose loader chain has no such edge
+                found = None
+            clear = getattr(found, "clear", None)
+            if clear is not None:
+                clear()
         wait(lambda: avp.getEdge(f"{mixer_name}_{CACHE_INPUT_EDGE}").occupied == 0,
              "the cache to discard late frames of", deadline)
 

@@ -966,8 +966,7 @@ def _make_builder(avp, api, options, *, canvas, fps, working_format, color: Colo
     return api.MixerGraphBuilder(
         avp, name=MIXER_NAME, canvas=canvas, fps=mixer_config.rate_pair(fps),
         latency_ms=options.mixer_latency_ms, input_poll_ms=options.mixer_input_poll_ms,
-        # The Metal compositor draws BGRA and has no wipe chain yet.
-        hwaccel=HWACCEL, enable_wipe=not metal,
+        hwaccel=HWACCEL, enable_wipe=True,
         max_compositor_layers=options.max_compositor_layers or mixer_config.DEFAULT_MAX_COMPOSITOR_LAYERS,
         defer_initial_routes=True, defer_output=True,
         keyframe_node=JANUS_KEYFRAME_NODE if options.janus_output else None,
@@ -1184,11 +1183,6 @@ def build_application(cfg: mixer_config.MixerConfig, options: MixerOptions | Non
                       if cfg.renditions else options.janus_output)
     MixerOptions.validate(options)
     metal = getattr(options, "backend", "cuda") == "metal"
-    if metal:
-        # The metal backend builds no wipe subgraph yet, so there is no clip cache to preload
-        # and nothing to warm up: declared wipes stay in the show but never reach the graph.
-        options = replace(options, wipe_cache_mb=0, wipe_file="")
-        cfg = replace(cfg, wipes=())
     if not cfg.renditions and not options.output and not options.janus_output:
         # A metal show may be monitor-only: the local IOSurface sinks are its output.
         if not (metal and options.dmabuf_monitor_dir):
