@@ -11,6 +11,7 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
 
 #include <atomic>
@@ -23,6 +24,7 @@
 #include "../ipc/SurfaceAckChannel.hpp"
 #include "../ipc/SurfaceInfo.hpp"
 #include "../ipc/SurfaceSocket.hpp"
+#include "../metal/vt_frame.hpp"
 
 class IOSurfaceSource: public NodeSingleOutput<av::VideoFrame>,
                        public IStoppable,
@@ -42,16 +44,25 @@ class IOSurfaceSource: public NodeSingleOutput<av::VideoFrame>,
     int height_ = 0;
     av::Rational frame_rate_{0, 1};
     std::atomic<uint64_t> received_{0};
+    // Zero-copy: hand on the producer's IOSurface as a VideoToolbox frame (a CVPixelBuffer over
+    // that surface), the carrier the Metal compositor reads. Without it the surface is locked and
+    // read as CPU BGRA.
+    bool zero_copy_ = false;
 
     struct FrameOwner {
-        IOSurfaceRef surface;
+        IOSurfaceRef surface = nullptr;   // CPU mode: locked, released on unlock
+        CVPixelBufferRef buffer = nullptr;   // zero-copy: the frame's pixel buffer
         std::shared_ptr<avp::ipc::SurfaceAckChannel> channel;
-        uint64_t token;
+        uint64_t token = 0;
     };
     static void releaseFrameOwner(FrameOwner *owner) {
         if (!owner) return;
-        IOSurfaceUnlock(owner->surface, kIOSurfaceLockReadOnly, nullptr);
-        CFRelease(owner->surface);
+        if (owner->buffer) {
+            CFRelease(owner->buffer);
+        } else if (owner->surface) {
+            IOSurfaceUnlock(owner->surface, kIOSurfaceLockReadOnly, nullptr);
+            CFRelease(owner->surface);
+        }
         if (owner->channel) owner->channel->release(owner->token);
         delete owner;
     }
@@ -91,17 +102,62 @@ class IOSurfaceSource: public NodeSingleOutput<av::VideoFrame>,
             return;
         }
     }
+    void finishFrame(av::VideoFrame &frame, const avp::ipc::SurfaceInfo &info) {
+        frame.setTimeBase({1, 1000000});
+        frame.raw()->pts = info.timestamp_ns / 1000;
+        width_ = info.width;
+        height_ = info.height;
+        ++received_;
+        connection_->frameArrived();
+        frame.setComplete(true);
+        this->sink_->put(frame);
+    }
+    void produceZeroCopy(const avp::ipc::SurfaceInfo &info, IOSurfaceRef surface) {
+        av::VideoFrame frame = avp::metal::frameFromIOSurface(surface, AV_PIX_FMT_BGRA, info.width, info.height);
+        CVPixelBufferRef buffer = avp::metal::pixelBufferFromFrame(frame);
+        if (buffer == nullptr) {
+            CFRelease(surface);
+            connection_->reject(info.token);
+            return;
+        }
+        // Hold the pixel buffer until the graph lets the frame go; its release sends the ACK.
+        CFRetain(buffer);
+        av_buffer_unref(&frame.raw()->buf[0]);   // the helper's own reference and callback
+        auto *owner = new FrameOwner{nullptr, buffer, connection_, info.token};
+        AVBufferRef *buf = av_buffer_create(nullptr, 0,
+            [](void *opaque, uint8_t *) {
+                releaseFrameOwner(static_cast<FrameOwner *>(opaque));
+            }, owner, 0);
+        if (!buf) {
+            releaseFrameOwner(owner);
+            CFRelease(surface);
+            return;
+        }
+        frame.raw()->buf[0] = buf;
+        frame.raw()->data[3] = reinterpret_cast<uint8_t *>(buffer);
+        CFRelease(surface);   // the pixel buffer keeps the surface alive
+        finishFrame(frame, info);
+    }
     void produce(const avp::ipc::SurfaceInfo &info, IOSurfaceRef surface) {
         const bool invalid = info.width == 0 || info.height == 0 ||
                              info.width > MAX_DIMENSION || info.height > MAX_DIMENSION ||
                              info.fourcc != TEXINFO_PIX_FMT_BGRA ||
                              info.stride < info.width * 4;
-        if (invalid || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+        if (invalid) {
             CFRelease(surface);
             connection_->reject(info.token);
             return;
         }
-        auto *owner = new FrameOwner{surface, connection_, info.token};
+        if (zero_copy_) {
+            produceZeroCopy(info, surface);
+            return;
+        }
+        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+            CFRelease(surface);
+            connection_->reject(info.token);
+            return;
+        }
+        auto *owner = new FrameOwner{surface, nullptr, connection_, info.token};
         const size_t size = size_t(info.stride) * info.height;
         uint8_t *base = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(surface));
         AVBufferRef *buf = av_buffer_create(base, size,
@@ -119,14 +175,7 @@ class IOSurfaceSource: public NodeSingleOutput<av::VideoFrame>,
         frame.raw()->buf[0] = buf;
         frame.raw()->data[0] = base;
         frame.raw()->linesize[0] = int(info.stride);
-        frame.setTimeBase({1, 1000000});
-        frame.raw()->pts = info.timestamp_ns / 1000;
-        width_ = info.width;
-        height_ = info.height;
-        ++received_;
-        connection_->frameArrived();
-        frame.setComplete(true);
-        this->sink_->put(frame);
+        finishFrame(frame, info);
     }
 
 public:
@@ -136,7 +185,10 @@ public:
 
     virtual int width() override { return width_; }
     virtual int height() override { return height_; }
-    virtual av::PixelFormat pixelFormat() override { return av::PixelFormat(AV_PIX_FMT_BGRA); }
+    virtual av::PixelFormat pixelFormat() override {
+        return av::PixelFormat(zero_copy_ ? AV_PIX_FMT_VIDEOTOOLBOX : AV_PIX_FMT_BGRA);
+    }
+    virtual av::PixelFormat realPixelFormat() override { return av::PixelFormat(AV_PIX_FMT_BGRA); }
     virtual av::Rational frameRate() override { return frame_rate_; }
     virtual av::Rational timeBase() override { return {1, 1000000}; }
     Parameters getObject(const std::string key) override {
@@ -191,6 +243,7 @@ public:
         std::shared_ptr<Edge<av::VideoFrame>> edge = edges.find<av::VideoFrame>(params["dst"]);
         auto source = std::make_shared<IOSurfaceSource>(
             make_unique<EdgeSink<av::VideoFrame>>(edge), std::move(listener));
+        source->zero_copy_ = params.value("zero_copy", false);
         if (params.count("fps")) source->frame_rate_ = parseRatio(params["fps"]);
         const int64_t hold = params.value("hold_frames", int64_t(0));
         if (hold < 0 || hold > 63) throw Error("iosurface_source: hold_frames must be 0 to 63 frames");

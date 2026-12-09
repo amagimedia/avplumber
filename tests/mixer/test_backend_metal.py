@@ -89,3 +89,23 @@ def test_metal_default_codec_takes_the_bgra_canvas():
     assert default_codec("bgra", "metal") == "hevc_videotoolbox"
     assert default_codec("p010le", "metal") == "hevc_videotoolbox"
     assert default_codec("nv12", "cuda") == "h264_nvenc"
+
+
+def test_metal_browser_inputs_use_the_iosurface_source():
+    from pyplumber.mixer.dmabuf_inputs import iosurface_browser_input_nodes
+    calls = []
+    api = SimpleNamespace(
+        IOSurfaceSource=lambda params: calls.append(("source", params)) or "src",
+        SmoothTimestamps=lambda params: calls.append(("smooth", params)) or "smooth",
+        RepeatLastFrame=lambda params: calls.append(("hold", params)) or "hold",
+    )
+    nodes, edge = iosurface_browser_input_nodes(
+        api, prefix="input_0", socket="/tmp/m/page.sock", fps=30,
+        source_group="g", processing_group="g", hold=True)
+    assert [kind for kind, _ in calls] == ["source", "smooth", "hold"]
+    assert nodes == ["src", "smooth", "hold"]
+    assert edge == "input_0_held"
+    source = calls[0][1]
+    assert source["zero_copy"] is True and source["socket"] == "/tmp/m/page.sock"
+    assert calls[1][1]["src"] == "input_0_surface" and calls[1][1]["dst"] == "input_0_frames"
+    assert calls[2][1]["src"] == "input_0_frames" and calls[2][1]["dst"] == "input_0_held"

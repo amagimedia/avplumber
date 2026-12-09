@@ -694,6 +694,10 @@ class MixerGraphBuilder:
     def _color_graph(self, source):
         """The filter graph that brings *source*'s frames to the canvas's colour and storage."""
         if source.packed_rgb:
+            if self.metal:
+                # The Metal compositor draws packed BGRA VideoToolbox frames directly; there is
+                # no YUV canvas to convert to.
+                return source.color.setparams if source.color else ""
             if self.working_format not in SEMIPLANAR_FORMATS:
                 raise ValueError("Packed RGB compositing requires a semiplanar canvas (NV12/NV16/P010/P210)")
             return source.color.setparams + (":alpha_mode=premultiplied" if source.premultiplied_alpha else "")

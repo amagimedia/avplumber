@@ -25,7 +25,8 @@ from .color import Color, TEN_BIT_FORMATS, default_codec, hdr_metadata, renditio
 from .config import FEEDS
 from .control import BlockingConnection, MixerControl
 from .audio_gain import AudioGainController, register_audio_gain_commands
-from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, open_windows, paint_windows,
+from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, iosurface_browser_input_nodes,
+                            open_windows, paint_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
 from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v210_input, build_raw420_input
@@ -789,6 +790,7 @@ def load_avp_api():
         ForceKeyFrame,
         Input,
         InputRec,
+        IOSurfaceSource,
         IpcDmabufSource,
         IpcDmabufSink,
         IOSurfaceSink,
@@ -837,6 +839,7 @@ def load_avp_api():
         ForceKeyFrame=ForceKeyFrame,
         Input=Input,
         InputRec=InputRec,
+        IOSurfaceSource=IOSurfaceSource,
         IpcDmabufSource=IpcDmabufSource,
         IpcDmabufSink=IpcDmabufSink,
         IOSurfaceSink=IOSurfaceSink,
@@ -1215,13 +1218,19 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
         raise ValueError("CUDA IPC output expects stingers rendered in the scene")
     browsers = {i: s for i, s in enumerate(cfg.sources) if s.kind == "browser" and s.id not in external}
     if browsers:
-        open_windows(options.dmabuf_rest, [{"id": s.id, "url": s.location, "width": s.width,
-                                            "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
-                                            "ringSize": cfg.browser_frame_queue,
-                                            "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
-        wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
-                          for suffix in (("", "-audio") if s.has_audio else ("",))],
-                         options.preheat_timeout_sec)
+        if getattr(options, "backend", "cuda") == "metal":
+            # macOS: the IOSurface browser publisher connects to the source's own socket, which the
+            # graph creates when it starts; there is no dma-browser REST service to open windows.
+            # Launch demos/iosurface-browser with AVP_SURFACE_SOCKET=<dir>/<id>.sock (doc/iosurface.md).
+            pass
+        else:
+            open_windows(options.dmabuf_rest, [{"id": s.id, "url": s.location, "width": s.width,
+                                                "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
+                                                "ringSize": cfg.browser_frame_queue,
+                                                "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
+            wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
+                              for suffix in (("", "-audio") if s.has_audio else ("",))],
+                             options.preheat_timeout_sec)
 
     # Browser REST failures must occur before native control threads exist;
     # otherwise Python can print a traceback yet hang during interpreter exit.
@@ -1255,17 +1264,25 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             avp.addNode(source_type({"name": f"input_{index}_vmm_source", "socket": external[source.id],
                                      "hwaccel": HWACCEL, "dst": edge, "group": group}))
         elif source.kind == "browser":
-            nodes, edge = dmabuf_cuda_input_nodes(
-                api, prefix=f"input_{index}", socket=f"{options.dmabuf_socket_dir}/{source.id}.sock",
-                fps=cfg.fps, drm_hwaccel=None,
-                cuda_hwaccel=HWACCEL, source_group=group, processing_group=group, hold=True,
-                # Every page keeps its alpha, blended at build or not: a key or a layer may take
-                # it later without a new graph. Drawn without blend it is opaque as before.
-                preserve_alpha=True, browser_frame_queue=cfg.browser_frame_queue,
-                event_loop=_pacing_loop(index))
+            socket_path = f"{options.dmabuf_socket_dir}/{source.id}.sock"
+            metal = getattr(options, "backend", "cuda") == "metal"
+            if metal:
+                nodes, edge = iosurface_browser_input_nodes(
+                    api, prefix=f"input_{index}", socket=socket_path, fps=cfg.fps,
+                    source_group=group, processing_group=group, hold=True,
+                    event_loop=_pacing_loop(index))
+            else:
+                nodes, edge = dmabuf_cuda_input_nodes(
+                    api, prefix=f"input_{index}", socket=socket_path,
+                    fps=cfg.fps, drm_hwaccel=None,
+                    cuda_hwaccel=HWACCEL, source_group=group, processing_group=group, hold=True,
+                    # Every page keeps its alpha, blended at build or not: a key or a layer may take
+                    # it later without a new graph. Drawn without blend it is opaque as before.
+                    preserve_alpha=True, browser_frame_queue=cfg.browser_frame_queue,
+                    event_loop=_pacing_loop(index))
             for node in nodes:
                 avp.addNode(node)
-            if source.has_audio:
+            if source.has_audio and not metal:
                 audio_edge = build_browser_audio(avp, api, str(index),
                                                  f"{options.dmabuf_socket_dir}/{source.id}-audio.sock",
                                                  group=group, event_loop=_pacing_loop(index))
@@ -1590,7 +1607,10 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     avp.registerControlCommand("mixer.debug_overlay", debug_overlay, True)
     held = []
     # Purge idle imports left by the capture pool's start-up churn.
-    importers = tuple(f"input_{index}_to_cuda" for index in browsers)
+    # macOS browser inputs are IOSurface sources, not dma-buf importers, and their publisher
+    # connects to the source's socket: there is no dma-browser REST service to poll or repaint.
+    metal_browser = getattr(options, "backend", "cuda") == "metal"
+    importers = () if metal_browser else tuple(f"input_{index}_to_cuda" for index in browsers)
     if options.cuda_ipc_output:
         from pyplumber.node import InternalNode
         sink_type = type("CudaIpcSink", (InternalNode,), {"TYPE": "cuda_ipc_sink"})
@@ -1632,8 +1652,9 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             group=OUTPUT_GROUP, prefix="janus_audio")
     return _application(avp, mixer, options, input_edges, listener, compositor_inputs=tuple(compositor_inputs),
                         routed_inputs=False, held_outputs=tuple(held), browser_importers=importers,
-                        wipe_files=tuple(w.path for w in cfg.wipes), browser_windows=tuple(s.id for s in browsers.values()),
-                        browser_input_edges=tuple(input_edges[i] for i in browsers),
+                        wipe_files=tuple(w.path for w in cfg.wipes),
+                        browser_windows=() if metal_browser else tuple(s.id for s in browsers.values()),
+                        browser_input_edges=() if metal_browser else tuple(input_edges[i] for i in browsers),
                         delivery_monitor=True,
                         aux_buses=aux, audio_edges=tuple(audio_edges), optional_input_edges=tuple(optional_input_edges),
                         restarting_inputs=tuple(restarting_inputs), input_slots=input_slots)

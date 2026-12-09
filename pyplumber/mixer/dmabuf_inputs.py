@@ -130,6 +130,34 @@ def dmabuf_cuda_input_nodes(api, *, prefix: str, socket: str,
     return nodes, cuda_edge
 
 
+def iosurface_browser_input_nodes(api, *, prefix: str, socket: str, fps,
+                                  source_group: str, processing_group: str, hold: bool = False,
+                                  event_loop: str | None = None,
+                                  socket_mode: int = 0o600) -> Tuple[list, str]:
+    """The macOS counterpart of :func:`dmabuf_cuda_input_nodes`: the IOSurface browser publisher
+    connects to ``iosurface_source``'s socket and hands over BGRA surfaces zero-copy as
+    VideoToolbox frames; ``smooth_timestamps`` numbers the paints on the paint grid."""
+    paint = rate_text(paint_rate(fps))
+    surface_edge, frame_edge = f"{prefix}_surface", f"{prefix}_frames"
+    nodes = [
+        api.IOSurfaceSource({"socket": socket, "dst": surface_edge, "group": source_group,
+                             "name": f"{prefix}_receive", "auto_restart": "group",
+                             "fps": paint, "zero_copy": True, "socket_mode": socket_mode}),
+        api.SmoothTimestamps({
+            "fps": paint, "discontinuity_threshold": 0.1, "round_up": True,
+            "src": surface_edge, "dst": frame_edge, "group": processing_group,
+            "name": f"{prefix}_smooth", "auto_restart": "panic",
+            **({} if event_loop is None else {"event_loop": event_loop})}),
+    ]
+    if hold:
+        held_edge = f"{prefix}_held"
+        nodes.append(api.RepeatLastFrame({"src": frame_edge, "dst": held_edge, "fps": paint,
+                                          "group": processing_group, "name": f"{prefix}_hold",
+                                          "auto_restart": "group"}))
+        return nodes, held_edge
+    return nodes, frame_edge
+
+
 def rest_request(base_url: str, method: str, path: str, body=None, timeout: float = 60):
     """A TimeoutError means the service may still be carrying the request out."""
     data = None if body is None else json.dumps(body).encode("utf-8")
