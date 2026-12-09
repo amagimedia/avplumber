@@ -30,9 +30,11 @@ their previous close behavior. See the upstream [live shutdown discussion](https
 
 The series carries seven custom CUDA filters: `convert_cuda`, `crop_cuda`,
 `overlay_many_cuda`, `pad_cuda`, `transition_cuda` (including 10-bit and dip),
-`tonemap_cuda` and `band_blur_cuda`, plus the RFC 4175, V4L2, optional NDI input
-and AArch64 patches, and the opt-in [libmxl demuxer and muxer](#the-series)
-(`--enable-libmxl`; nothing of it is compiled otherwise). Notes:
+`tonemap_cuda` and `band_blur_cuda`, plus the RFC 4175, V4L2, optional NDI input,
+optional DekTec SDI/ST 2110 device and AArch64 patches, and the opt-in
+[libmxl demuxer and muxer](#the-series) (`--enable-libmxl`) and
+[DekTec device](#dektec-sdi-and-smpte-st-2110) (`--enable-libcdtapi`); nothing
+of either is compiled otherwise. Notes:
 
 - NPP compatibility is omitted because upstream removed NPP filter support.
   `--enable-libnpp` now only warns and does nothing. This is a feature removal
@@ -165,6 +167,20 @@ The first ten patches, in order:
     which the filter scales to each frame's depth and range. A dip sample
     reads only the picture still visible, none at 0.5; fade and wipe modes
     are unchanged.
+
+### DekTec SDI and SMPTE ST 2110
+
+Patch `0031` imports the `dektec` input/output devices and the `sdi`
+muxer/demuxer from
+[DekTec's FFmpeg fork](https://github.com/dektec-com/ffmpeg-dektec), tag
+`n9.1-dektec1`. They are gated by `--enable-libcdtapi`: configure finds CDTAPI
+(6.15.0 or newer) through pkg-config, and nothing is compiled without it.
+CDTAPI is BSD-3-Clause and needs the DekTec driver only at run time;
+`--enable-libcdtapi-nmos` adds the NMOS bridge, which needs `dtnmos`. The vendor
+branch's CI workflows, build helpers and FATE tests are not imported. The Fedora
+mixer image takes `--build-arg ENABLE_DEKTEC=1` to build CDTAPI and enable the
+device. The `dektec_input` and `dektec_output` nodes in `src/nodes/dektec.cpp`
+add device listing, checked options and live-capture defaults on top.
 
 ### MXL shared-memory transport
 

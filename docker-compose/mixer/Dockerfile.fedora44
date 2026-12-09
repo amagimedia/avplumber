@@ -10,11 +10,15 @@
 #       --build-arg WITH_MXL=1 .
 #   docker build -f docker-compose/mixer/Dockerfile.fedora44 -t avplumber-mixer:fedora44-ndi \
 #       --build-arg ENABLE_NDI=1 .
+#   docker build -f docker-compose/mixer/Dockerfile.fedora44 -t avplumber-mixer:fedora44-dektec \
+#       --build-arg ENABLE_DEKTEC=1 .
 #
 # WITH_MXL=1 adds the MXL SDK and FFmpeg's libmxl demuxer/muxer.
 # Without it the image carries neither, and FFmpeg is configured as before.
 # ENABLE_NDI=1 downloads the official NDI 6.4 SDK, which accepts its license, and
-# adds FFmpeg's libndi_newtek input device. The two options are independent.
+# adds FFmpeg's libndi_newtek input device. ENABLE_DEKTEC=1 builds CDTAPI and adds
+# FFmpeg's dektec input/output devices; the DekTec driver stays on the host.
+# The three options are independent.
 #
 # The NVIDIA container runtime supplies the host driver. This CUDA 13.4 image
 # runs on R615 and newer drivers, including R620. The FFmpeg and compositor
@@ -139,6 +143,8 @@ FROM mxl-${WITH_MXL} AS ffmpeg
 
 ARG WITH_MXL
 ARG ENABLE_NDI=0
+ARG ENABLE_DEKTEC=0
+ARG CDTAPI_TAG=v6.15.0
 ARG FFMPEG_TAG=n9.1
 ARG BUILD_JOBS=4
 # Empty: the nv-codec-headers pinned in deps/ffmpeg/9/bases.env (see there for driver 595 hosts).
@@ -176,6 +182,28 @@ RUN case "$ENABLE_NDI" in \
         *) echo "ENABLE_NDI must be 0 or 1" >&2; exit 2 ;; \
     esac
 
+# CDTAPI is the BSD-3-Clause C API the dektec device links; FFmpeg finds it through
+# pkg-config. Its shared library goes to /opt/cdtapi, which the runtime stage copies;
+# without ENABLE_DEKTEC the directory is empty so that COPY always works.
+RUN if [ "${ENABLE_DEKTEC}" = 1 ]; then \
+        git clone --quiet --branch "${CDTAPI_TAG}" --depth 1 \
+            https://github.com/dektec-com/cdtapi.git /tmp/cdtapi \
+        && cmake -S /tmp/cdtapi -B /tmp/cdtapi/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/cdtapi \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCDTAPI_BUILD_SHARED=ON \
+            -DCDTAPI_BUILD_TESTS=OFF \
+            -DCDTAPI_BUILD_EXAMPLES=OFF \
+        && cmake --build /tmp/cdtapi/build --parallel "${BUILD_JOBS}" \
+        && cmake --install /tmp/cdtapi/build \
+        && test -f /opt/cdtapi/lib/pkgconfig/cdtapi.pc \
+        && echo /opt/cdtapi/lib >> /etc/ld.so.conf.d/avplumber.conf \
+        && ldconfig \
+        && rm -rf /tmp/cdtapi; \
+    else mkdir -p /opt/cdtapi/lib; \
+    fi
+
 # Janus program audio encodes with libopus. Without it FFmpeg only has the
 # native Opus decoder, and the RTP mux fails open with a codec-direction error.
 # WebM VP8/VP9 with alpha stores the alpha plane as a second VP8/VP9 stream in
@@ -202,10 +230,17 @@ RUN dnf -y install --setopt=install_weak_deps=False libvpx-devel opus-devel \
 # configure line and its environment are the ones below, unchanged.
 # ENABLE_NDI=1 likewise adds --enable-libndi_newtek and the SDK's header and
 # library directories, which configure's plain compile-and-link check reads.
+# ENABLE_DEKTEC=1 adds --enable-libcdtapi and /opt/cdtapi's pkg-config directory.
 RUN cd /tmp/ffmpeg \
     && grep -q 'nvccflags="$nvccflags -ptx"' configure \
     && sed -i 's/nvccflags="$nvccflags -ptx"/nvccflags="$nvccflags -fatbin"/' configure \
-    && if [ "${WITH_MXL}" = 1 ]; then mxl=--enable-libmxl; export PKG_CONFIG_PATH=/opt/mxl/pkgconfig; else mxl=; fi \
+    && pkg_config_path= \
+    && if [ "${WITH_MXL}" = 1 ]; then mxl=--enable-libmxl; pkg_config_path=/opt/mxl/pkgconfig; else mxl=; fi \
+    && if [ "${ENABLE_DEKTEC}" = 1 ]; then \
+           dektec=--enable-libcdtapi; \
+           pkg_config_path="${pkg_config_path:+$pkg_config_path:}/opt/cdtapi/lib/pkgconfig"; \
+       else dektec=--disable-libcdtapi; fi \
+    && if [ -n "${pkg_config_path}" ]; then export PKG_CONFIG_PATH="${pkg_config_path}"; fi \
     && if [ "${ENABLE_NDI}" = 1 ]; then \
            ndi=--enable-libndi_newtek; \
            export C_INCLUDE_PATH=/opt/ndi/6.4/include LIBRARY_PATH=/opt/ndi/6.4/lib; \
@@ -230,6 +265,7 @@ RUN cd /tmp/ffmpeg \
         --enable-nvenc \
         --disable-libnpp \
         $mxl \
+        $dektec \
         $ndi \
         --disable-doc \
         --disable-htmlpages \
@@ -366,6 +402,7 @@ RUN test -f /build/_avplumber"$(python3-config --extension-suffix)" \
 FROM fedora:44 AS runtime
 
 ARG ENABLE_NDI=0
+ARG ENABLE_DEKTEC=0
 ARG AVPLUMBER_REVISION=workspace
 
 # glvnd needs an ICD naming the NVIDIA EGL library the container runtime
@@ -411,6 +448,7 @@ COPY --from=builder /usr/local/lib/libav*.so* /usr/local/lib/libsw*.so* /usr/loc
 COPY --from=builder /opt/tensorrt /opt/tensorrt
 COPY --from=builder /opt/mxl /opt/mxl
 COPY --from=builder /opt/ndi/6.4/lib /opt/ndi/6.4/lib
+COPY --from=builder /opt/cdtapi/lib /opt/cdtapi/lib
 COPY --from=builder /build/avplumber /usr/local/bin/
 COPY --from=builder /build/_avplumber*.so /build/
 COPY --from=builder /build/pyplumber /build/pyplumber
@@ -428,6 +466,7 @@ COPY docker-compose/mixer/deploy/l4/seed.py /build/docker-compose/mixer/deploy/l
 RUN if [ "$ENABLE_NDI" = 1 ]; then dnf -y install avahi-libs && dnf clean all; fi \
     && ldconfig \
     && if [ "$ENABLE_NDI" = 1 ]; then ffmpeg -hide_banner -devices | grep -qw libndi_newtek; fi \
+    && if [ "$ENABLE_DEKTEC" = 1 ]; then ffmpeg -hide_banner -devices | grep -qw dektec; fi \
     && pip3 install --no-cache-dir -r /build/pyplumber/mixer/gui/requirements.txt \
     && ls /build/_avplumber*.so >/dev/null \
     && ! ldd /build/_avplumber*.so /usr/local/bin/ffmpeg | grep 'not found' \

@@ -5,7 +5,7 @@ extern "C" {
 #include "format_input.hpp"
 #include "stream_output.hpp"
 
-// Capture and playout nodes over a libavdevice device (`decklink`, ...). A device node
+// Capture and playout nodes over a libavdevice device (`decklink`, `dektec`, ...). A device node
 // names its family (DeviceKind), its option table and how its `device` parameter is read; this
 // header does the rest: the missing-device error, the `list_devices` listing, option checking,
 // and a live capture that opens without time limit and never ends by itself.

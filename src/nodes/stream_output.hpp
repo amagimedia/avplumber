@@ -17,7 +17,7 @@ struct SeekTableEntry {
 #define MAX_SEEK_TABLE_ENTRIES 60
 
 // Writes muxed packets to a URL: what both nodes below do with a packet, and their parameters and
-// objects. How they come by the packet is theirs. Device nodes (`decklink_output`) reuse this and
+// objects. How they come by the packet is theirs. Device nodes (`decklink_output`, `dektec_output`) reuse this and
 // only choose the muxer, the URL and its options.
 class StreamOutputBase: public NodeSingleInput<av::Packet>, public IFlushable, public ReportsFinishByFlag,
                         public IInputsObjects {

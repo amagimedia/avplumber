@@ -173,6 +173,45 @@ checked option names, a device listing and live-capture defaults. `tests/smoke_d
 from and plays out to a card.
 
 
+### DekTec (SDI / SMPTE ST 2110) I/O
+
+`dektec_input` and `dektec_output` (see [doc/NODES.md](doc/NODES.md)) drive DekTec's own `dektec`
+FFmpeg device, which talks to the cards through CDTAPI. The device sources are part of the FFmpeg
+patch series in `deps/ffmpeg/` (taken from
+[DekTec's FFmpeg](https://github.com/dektec-com/ffmpeg-dektec) at tag `n9.1-dektec1`), so the FFmpeg
+built with `deps/ffmpeg/apply.sh` has them once it is configured with `--enable-libcdtapi`.
+Nothing from them is compiled otherwise. CDTAPI is a separate, BSD-3-Clause dependency, found
+through pkg-config, and the DekTec driver (Downloads → SDK at
+[dektec.com](https://www.dektec.com/products/SDK/ffmpeg/)) must be installed on the host. Build
+CDTAPI (`v6.15.0` or newer; pin a tag) and point FFmpeg's configure at its pkg-config directory:
+
+    git clone --branch v6.15.0 https://github.com/dektec-com/cdtapi
+    cmake -S cdtapi -B cdtapi-build -DCMAKE_BUILD_TYPE=Release \
+        -DCDTAPI_BUILD_TESTS=OFF -DCDTAPI_BUILD_EXAMPLES=OFF \
+        -DCMAKE_INSTALL_PREFIX=/opt/cdtapi -DCMAKE_INSTALL_LIBDIR=lib
+    cmake --build cdtapi-build --parallel
+    cmake --install cdtapi-build
+
+    PKG_CONFIG_PATH=/opt/cdtapi/lib/pkgconfig \
+        /path/to/FFmpeg/configure ... --enable-libcdtapi
+
+On a system whose CMake puts libraries under `lib64`, use `-DCMAKE_INSTALL_LIBDIR=lib64` and the
+matching pkg-config directory. A machine without a card can add `-DCDTAPI_SIM_ONLY=ON`, which keeps
+the emulated DTA-2178 that DekTec's own tests use. CDTAPI, and therefore the device, supports Linux
+and Windows only; on macOS the nodes build but no `dektec` device exists, so they fail with a
+message saying so.
+
+Once FFmpeg is rebuilt, `ffmpeg -sources dektec` and `ffmpeg -sinks dektec` list the ports as
+`<serial>:<port>`, which is the name the nodes take (a missing port means port 1):
+
+    node.add {"type": "dektec_input", "device": "2178000132:4", "dst": "capture"}
+    node.add {"type": "dektec_output", "device": "2178000132:4", "src": "muxed"}
+
+`input` and `output` also accept `"format": "dektec"`, with the device options in `"options"`; the
+device nodes add checked option names, a device listing, and live-capture defaults
+(`signal_timeout` and both read timeouts wait forever).
+
+
 ### Using as a library
 
 avplumber can be built as a static library: `make static_library` will make `libavplumber.a` which your app or library can link to. [`library_examples/obs-avplumber-source/CMakeLists.txt`](library_examples/obs-avplumber-source/CMakeLists.txt) is an example of CMake integration.

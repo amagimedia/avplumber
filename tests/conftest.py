@@ -79,7 +79,7 @@ def run_script():
 @pytest.fixture
 def require_device_node():
     """Skip unless the linked FFmpeg has the libavdevice device behind a device node
-    (decklink_*, ...). The probe creates the node with `list_devices`, which logs the
+    (decklink_*, dektec_*). The probe creates the node with `list_devices`, which logs the
     devices and stops node creation; a missing device fails first, with "this FFmpeg has no"."""
     def require(node_class, parameters):
         pytest.importorskip("_avplumber")
