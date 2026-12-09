@@ -26,10 +26,12 @@ def test_metal_backend_returns_metal_nodes():
     assert calls == [("compositor", {"name": "c"}), ("overlay", {})]
 
 
-def test_metal_backend_defers_the_keyer_and_wipes():
+def test_metal_backend_builds_the_keyer_and_defers_wipes():
+    from pyplumber import node
     backend = MetalMixerBackend()
-    with pytest.raises(NotImplementedError):
-        backend.compositor({}, keyer=True)
+    keyer = backend.compositor({"name": "k"}, keyer=True)
+    assert isinstance(keyer, node.MetalKeyer)
+    assert keyer.parameters["type"] == "metal_keyer"
     with pytest.raises(NotImplementedError):
         backend.wipe_upload("sdr")
 

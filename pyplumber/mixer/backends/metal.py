@@ -1,8 +1,8 @@
 """Metal construction policy for the macOS local mixer.
 
-The compositor draws VideoToolbox frames on a Metal canvas. The mixer's CUDA filters, NVENC
-encoders and Janus outputs are not available on macOS, so a local show is expected to output
-through ``iosurface_sink``; transitions and the downstream keyer are not implemented yet.
+The compositor and the downstream keyer draw VideoToolbox frames on a Metal canvas. The mixer's
+CUDA filters, NVENC encoders and Janus outputs are not available on macOS, so a local show is
+expected to output through ``iosurface_sink``; media wipes are not implemented yet.
 """
 from ..color import Color, validate_conversion
 
@@ -13,10 +13,10 @@ class MetalMixerBackend:
     graph_threads = 1
 
     def compositor(self, params, *, keyer=False, api=None):
-        if keyer:
-            raise NotImplementedError("metal: the downstream keyer is not implemented yet")
         from pyplumber import node
         api = api or node
+        if keyer:
+            return api.MetalKeyer(params)
         return api.MetalCompositor(params)
 
     def source_compositor(self, params, *, api=None):

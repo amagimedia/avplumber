@@ -233,6 +233,10 @@ class MetalTransition(InternalNode):
     TYPE = "metal_transition"
 
 
+class MetalKeyer(InternalNode):
+    TYPE = "metal_keyer"
+
+
 class DrmPrimeToCuda(InternalNode):
     TYPE = "drm_prime_to_cuda"
 
