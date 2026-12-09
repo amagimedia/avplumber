@@ -15,7 +15,7 @@ import os
 import sys
 import time
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from . import clipcache
 from . import config as mixer_config
@@ -25,7 +25,8 @@ from .color import Color, TEN_BIT_FORMATS, default_codec, hdr_metadata, renditio
 from .config import FEEDS
 from .control import BlockingConnection, MixerControl
 from .audio_gain import AudioGainController, register_audio_gain_commands
-from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, open_windows, paint_windows,
+from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, iosurface_browser_input_nodes,
+                            open_iosurface_windows, open_windows, paint_windows, stop_iosurface_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
 from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v210_input, build_raw420_input
@@ -109,6 +110,7 @@ class MixerOptions:
     remote_control_port: int = 7777
     codec: str = "h264_nvenc"
     working_format: str = "nv12"   # compositor/transition sw_format; p210le keeps 10-bit 4:2:2
+    backend: str = "cuda"          # "cuda" (Linux/NVIDIA) or "metal" (macOS local mixer)
     bitrate: str = "8M"
     fps: Any = DEFAULT_FPS          # config.parse_rate: an int, or a Fraction such as 30000/1001
     mixer_latency_ms: float | None = None
@@ -161,7 +163,7 @@ class MixerOptions:
             raise ValueError(f"--working-format must be one of {mixer_config.WORKING_FORMATS}")
         if self.wipe_color not in ("", "sdr"):
             raise ValueError("--wipe-color supports sdr only; HDR alpha wipes are unsupported")
-        if not self.codec.endswith("_nvenc"):
+        if self.backend == "cuda" and not self.codec.endswith("_nvenc"):
             raise ValueError("--codec must be an NVENC encoder for zero-copy output")
         object.__setattr__(self, "fps", mixer_config.parse_rate(self.fps, "--fps"))
         if not 0 <= self.remote_control_port <= 65535:
@@ -223,6 +225,7 @@ class MixerApplication:
     wipe_file: str | None = None
     wipe_files: tuple[str, ...] = ()
     browser_windows: tuple[str, ...] = ()   # reloaded after the chains start: static pages paint only on load
+    browser_processes: tuple = ()            # headless IOSurface capture processes (macOS)
     dmabuf_rest: str = ""
     aux_buses: AuxBuses | None = None                # pyplumber.mixer.aux.AuxBuses, with a config that has buses
     wipe_cache_mb: float = 640.0            # hold decoded wipes in GPU memory
@@ -316,6 +319,10 @@ class MixerApplication:
 
     def _deferred_sources(self) -> tuple[str, ...]:
         """The edges of the sources start_sources_last holds back until the show runs."""
+        # The Metal transition warm-up waits for a frame, so its sources must already run; the
+        # CUDA deferral exists to protect start-up surface pools.
+        if getattr(getattr(self.mixer, "backend", None), "name", "") == "metal":
+            return ()
         if not (self.start_sources_last and self.compositor_inputs):
             return ()
         browsers = set(self.browser_input_edges)
@@ -759,6 +766,9 @@ class MixerApplication:
             # shutdown() joining groups that stop concurrently (its group order was never defined).
             for group in (*self.input_groups, *(bus.group for bus in self.aux_buses or ())):
                 self.avp.group(group).stopNodes()
+        # After the groups: a publisher's audio socket closing while its source group still runs
+        # looks like a dropped feed, and the group's restart races the shutdown.
+        stop_iosurface_windows(self.browser_processes)
         self.avp.shutdown()
         log.info("Graph stopped in %.1f s", time.monotonic() - started)
 
@@ -784,8 +794,15 @@ def load_avp_api():
         ForceKeyFrame,
         Input,
         InputRec,
+        IOSurfaceSource,
         IpcDmabufSource,
         IpcDmabufSink,
+        IOSurfaceSink,
+        MetalCompositor,
+        MetalKeyer,
+        MetalRectOverlay,
+        MetalTransition,
+        MetalUpload,
         MixerCompositor,
         MixerKeyer,
         MixerDelivery,
@@ -826,8 +843,15 @@ def load_avp_api():
         ForceKeyFrame=ForceKeyFrame,
         Input=Input,
         InputRec=InputRec,
+        IOSurfaceSource=IOSurfaceSource,
         IpcDmabufSource=IpcDmabufSource,
         IpcDmabufSink=IpcDmabufSink,
+        IOSurfaceSink=IOSurfaceSink,
+        MetalCompositor=MetalCompositor,
+        MetalKeyer=MetalKeyer,
+        MetalRectOverlay=MetalRectOverlay,
+        MetalTransition=MetalTransition,
+        MetalUpload=MetalUpload,
         MixerCompositor=MixerCompositor,
         MixerKeyer=MixerKeyer,
         MixerDelivery=MixerDelivery,
@@ -847,6 +871,11 @@ def load_avp_api():
         Split=Split,
         PackedToCuda=PackedToCuda,
     )
+
+
+# Output containers that can carry a second stream beside the picture. An elementary stream (h264,
+# hevc, ...) has no audio, so a rendition written in one is video only, whatever the program carries.
+AUDIO_CONTAINERS = frozenset({"mpegts", "flv", "mp4", "matroska", "mov"})
 
 
 def infer_output_format(output: str, explicit_format: str | None = None) -> str:
@@ -918,14 +947,20 @@ def _pacing_loop(index: int) -> str:
     return f"pacing_{index % PACING_LOOPS}"
 
 
-def _init_avp(avp_options, api, on_error: ExitStack):
+def _init_avp(avp_options, api, on_error: ExitStack, backend: str = "cuda"):
     """AVPlumber instance + control server + CUDA hwaccel — shared by both the
-    --input and --config build paths. A failed or interrupted build shuts it down."""
+    --input and --config build paths. A failed or interrupted build shuts it down.
+    The Metal compositor owns its own context, so a metal show creates no FFmpeg device."""
     avp = api.AVPlumber()
     on_error.callback(avp.shutdown)
     if avp_options.remote_control_port:
         avp.enableControlServer(avp_options.remote_control_port)
-    avp.executeCommandsFromString(f'hwaccel.init {{ "name": "{HWACCEL}", "type": "cuda" }}')
+    if backend == "metal":
+        # VideoToolbox decodes into CVPixelBuffer/IOSurface frames the Metal compositor reads
+        # zero-copy; there is no CUDA device.
+        avp.executeCommandsFromString(f'hwaccel.init {{ "name": "{HWACCEL}", "type": "videotoolbox" }}')
+    else:
+        avp.executeCommandsFromString(f'hwaccel.init {{ "name": "{HWACCEL}", "type": "cuda" }}')
     # The queue rounds to 2**n - 1 slots: requesting 4 retains up to 7 frames.
     avp.edges.planCapacity("*", 3)
     return avp
@@ -934,6 +969,7 @@ def _init_avp(avp_options, api, on_error: ExitStack):
 def _make_builder(avp, api, options, *, canvas, fps, working_format, color: Color | str = "sdr", wipe_color=None):
     """The mixer builder, configured identically for both build paths (canvas,
     rate and working_format are the only per-path differences)."""
+    metal = getattr(options, "backend", "cuda") == "metal"
     return api.MixerGraphBuilder(
         avp, name=MIXER_NAME, canvas=canvas, fps=mixer_config.rate_pair(fps),
         latency_ms=options.mixer_latency_ms, input_poll_ms=options.mixer_input_poll_ms,
@@ -942,7 +978,10 @@ def _make_builder(avp, api, options, *, canvas, fps, working_format, color: Colo
         defer_initial_routes=True, defer_output=True,
         keyframe_node=JANUS_KEYFRAME_NODE if options.janus_output else None,
         audio_router_node=options.audio_router_node or None,
-        cache_wipes_mb=options.wipe_cache_mb or None, working_format=working_format, color=color,
+        cache_wipes_mb=options.wipe_cache_mb or None,
+        working_format=("bgra" if metal else working_format), color=color,
+        # Only name a non-default backend: callers that wrap MixerGraphBuilder pass their own.
+        **({"backend": options.backend} if getattr(options, "backend", "cuda") != "cuda" else {}),
         wipe_color=options.wipe_color or wipe_color)
 
 
@@ -968,12 +1007,18 @@ def _hdr_metadata(r: "mixer_config.Rendition", target) -> dict | None:
 
 def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, codec: str,
                          enc_format: str, color: dict, output_format=None, hdr_metadata=None,
-                         prefix: str = "", group: str = OUTPUT_GROUP, failure_mode: str = "panic") -> None:
+                         prefix: str = "", group: str = OUTPUT_GROUP, failure_mode: str = "panic",
+                         metal: bool = False, audio_edge: str | None = None) -> None:
     """``force_fps -> assume_format -> nvenc -> mux -> output``, nodes named ``<prefix or id>_*``.
     An MXL target is packed to v210 on the GPU instead of encoded (``cuda_to_v210`` in place of
-    ``assume_format -> nvenc``) and published as the video flow ``r.flow`` of the domain ``r.url``."""
+    ``assume_format -> nvenc``) and published as the video flow ``r.flow`` of the domain ``r.url``.
+    On the metal backend the frames are VideoToolbox CVPixelBuffers, not CUDA arrays.
+    *audio_edge* (an ``audio_mixer`` bus, fltp/48 kHz) is encoded alongside the picture and
+    muxed into the same file."""
     name = lambda suffix: f"{prefix or r.id}_{suffix}"  # noqa: E731
     mxl = r.target == "mxl"
+    if mxl and metal:
+        raise NotImplementedError("metal: MXL renditions are not implemented yet")
     output_format = "mxl" if mxl else infer_output_format(r.target, output_format)
     bitrate = f"{r.bitrate_kbps}k"
     profile = r.profile or (("main10" if enc_format in TEN_BIT_FORMATS else "main") if "hevc" in codec else "high")
@@ -983,13 +1028,28 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
     # enc_video show_keyframes; forced-idr makes NVENC's forced picture an IDR). MPEG-TS wraps the
     # large show timestamps the same way on both hosts; an MP4 or FLV would start months in.
     show = os.environ.get("AVP_CLOCK_ORIGIN") == "tai" and output_format == "mpegts"
+    audio_streams = []
+    audio_nodes = []
+    if audio_edge is not None:
+        # The encoder re-blocks the bus's fltp/48 kHz blocks to AAC's 1024-sample frames.
+        audio_streams = [name("audio_encoded")]
+        audio_nodes = [
+            ("ResampleAudio", {"name": name("audio_resample"), "src": audio_edge,
+                               "dst": name("audio_pcm"), "dst_sample_rate": 48_000,
+                               "dst_channel_layout": "stereo", "dst_sample_format": "fltp",
+                               "compensation": 0}),
+            ("EncAudio", {"name": name("audio_encoder"), "src": name("audio_pcm"),
+                          "dst": name("audio_encoded"), "codec": "aac",
+                          "options": {"b": "192k"}}),
+        ]
     add_nodes(avp, api, [
         # The MXL muxer writes each packet to the next grain, so force_fps's constant rate is the flow's.
         ("ForceFPS", {"name": name("fps"), "src": edge, "dst": name("fps"), "fps": mixer_config.rate_text(r.fps)}),
         *([("CudaToV210", {"name": name("pack"), "src": name("fps"), "dst": name("encoded"),
                            "width": r.width, "height": r.height, "fps": mixer_config.rate_text(r.fps)})] if mxl else [
         ("AssumeVideoFormat", {"name": name("format"), "src": name("fps"), "dst": name("video"),
-                               "width": r.width, "height": r.height, "pixel_format": "cuda",
+                               "width": r.width, "height": r.height,
+                               "pixel_format": "videotoolbox" if metal else "cuda",
                                "real_pixel_format": enc_format}),
         ("EncVideo", {"name": name("encoder"), "src": name("video"), "dst": name("encoded"),
                       "codec": codec, "hwaccel": HWACCEL,
@@ -999,7 +1059,10 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
                                   "g": gop, "bf": 0, "preset": r.preset,
                                   "tune": "ll", "profile": profile, **dpb_options(r.dpb_size), **color,
                                   **({"forced-idr": 1} if show else {})}})]),
-        ("Mux", {"name": name("mux"), "src": [name("encoded")], "dst": name("muxed"), "ts_sort_wait": 0,
+        *audio_nodes,
+        # With audio, wait long enough for the other stream's packet to interleave them.
+        ("Mux", {"name": name("mux"), "src": [name("encoded"), *audio_streams], "dst": name("muxed"),
+                 "ts_sort_wait": 100 if audio_streams else 0,
                  **({"show_time": True} if show else {})}),
         ("Output", {"name": name("output"), "src": name("muxed"), "url": r.url if mxl else r.target,
                     "format": output_format, **({"options": {"video_flow_id": r.flow}} if mxl else {}),
@@ -1007,14 +1070,15 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
     ], group=group)
 
 
-def _rendition_target(r, working_format, color):
+def _rendition_target(r, working_format, color, backend="cuda"):
     """Encoder and color contract of a rendition, from the canvas when it declares neither."""
-    codec = r.codec or default_codec(working_format)
+    codec = r.codec or default_codec(working_format, backend)
     return codec, rendition_color(color, codec, r.color or None, r.tonemap)
 
 
 def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
-                      canvas, working_format: str, color: Color | str = "sdr", backend=None, held=None):
+                      canvas, working_format: str, color: Color | str = "sdr", backend=None, held=None,
+                      audio_edges: Mapping[str, str] | None = None):
     """One encoder per rendition, all fed from the single composited program.
 
     The compositor renders once at the canvas rate, so an extra rendition costs an
@@ -1062,27 +1126,45 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
                               for (width, height), dst in sized.items()],
                 hwaccel=HWACCEL, name="transform_renditions" + suffix, group=OUTPUT_GROUP, on_error="panic")))
     listeners = []
+    metal = getattr(backend, "name", "") == "metal"
     for r in renditions:
-        codec, target = _rendition_target(r, working_format, color)
-        enc_format = rendition_format(working_format, codec, target, r.profile)
-        scaled = f"program_scaled_{r.id}"
-        # Named scale_<id> for the size it used to change; it converts color and storage only.
-        avp.addNode(api.FilterVideo({
-            "name": f"scale_{r.id}", "src": edges[r.id], "dst": scaled, "hwaccel": HWACCEL, "group": OUTPUT_GROUP,
-            "threads": backend.graph_threads,
-            "graph": backend.conversion(target, enc_format, source=color, source_format=working_format,
-                                        tonemap=r.tonemap or "clip", hdr_peak=r.tonemap_peak * 100,
-                                        desat=r.tonemap_desat, param=r.tonemap_param),
-            # Below a transform the graph is built from the first frame. A transform with
-            # several sizes declares no format to build it from earlier, and a CUDA graph built
-            # early is built again when the first frame brings its frame pool.
-            **({"defer_preliminary_init": True} if r in resized else {}),
-        }))
+        codec, target = _rendition_target(r, working_format, color,
+                                          getattr(backend, "name", "cuda"))
+        if metal:
+            # The canvas already is the encoder's input: BGRA VideoToolbox frames straight from
+            # the Metal compositor. h264_videotoolbox takes NV12 only, and HDR needs a tone-map/
+            # 10-bit path the metal backend does not have yet.
+            if codec != "hevc_videotoolbox":
+                raise NotImplementedError(
+                    f"metal: {codec or 'the default codec'} renditions are not implemented yet; "
+                    "the BGRA canvas needs hevc_videotoolbox")
+            if target.transfer != "sdr":
+                raise NotImplementedError("metal: HDR renditions are not implemented yet")
+            enc_format = "bgra"
+            scaled = edges[r.id]
+        else:
+            enc_format = rendition_format(working_format, codec, target, r.profile)
+            scaled = f"program_scaled_{r.id}"
+            # Named scale_<id> for the size it used to change; it converts color and storage only.
+            avp.addNode(api.FilterVideo({
+                "name": f"scale_{r.id}", "src": edges[r.id], "dst": scaled, "hwaccel": HWACCEL, "group": OUTPUT_GROUP,
+                "threads": backend.graph_threads,
+                "graph": backend.conversion(target, enc_format, source=color, source_format=working_format,
+                                            tonemap=r.tonemap or "clip", hdr_peak=r.tonemap_peak * 100,
+                                            desat=r.tonemap_desat, param=r.tonemap_param),
+                # Below a transform the graph is built from the first frame. A transform with
+                # several sizes declares no format to build it from earlier, and a CUDA graph built
+                # early is built again when the first frame brings its frame pool.
+                **({"defer_preliminary_init": True} if r in resized else {}),
+            }))
         if r.target != "janus":
             _build_record_output(avp, api, scaled, r, codec=codec, enc_format=enc_format,
                                  color=target.tags, output_format=options.output_format,
-                                 hdr_metadata=_hdr_metadata(r, target))
+                                 hdr_metadata=_hdr_metadata(r, target), metal=metal,
+                                 audio_edge=(audio_edges or {}).get(r.id))
             continue
+        if metal:
+            raise NotImplementedError("metal: Janus renditions are not implemented yet")
         listeners.append(build_janus_output(
             avp, api, scaled,
             JanusVideoConfig(
@@ -1128,8 +1210,11 @@ def build_application(cfg: mixer_config.MixerConfig, options: MixerOptions | Non
                       janus_output=any(r.target == "janus" for r in cfg.renditions)
                       if cfg.renditions else options.janus_output)
     MixerOptions.validate(options)
+    metal = getattr(options, "backend", "cuda") == "metal"
     if not cfg.renditions and not options.output and not options.janus_output:
-        raise ValueError("at least one rendition or output is required")
+        # A metal show may be monitor-only: the local IOSurface sinks are its output.
+        if not (metal and options.dmabuf_monitor_dir):
+            raise ValueError("at least one rendition or output is required")
     cfg = mixer_config.with_probed_sizes(cfg)
     api = api or load_avp_api()
     with ExitStack() as on_error:
@@ -1157,18 +1242,34 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     if options.cuda_ipc_output and (cfg.dsk_keys or cfg.wipes or options.wipe_file):
         raise ValueError("CUDA IPC output expects stingers rendered in the scene")
     browsers = {i: s for i, s in enumerate(cfg.sources) if s.kind == "browser" and s.id not in external}
+    browser_processes: list = []
     if browsers:
-        open_windows(options.dmabuf_rest, [{"id": s.id, "url": s.location, "width": s.width,
-                                            "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
-                                            "ringSize": cfg.browser_frame_queue,
-                                            "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
-        wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
-                          for suffix in (("", "-audio") if s.has_audio else ("",))],
-                         options.preheat_timeout_sec)
+        descriptors = [{"id": s.id, "url": s.location, "width": s.width,
+                        "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
+                        "ringSize": cfg.browser_frame_queue,
+                        "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()]
+        if getattr(options, "backend", "cuda") == "metal":
+            # macOS: each page is captured headlessly in an offscreen Electron window and connects
+            # to the source's own socket, which the graph creates when it starts. No dma-browser
+            # REST service and no window on screen.
+            browser_processes = open_iosurface_windows(descriptors, options)
+            on_error.callback(lambda: stop_iosurface_windows(browser_processes))
+            # The video socket has the graph as its server and the publisher retries; the audio
+            # socket has the publisher as its server, so the graph's input can only connect once
+            # the process has it open.
+            audio_sockets = [f"{options.dmabuf_socket_dir}/{s.id}-audio.sock"
+                             for s in browsers.values() if s.has_audio]
+            if audio_sockets and browser_processes:
+                wait_for_sockets(audio_sockets, options.preheat_timeout_sec)
+        else:
+            open_windows(options.dmabuf_rest, descriptors)
+            wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
+                              for suffix in (("", "-audio") if s.has_audio else ("",))],
+                             options.preheat_timeout_sec)
 
     # Browser REST failures must occur before native control threads exist;
     # otherwise Python can print a traceback yet hang during interpreter exit.
-    avp = _init_avp(options, api, on_error)
+    avp = _init_avp(options, api, on_error, backend=getattr(options, "backend", "cuda"))
     canvas = (cfg.canvas_w, cfg.canvas_h)
     mixer = _make_builder(avp, api, options, canvas=canvas, fps=cfg.fps, working_format=cfg.working_format,
                           color=cfg.out_color, wipe_color=cfg.wipe_color or None)
@@ -1198,17 +1299,27 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             avp.addNode(source_type({"name": f"input_{index}_vmm_source", "socket": external[source.id],
                                      "hwaccel": HWACCEL, "dst": edge, "group": group}))
         elif source.kind == "browser":
-            nodes, edge = dmabuf_cuda_input_nodes(
-                api, prefix=f"input_{index}", socket=f"{options.dmabuf_socket_dir}/{source.id}.sock",
-                fps=cfg.fps, drm_hwaccel=None,
-                cuda_hwaccel=HWACCEL, source_group=group, processing_group=group, hold=True,
-                # Every page keeps its alpha, blended at build or not: a key or a layer may take
-                # it later without a new graph. Drawn without blend it is opaque as before.
-                preserve_alpha=True, browser_frame_queue=cfg.browser_frame_queue,
-                event_loop=_pacing_loop(index))
+            socket_path = f"{options.dmabuf_socket_dir}/{source.id}.sock"
+            metal = getattr(options, "backend", "cuda") == "metal"
+            if metal:
+                nodes, edge = iosurface_browser_input_nodes(
+                    api, prefix=f"input_{index}", socket=socket_path, fps=cfg.fps,
+                    source_group=group, processing_group=group, hold=True,
+                    event_loop=_pacing_loop(index))
+            else:
+                nodes, edge = dmabuf_cuda_input_nodes(
+                    api, prefix=f"input_{index}", socket=socket_path,
+                    fps=cfg.fps, drm_hwaccel=None,
+                    cuda_hwaccel=HWACCEL, source_group=group, processing_group=group, hold=True,
+                    # Every page keeps its alpha, blended at build or not: a key or a layer may take
+                    # it later without a new graph. Drawn without blend it is opaque as before.
+                    preserve_alpha=True, browser_frame_queue=cfg.browser_frame_queue,
+                    event_loop=_pacing_loop(index))
             for node in nodes:
                 avp.addNode(node)
             if source.has_audio:
+                # Both publishers (dma-browser and the iOSurface Electron capture) own the
+                # audio socket and stream raw f32le stereo; the mixer connects as a client.
                 audio_edge = build_browser_audio(avp, api, str(index),
                                                  f"{options.dmabuf_socket_dir}/{source.id}-audio.sock",
                                                  group=group, event_loop=_pacing_loop(index))
@@ -1251,6 +1362,8 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                              alpha_inputs.pair_team(index) if key_fill else None)
                 edge, audio_edge = build_input(
                     avp, api, str(index), source.location, continuous_loop=True,
+                    **({"decoder_pixel_format": "?videotoolbox"}
+                       if getattr(options, "backend", "cuda") == "metal" else {}),
                     **({"input_params": {"format": "libndi_newtek", "options": {
                         **NDI_INPUT_OPTIONS, **({"extra_ips": source.extra_ips} if source.extra_ips else {}),
                         # A sender with alpha is asked for BGRA always: left to choose, the receiver
@@ -1454,10 +1567,14 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             if feed == "clean" and not (keyer and any(r.feed == "clean" for r in renditions)):
                 continue
             edge = feeds[feed]
+            # Nothing but the monitor reads the feed in a monitor-only show (no rendition or CUDA
+            # IPC output): a "through" branch would fill its unwired edge and block the tap.
+            through = bool(renditions) or bool(options.cuda_ipc_output)
             tapped = tap_monitor(avp, api, mixer.backend, options.dmabuf_monitor_dir,
                                  "program" if feed == "dirty" else "clean", edge, cfg.out_color,
-                                 cfg.working_format, OUTPUT_GROUP, HWACCEL)
-            feeds = {name: tapped if src == edge else src for name, src in feeds.items()}
+                                 cfg.working_format, OUTPUT_GROUP, HWACCEL, through=through)
+            if tapped is not None:
+                feeds = {name: tapped if src == edge else src for name, src in feeds.items()}
     if aux:
         for bus in aux:
             bus.build(options)
@@ -1527,17 +1644,52 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     avp.registerControlCommand("mixer.debug_overlay", debug_overlay, True)
     held = []
     # Purge idle imports left by the capture pool's start-up churn.
-    importers = tuple(f"input_{index}_to_cuda" for index in browsers)
+    # macOS browser inputs are IOSurface sources, not dma-buf importers, and their publisher
+    # connects to the source's socket: there is no dma-browser REST service to poll or repaint.
+    metal_browser = getattr(options, "backend", "cuda") == "metal"
+    importers = () if metal_browser else tuple(f"input_{index}_to_cuda" for index in browsers)
+    # The program audio bus feeds each file rendition's mux and, with Janus, the program output:
+    # an edge has one consumer, so split it when more than one reads it.
+    record_audio: dict[str, str] = {}
+    janus_audio_edge = program_audio_edge
+    if program_audio_edge:
+        records = [r for r in renditions if r.target not in ("janus", "mxl")]
+        audio_records = []
+        for r in records:
+            if infer_output_format(r.target, options.output_format) in AUDIO_CONTAINERS:
+                audio_records.append(r)
+            else:
+                log.warning("rendition %s: %s is an elementary stream without audio; the program audio is not muxed",
+                            r.id, r.target)
+        # A rendition id is also the prefix of its audio nodes, which the Janus audio nodes share.
+        if options.janus_output and any(r.id == "janus" for r in audio_records):
+            raise mixer_config.ConfigError("a file rendition may not be named \"janus\" with janus_output: "
+                                           "its audio nodes would collide with the Janus audio output's")
+        readers = [r.id for r in audio_records] + (["janus"] if options.janus_output else [])
+        if len(readers) > 1:
+            branches = [f"program_audio_{name}" for name in readers]
+            avp.addNode(api.Split({"name": "split_program_audio_inputs", "src": program_audio_edge,
+                                   "dst": branches, "group": OUTPUT_GROUP, "on_error": "panic",
+                                   "drop": True}))
+            record_audio = dict(zip((r.id for r in audio_records), branches))
+            janus_audio_edge = branches[-1] if options.janus_output else None
+        else:
+            record_audio = {r.id: program_audio_edge for r in audio_records}
     if options.cuda_ipc_output:
         from pyplumber.node import InternalNode
         sink_type = type("CudaIpcSink", (InternalNode,), {"TYPE": "cuda_ipc_sink"})
         avp.addNode(sink_type({"name": "program_vmm", "socket": options.cuda_ipc_output,
                                "hwaccel": HWACCEL, "src": feeds["dirty"], "group": OUTPUT_GROUP}))
         listener = None
-    else:
+    elif renditions:
         listener = _build_renditions(avp, api, options, renditions, feeds, canvas=canvas,
-                                     working_format=cfg.working_format, color=cfg.out_color, backend=mixer.backend, held=held)
-    if program_audio_edge and options.janus_output:
+                                     working_format=("bgra" if getattr(options, "backend", "cuda") == "metal"
+                                                     else cfg.working_format),
+                                     color=cfg.out_color, backend=mixer.backend, held=held,
+                                     audio_edges=record_audio)
+    else:
+        listener = None   # a metal monitor-only show has no encoder
+    if janus_audio_edge and options.janus_output:
         from .janus import JanusAudioConfig, build_janus_audio_output
         # Renditions beyond the legacy single audio leg that opt into their own audio_port (e.g.
         # "hdr") get the literal same program audio, duplicated: they encode the same composite as
@@ -1549,24 +1701,26 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             # into the node's "dst", which is what the dependency sort tracks.
             branches = [f"janus_audio_{r.id}_src" for r in duplicates]
             avp.addNode(api.Split({
-                "name": "split_program_audio", "src": program_audio_edge,
-                "dst": [program_audio_edge + "_split", *branches], "group": OUTPUT_GROUP, "on_error": "panic",
+                "name": "split_program_audio", "src": janus_audio_edge,
+                "dst": [janus_audio_edge + "_split", *branches], "group": OUTPUT_GROUP, "on_error": "panic",
                 "drop": True,   # a stopped audio output loses its own audio and holds back no other
             }))
-            program_audio_edge = program_audio_edge + "_split"
+            janus_audio_edge = janus_audio_edge + "_split"
             for r, branch in zip(duplicates, branches):
                 build_janus_audio_output(
                     avp, api, branch,
                     JanusAudioConfig(host=options.janus_host, audio_port=r.audio_port),
                     group=OUTPUT_GROUP, prefix=f"janus_audio_{r.id}")
         build_janus_audio_output(
-            avp, api, program_audio_edge,
+            avp, api, janus_audio_edge,
             JanusAudioConfig(host=options.janus_host),
             group=OUTPUT_GROUP, prefix="janus_audio")
     return _application(avp, mixer, options, input_edges, listener, compositor_inputs=tuple(compositor_inputs),
                         routed_inputs=False, held_outputs=tuple(held), browser_importers=importers,
-                        wipe_files=tuple(w.path for w in cfg.wipes), browser_windows=tuple(s.id for s in browsers.values()),
-                        browser_input_edges=tuple(input_edges[i] for i in browsers),
+                        wipe_files=tuple(w.path for w in cfg.wipes),
+                        browser_processes=tuple(browser_processes),
+                        browser_windows=() if metal_browser else tuple(s.id for s in browsers.values()),
+                        browser_input_edges=() if metal_browser else tuple(input_edges[i] for i in browsers),
                         delivery_monitor=True,
                         aux_buses=aux, audio_edges=tuple(audio_edges), optional_input_edges=tuple(optional_input_edges),
                         restarting_inputs=tuple(restarting_inputs), input_slots=input_slots)

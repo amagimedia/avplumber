@@ -56,6 +56,7 @@ public:
             case AV_HWDEVICE_TYPE_DRM:    return AV_PIX_FMT_DRM_PRIME;
             case AV_HWDEVICE_TYPE_VDPAU:  return AV_PIX_FMT_VDPAU;
             case AV_HWDEVICE_TYPE_OPENCL: return AV_PIX_FMT_OPENCL;
+            case AV_HWDEVICE_TYPE_VIDEOTOOLBOX: return AV_PIX_FMT_VIDEOTOOLBOX;
             default:                      return AV_PIX_FMT_NONE;
         }
     }

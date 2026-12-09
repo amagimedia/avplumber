@@ -144,6 +144,13 @@ bool isEofMarker(const av::AudioSamples& f)
     return f.pts().isNoPts();
 }
 
+bool hasVideoData(const av::VideoFrame& f)
+{
+    if (f.isValid()) return true;
+    const AVFrame* raw = f.raw();
+    return raw != nullptr && raw->format == AV_PIX_FMT_VIDEOTOOLBOX && raw->data[3] != nullptr;
+}
+
 bool isEofMarker(const EglImageFrame& f)
 {
     return f.pts().isNoPts();

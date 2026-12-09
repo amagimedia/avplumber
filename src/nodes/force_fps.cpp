@@ -32,6 +32,11 @@ private:
         last_frame_ = frm;
         last_unused_ = unused;
     }
+    // A VideoToolbox frame has no data[0]; avcpp's isValid() would take it for empty.
+    static bool hasData(const T &frm) {
+        if constexpr (std::is_same_v<T, av::VideoFrame>) return hasVideoData(frm);
+        else return frm.isValid();
+    }
 public:
     ForceFPS(std::unique_ptr<Source<T>> &&source, std::unique_ptr<Sink<T>> &&sink,
              const av::Rational fps, const av::Rational timebase, std::string label):
@@ -76,7 +81,7 @@ public:
                 break;
             }
 
-            if (!pkt.isValid()) {
+            if (!hasData(pkt)) {
                 process_next = true;
                 continue;
             }

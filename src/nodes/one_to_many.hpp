@@ -31,7 +31,7 @@ protected:
 
     void stampSource(T* data) {
         if constexpr (std::is_same_v<T, av::VideoFrame>) {
-            if (source_identity_.empty() || !data->isValid() || !data->pts().isValid()) return;
+            if (source_identity_.empty() || !hasVideoData(*data) || !data->pts().isValid()) return;
             const auto key = std::string(avp::mixer::sourcePrefix) + source_identity_;
             if (const auto* capture = av_dict_get(data->raw()->metadata, avp::mixer::captureKey, nullptr, 0)) {
                 avp::mixer::setFrameTag(data->raw(), key.c_str(), capture->value);

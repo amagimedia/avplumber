@@ -151,6 +151,10 @@ class EglImageFrame; // fwd
 bool isEofMarker(const EglImageFrame& f);
 bool isEofMarker(const MetadataFrame& f);
 
+/// Whether a video frame carries picture data. avcpp's isValid() looks at data[0] (and VAAPI's
+/// data[3]); a VideoToolbox frame keeps its CVPixelBuffer in data[3].
+bool hasVideoData(const av::VideoFrame& f);
+
 av::Packet createEofPacket(int streamIndex = -1);
 
 /// Marks `p` as the start of the stream again, as a looping file input marks a new pass that

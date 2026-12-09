@@ -60,6 +60,7 @@ from pyplumber.node import (
     InputRec,
     Demux,
     DecVideo,
+    MetalUpload,
     OneToMany,
     OneToManyNb,
     Realtime,
@@ -140,7 +141,10 @@ class MixerGraphBuilder:
         self.vmm_slots = vmm_slots
         self.working_format = working_format
         self.color = Color.parse(color)
-        self.color.validate_format(working_format)
+        # The Metal canvas is BGRA, which the mixer's YUV storage validation does not list.
+        self.metal = self.backend.name == "metal"
+        if not self.metal:
+            self.color.validate_format(working_format)
         self.wipe_color = Color.parse(wipe_color) if wipe_color is not None else None
         if self.wipe_color is not None and self.wipe_color != Color():
             raise ValueError("Alpha wipes currently require SDR; HDR alpha decode is unsupported")
@@ -691,6 +695,10 @@ class MixerGraphBuilder:
     def _color_graph(self, source):
         """The filter graph that brings *source*'s frames to the canvas's colour and storage."""
         if source.packed_rgb:
+            if self.metal:
+                # The Metal compositor draws packed BGRA VideoToolbox frames directly; there is
+                # no YUV canvas to convert to.
+                return source.color.setparams if source.color else ""
             if self.working_format not in SEMIPLANAR_FORMATS:
                 raise ValueError("Packed RGB compositing requires a semiplanar canvas (NV12/NV16/P010/P210)")
             return source.color.setparams + (":alpha_mode=premultiplied" if source.premultiplied_alpha else "")
@@ -718,6 +726,10 @@ class MixerGraphBuilder:
         return dict(source.color.tags) if graph == source.color.setparams else None
 
     def _color_edge(self, source, edge, label, graph=None):
+        if self.metal:
+            # The Metal compositor reads BGRA VideoToolbox frames: the source chain already
+            # converted them, and a CPU filter cannot sit on that edge.
+            return edge
         graph = graph or self._color_graph(source)
         if not source.packed_rgb and source.color_tagged and graph == source.color.setparams:
             return edge
@@ -992,15 +1004,26 @@ class MixerGraphBuilder:
             "routing": {"v:0": self._e("wipe_v_pkt")},
             "group": load_group,
         }))
-        self.avp.addNode(DecVideo({
-            "name": self._n("wipe_dec"),
-            "src": self._e("wipe_v_pkt"),
-            "dst": self._e("wipe_dec_out"),
-            "pixel_format": "?" + self.backend.hardware_format,
-            "hwaccel": self.hwaccel,
-            "codec_map": ALPHA_CODEC_MAP,
-            "group": load_group,
-        }))
+        if self.metal:
+            # Alpha clips (QuickTime RLE, ProRes 4444) decode on the CPU in their own format;
+            # this machine's FFmpeg offers no VideoToolbox decoder for those codecs.
+            self.avp.addNode(DecVideo({
+                "name": self._n("wipe_dec"),
+                "src": self._e("wipe_v_pkt"),
+                "dst": self._e("wipe_dec_out"),
+                "codec_map": ALPHA_CODEC_MAP,
+                "group": load_group,
+            }))
+        else:
+            self.avp.addNode(DecVideo({
+                "name": self._n("wipe_dec"),
+                "src": self._e("wipe_v_pkt"),
+                "dst": self._e("wipe_dec_out"),
+                "pixel_format": "?" + self.backend.hardware_format,
+                "hwaccel": self.hwaccel,
+                "codec_map": ALPHA_CODEC_MAP,
+                "group": load_group,
+            }))
         # Alpha media codecs decode on the CPU. Upload to the mixer device.
         self.avp.addNode(FilterVideo({
             "name": self._n("wipe_fmt"),
@@ -1010,12 +1033,23 @@ class MixerGraphBuilder:
             # the GPU. Resizing to the canvas on a CPU thread cost two thirds of
             # this chain and made the compositor miss 60 Hz ticks during a wipe.
             "graph": self.backend.wipe_upload(self.wipe_color),
-            "hwaccel": self.hwaccel,
+            **({} if self.metal else {"hwaccel": self.hwaccel}),
             "group": load_group,
         }))
+        wipe_source = self._e("wipe_fmt_out")
+        if self.metal:
+            # The compositor reads VideoToolbox frames: one upload per cached frame.
+            self.avp.addNode(MetalUpload({
+                "name": self._n("wipe_upload"),
+                "src": self._e("wipe_fmt_out"),
+                "dst": self._e("wipe_dev_out"),
+                "fps": fps_str,
+                "group": load_group,
+            }))
+            wipe_source = self._e("wipe_dev_out")
         self.avp.addNode(Realtime({
             "name": self._n("wipe_rt"),
-            "src": self._e("wipe_fmt_out"),
+            "src": wipe_source,
             "dst": self._e("wipe_rt_out"),
             # Decoding per take, the clip is stamped as it plays. Filling the cache it is
             # only paced: it keeps its own timestamps, so a stalled load leaves no gap in
@@ -1072,6 +1106,7 @@ class MixerGraphBuilder:
             self._e("wipe_v_pkt"),
             self._e("wipe_dec_out"),
             self._e("wipe_fmt_out"),
+            self._e("wipe_dev_out"),
             self._e("wipe_rt_out"),
             self._e("wipe_rt_fps_out"),
             self._e("final_wipe_pre"),

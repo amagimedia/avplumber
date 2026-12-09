@@ -368,6 +368,8 @@ public:
             std::shared_ptr<Node> node = edge->producer().lock();
             if (node==nullptr) return nullptr;
             edge = node->sourceEdge();
+            // A source node has no upstream edge to look at.
+            if (edge == nullptr) return nullptr;
             md = edge->metadata<MD>();
         }
     }

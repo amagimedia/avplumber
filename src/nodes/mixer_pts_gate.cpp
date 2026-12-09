@@ -19,13 +19,13 @@ public:
         auto* input = this->source_->peek(100);
         if (!input) return;
         av::VideoFrame output = *input;
-        if (output.isValid() && last_pts_.isValid() && output.pts().isValid() && output.pts() <= last_pts_) {
+        if (hasVideoData(output) && last_pts_.isValid() && output.pts().isValid() && output.pts() <= last_pts_) {
             this->source_->pop();
             return;
         }
         if (this->edgeSink()->tryPutForRetry(output)) {
             this->source_->pop();
-            if (output.isValid() && output.pts().isValid()) last_pts_ = output.pts();
+            if (hasVideoData(output) && output.pts().isValid()) last_pts_ = output.pts();
         } else {
             this->edgeSink()->edge()->consumedEvent().wait(2);
         }

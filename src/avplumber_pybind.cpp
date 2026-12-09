@@ -735,6 +735,9 @@ PYBIND11_MODULE(_avplumber, m) {
         })
         .def_property_readonly("parameters", &NodeWrapper::parameters)
         .def("getObject", &NodeWrapper::getObject)
+        .def("setObject", [](NodeWrapper &nw, const std::string &key, const py::object &value) {
+            nw.setObject(key, pyjson::to_json(value));
+        })
         // These block on node threads (which may need the GIL for Python nodes
         // or callbacks); release it like NodeGroup.startNodes/stopNodes do, so a
         // slow stop cannot freeze the interpreter.

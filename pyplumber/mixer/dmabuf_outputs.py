@@ -13,8 +13,11 @@ def tap_monitor(avp, api, backend, directory, feed, source, color, storage, grou
         avp.edges.planCapacity(tap, 1)
         avp.addNode(api.OneToMany({"name": name + "_tap", "src": source, "dst": [primary, tap],
                                    "outputs": 1, "subscribed_outputs": {tap: tap}, "group": group}))
+    # The Metal compositor already outputs BGRA VideoToolbox frames, so the CUDA SDR/NV12
+    # conversion does not apply; the sink hands the surface over as is.
+    metal = getattr(backend, "name", "") == "metal"
     pixels = tap
-    if color.transfer != "sdr" or storage not in ("nv12", "nv16"):
+    if not metal and (color.transfer != "sdr" or storage not in ("nv12", "nv16")):
         pixels = name + "_sdr"
         avp.edges.planCapacity(pixels, 1)
         avp.addNode(api.FilterVideo({"name": pixels, "src": tap, "dst": pixels, "hwaccel": hwaccel,
@@ -24,8 +27,9 @@ def tap_monitor(avp, api, backend, directory, feed, source, color, storage, grou
     # In the desktop's private directory, the viewer's host UID differs from the producer's container UID.
     directory = Path(directory)
     mode = 0o600 if directory.stat().st_mode & 0o077 else 0o666
-    avp.addNode(api.IpcDmabufSink({"name": name, "src": pixels, **({"subscription": tap} if through else {}),
-                                   **({"peer_demand": peer_demand} if peer_demand else {}),
-                                   "socket_mode": mode,
-                                   "socket": str(directory / (feed + ".sock")), "group": group}))
+    sink = api.IOSurfaceSink if metal else api.IpcDmabufSink
+    avp.addNode(sink({"name": name, "src": pixels, **({"subscription": tap} if through else {}),
+                      **({"peer_demand": peer_demand} if peer_demand else {}),
+                      "socket_mode": mode,
+                      "socket": str(directory / (feed + ".sock")), "group": group}))
     return primary

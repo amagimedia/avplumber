@@ -57,7 +57,7 @@ void MixerOrchestrator::beginMove(const std::string& scene_name, double duration
 int MixerOrchestrator::selectMove(const std::vector<const av::VideoFrame*>& frames, int target, int64_t last_ns) {
     const av::VideoFrame* frame = frames.at(target);
     const bool ready = destinationReady(frame);
-    const int64_t target_pts = frame && frame->isValid() && frame->pts().isValid()
+    const int64_t target_pts = frame && hasVideoData(*frame) && frame->pts().isValid()
         ? frame->pts().timestamp({1, 1000000000}) : 0;
     if (!state_->move_on_air) {
         // As a mix: Program until a destination frame no older than the last output is ready.

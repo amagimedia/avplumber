@@ -247,7 +247,7 @@ void MixerOrchestrator::endTakeClock(TakeClock::End end, int64_t end_ns) {
 int MixerOrchestrator::selectProgram(const std::vector<const av::VideoFrame*>& frames, int64_t last_ns) {
     const auto pts = [&](int input) {
         const auto* frame = frames.at(input);
-        return frame && frame->isValid() && frame->pts().isValid()
+        return frame && hasVideoData(*frame) && frame->pts().isValid()
             ? frame->pts().timestamp({1, 1000000000}) : int64_t(0);
     };
     const int target = state_->pvwSourceSwitcherIndex();

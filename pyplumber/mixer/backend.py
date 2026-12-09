@@ -24,6 +24,9 @@ def mixer_backend(backend=None) -> MixerBackend:
     if backend is None or backend == "cuda":
         from .backends.cuda import CudaMixerBackend
         return CudaMixerBackend()
+    if backend == "metal":
+        from .backends.metal import MetalMixerBackend
+        return MetalMixerBackend()
     if isinstance(backend, str):
         raise ValueError(f"Unsupported mixer backend: {backend}")
     if not isinstance(backend, MixerBackend):

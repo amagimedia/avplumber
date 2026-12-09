@@ -1360,6 +1360,58 @@ connection. ACK counters reset on reconnection; the received count does
 not. Lifecycle drain markers also count as sent messages. Pending ACKs distinguish
 frames already released by the graph from frames still referenced downstream.
 
+### `iosurface_sink`
+
+1 input: `av::VideoFrame` (pixel format must be `bgra`), macOS only
+
+Hands frames to a local viewer without encoding, in one of two modes:
+
+-   `socket` (preferred) - the macOS counterpart of `ipc_dmabuf_sink`. One viewer connects to an
+    absolute Unix socket, receives a `SurfaceInfo` header and the IOSurface Mach right per frame,
+    and acknowledges each frame after presenting it. A pool of `pool_size` surfaces is held until
+    the ACK, so a stalled viewer blocks reuse instead of seeing a torn frame.
+-   `path` - the original: each frame is copied once into a single global IOSurface whose ID is
+    published to a file for `demos/iosurface-monitor` to poll.
+
+    node.add {"type": "iosurface_sink", "src": "frames_bgra", "socket": "/tmp/monitor.sock"}
+    node.add {"type": "iosurface_sink", "src": "frames_bgra", "path": "/tmp/avplumber-iosurface.id"}
+
+-   `src` (string) - input edge, `filter_video` with `"graph": "format=bgra"` (or a `rescale_video`
+    with `"dst_pixel_format": "bgra"`) must be in front of it
+-   `socket` (string) - absolute path of the socket to serve (one peer); `path` is not used then
+-   `socket_mode` (int, default `0600`) - permission bits for the socket
+-   `pool_size` (int 2..16, default `4`) - surfaces held for the viewer before frames are dropped
+-   `subscription` (string) - a `one_to_many` subscribed output, enabled while a viewer is connected
+-   `peer_demand` (string) - a `MonitorPeerDemand` object; frames tagged for an older viewer session
+    are skipped, exactly as in `ipc_dmabuf_sink`
+-   `path` (string) - publish file `<id> <width> <height> <bytes-per-row>` for the legacy mode
+
+The socket mode uses `IOSurfaceCreateMachPort`/`IOSurfaceLookupFromMachPort`: the viewer registers a
+bootstrap receive port and the sink sends one surface right per frame. See [iosurface.md](iosurface.md).
+On other platforms the node exists but fails to create with a message pointing at the dma-buf nodes.
+
+### `iosurface_source`
+
+1 output: `av::VideoFrame` (`bgra`), macOS only
+
+Receives IOSurfaces from a local producer (the Electron addon in `demos/iosurface-browser`, or a
+test helper) and hands them to the graph without copying: the surface is locked read-only and wrapped
+directly in a CPU-visible BGRA frame. The frame's release unlocks it, releases the surface and sends
+the 16-byte acknowledgement. The producer must have finished its GPU work before the hand-off;
+holding the surface until the ACK keeps it from being reused while the graph reads it.
+
+    node.add {"type": "iosurface_source", "dst": "page", "socket": "/tmp/page.sock"}
+
+-   `socket` (string, required) - absolute path the node listens on; the producer connects
+-   `socket_mode` (int, default `0600`) - permission bits for the socket
+-   `fps` (rational string, optional) - publishes the producer's frame rate; timestamps use `1/1000000`
+-   `hold_frames` (integer 0..63, default `0`) - frames the producer always has out with this node;
+    the same pacing as `ipc_dmabuf_source`
+
+`node.object.get <node> frame_stats` reports the received-frame count and the current connection's
+released frames, sent ACKs, frames waiting and frames out. ACK counters reset on reconnection; the
+received count does not. On other platforms the node exists but fails to create.
+
 ### `ipc_socket_audio_source`
 
 Receive audio frames over a UNIX domain socket. Expects a simple header followed by interleaved float32 PCM.

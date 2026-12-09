@@ -31,7 +31,8 @@ public:
             wait_ms = std::max<int>(1, int((hold_.nextRepeatNs() - now) / 1000000));
         av::VideoFrame in;
         if (this->source_->tryGet(in, wait_ms)) {
-            if (in && in.isComplete() && in.pts().isValid()) {
+            // `in` alone is avcpp's operator bool, which cannot see a VideoToolbox frame.
+            if (hasVideoData(in) && in.isComplete() && in.pts().isValid()) {
                 last_ = in;
                 hold_.live(avp::mixer::monotonicNs(), in.pts().timestamp(), in.timeBase().getValue());
             }

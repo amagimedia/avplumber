@@ -146,7 +146,7 @@ void MixerOrchestrator::followRecompose(const std::vector<const av::VideoFrame*>
             state_->transition_mode != MixerState::TransitionMode::Idle)
         return;   // a take on its way supersedes it when it lands (completeTransition)
     const auto* frame = frames.at(state_->pgmSourceSwitcherIndex());
-    const auto* tag = frame && frame->isValid() ? av_dict_get(frame->raw()->metadata, "avp.mixer.scene", nullptr, 0) : nullptr;
+    const auto* tag = frame && hasVideoData(*frame) ? av_dict_get(frame->raw()->metadata, "avp.mixer.scene", nullptr, 0) : nullptr;
     const bool landed = tag && r.revision == tag->value;
     if (!landed && monotonicNs() < r.deadline_ns) return;
     const auto* pvw = state_->pvw_slot_scene.empty() ? nullptr : &state_->scenes.at(state_->pvw_slot_scene);

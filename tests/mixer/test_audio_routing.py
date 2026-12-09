@@ -90,6 +90,87 @@ def test_sources_with_audio_bring_the_audio_mixer(native_boundary):
     assert app.avp.nodes["audio_mixer"]["source_ids"] == ["cam"]
 
 
+def test_a_record_rendition_muxes_the_program_audio(native_boundary):
+    nodes, builder = native_boundary
+    app = build_application(_audio_show(), MixerOptions(), api=_api(nodes, builder))
+    resample = app.avp.nodes["record_audio_resample"]
+    assert (resample["type"], resample["src"], resample["dst"]) == (
+        "resample_audio", "audio_mixer_program", "record_audio_pcm")
+    encoder = app.avp.nodes["record_audio_encoder"]
+    assert (encoder["type"], encoder["codec"], encoder["src"], encoder["dst"]) == (
+        "enc_audio", "aac", "record_audio_pcm", "record_audio_encoded")
+    mux = app.avp.nodes["record_mux"]
+    assert mux["src"] == ["record_encoded", "record_audio_encoded"]
+    assert mux["ts_sort_wait"] == 100   # long enough to interleave the streams
+
+
+def test_a_record_and_a_janus_output_split_the_program_audio(native_boundary):
+    nodes, builder = native_boundary
+    cfg = mixer_config.parse({
+        "canvas": CONFIG["canvas"], "sources": [{**CONFIG["sources"][0], "has_audio": True}],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "record", "target": "program.ts"},
+                       {"id": "live", "target": "janus", "port": 5004}],
+    })
+    app = build_application(cfg, MixerOptions(janus_output=True), api=_api(nodes, builder))
+    split = app.avp.nodes["split_program_audio_inputs"]
+    assert split["src"] == "audio_mixer_program"
+    assert set(split["dst"]) == {"program_audio_record", "program_audio_janus"}
+    # Each output reads its own branch: an edge has one consumer.
+    assert app.avp.nodes["record_audio_resample"]["src"] == "program_audio_record"
+    assert app.avp.nodes["janus_audio_limiter"]["src"] == "program_audio_janus"
+
+
+def test_two_record_renditions_each_get_the_program_audio(native_boundary):
+    nodes, builder = native_boundary
+    cfg = mixer_config.parse({
+        "canvas": CONFIG["canvas"], "sources": [{**CONFIG["sources"][0], "has_audio": True}],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "a", "target": "a.ts"}, {"id": "b", "target": "b.ts"}],
+    })
+    app = build_application(cfg, MixerOptions(), api=_api(nodes, builder))
+    assert set(app.avp.nodes["split_program_audio_inputs"]["dst"]) == {"program_audio_a", "program_audio_b"}
+    assert app.avp.nodes["a_audio_resample"]["src"] == "program_audio_a"
+    assert app.avp.nodes["b_audio_resample"]["src"] == "program_audio_b"
+
+
+def test_an_elementary_stream_output_stays_video_only(native_boundary):
+    # h264 has no room for a second stream: the program audio is left out (with a warning), not
+    # made into a mux that cannot be written.
+    nodes, builder = native_boundary
+    cfg = mixer_config.parse({
+        "canvas": CONFIG["canvas"], "sources": [{**CONFIG["sources"][0], "has_audio": True}],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "raw", "target": "udp://239.1.1.1:5000"}],
+    })
+    app = build_application(cfg, MixerOptions(output_format="h264"), api=_api(nodes, builder))
+    assert "split_program_audio_inputs" not in app.avp.nodes
+    assert "raw_audio_encoder" not in app.avp.nodes
+    assert app.avp.nodes["raw_mux"]["src"] == ["raw_encoded"]
+
+
+def test_a_mpegts_udp_output_gets_the_program_audio(native_boundary):
+    nodes, builder = native_boundary
+    cfg = mixer_config.parse({
+        "canvas": CONFIG["canvas"], "sources": [{**CONFIG["sources"][0], "has_audio": True}],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "ts", "target": "udp://239.1.1.1:5000"}],
+    })
+    app = build_application(cfg, MixerOptions(output_format="mpegts"), api=_api(nodes, builder))
+    assert app.avp.nodes["ts_mux"]["src"] == ["ts_encoded", "ts_audio_encoded"]
+
+
+def test_a_file_rendition_named_janus_is_refused_with_janus_output(native_boundary):
+    nodes, builder = native_boundary
+    cfg = mixer_config.parse({
+        "canvas": CONFIG["canvas"], "sources": [{**CONFIG["sources"][0], "has_audio": True}],
+        "scenes": [{"id": "full", "items": CONFIG["scenes"][0]["items"]}],
+        "renditions": [{"id": "janus", "target": "janus.ts"}, {"id": "live", "target": "janus", "port": 5004}],
+    })
+    with pytest.raises(mixer_config.ConfigError, match="janus"):
+        build_application(cfg, MixerOptions(janus_output=True), api=_api(nodes, builder))
+
+
 def _two_camera_show(audio):
     camera = {**CONFIG["sources"][0], "has_audio": True}
     return mixer_config.parse({

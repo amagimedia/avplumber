@@ -67,10 +67,36 @@ else
 OPTIMIZATION_FLAGS = -O3 -flto
 endif
 
-override CXXFLAGS += -g -rdynamic -fPIC -std=c++17 -Ideps/include -I/usr/local/include -Ideps/cpr/build/cpr_generated_includes $(OPTIMIZATION_FLAGS)
+# macOS provides neither GNU ld's -rdynamic nor libdl, and Homebrew keeps Boost, OpenSSL and curl
+# somewhere pkg-config knows. Everything else in this Makefile is POSIX.
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+# Boost.Stacktrace looks for `_GNU_SOURCE`; on Darwin `_Unwind_Backtrace` needs no such macro.
+PLATFORM_CXXFLAGS = -DBOOST_STACKTRACE_GNU_SOURCE_NOT_REQUIRED
+PLATFORM_LIBS =
+# There is no gcc-ar/gcc-ranlib on macOS; clang builds use the toolchain's ar and ranlib.
+PLATFORM_AR := $(shell which ar)
+PLATFORM_RANLIB := $(shell which ranlib)
+# IOSurface hand-off and the Metal compositor (src/metal/*.mm).
+override LFLAGS += -framework CoreFoundation -framework IOSurface -framework Metal -framework CoreVideo -framework Foundation
+BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
+ifneq ($(BREW_PREFIX),)
+# -idirafter: Homebrew's headers (and its nlohmann/json) must not shadow the bundled ones.
+override CXXFLAGS += -idirafter $(BREW_PREFIX)/include $(shell pkg-config --cflags openssl libcurl 2>/dev/null)
+override LFLAGS += -L$(BREW_PREFIX)/lib -Wl,-rpath,$(BREW_PREFIX)/lib $(shell pkg-config --libs openssl libcurl 2>/dev/null)
+endif
+else
+PLATFORM_CXXFLAGS = -rdynamic
+PLATFORM_LIBS = -ldl
+PLATFORM_AR := $(shell which gcc-ar)
+PLATFORM_RANLIB := $(shell which gcc-ranlib)
+endif
+
+override CXXFLAGS += -g $(PLATFORM_CXXFLAGS) -fPIC -std=c++17 -Ideps/include -I/usr/local/include -Ideps/cpr/build/cpr_generated_includes $(OPTIMIZATION_FLAGS)
 override LFLAGS += -L/usr/local/lib -Wl,-rpath,/usr/local/lib $(OPTIMIZATION_FLAGS)
 PYTHON_MODULE_EXTRA_CXXFLAGS = -Ideps/json/single_include -Ideps/pybind11/include -Ideps/pybind11_json/include $(shell python3-config --includes) -fvisibility=hidden
-PYTHON_MODULE_EXTRA_LFLAGS = $(shell python3-config --ldflags)
+# On Darwin an extension module must leave Python's own symbols to the interpreter that loads it.
+PYTHON_MODULE_EXTRA_LFLAGS = $(shell python3-config --ldflags) $(if $(filter Darwin,$(UNAME_S)),-undefined dynamic_lookup)
 PKG_CONFIG_PATH := /usr/local/lib/pkgconfig$(if PKG_CONFIG_PATH,:)$(PKG_CONFIG_PATH)
 
 BUILD_DATE_FILE = builddate.h
@@ -79,6 +105,12 @@ SRCDIR = src
 
 NODES_SRC = $(shell find $(SRCDIR)/nodes -maxdepth 1 -name '*.cpp')
 PYTHON_NODE_SRCS = $(shell find $(SRCDIR)/nodes/python -maxdepth 1 -name '*.cpp')
+# Objective-C++ sources (Metal/VideoToolbox) are macOS-only and listed explicitly: the node glob
+# above sees .cpp only.
+ifeq ($(UNAME_S),Darwin)
+METAL_SRC = $(wildcard $(SRCDIR)/metal/*.mm)
+METAL_OBJS = $(patsubst %.mm,objs/%.o,$(METAL_SRC))
+endif
 
 # Out-of-tree nodes are injected after the optional CUDA/PTX helpers and built-in
 # source lists are defined. See the EXTRA_NODES_MK include near CPPSRC_LIB.
@@ -126,7 +158,7 @@ CPPSRC = avplumber.cpp util.cpp avutils.cpp graph_core.cpp graph_mgmt.cpp stats.
 DEPS_LIBS = deps/cpr/build/lib/libcpr.a deps/avcpp/build/src/libavcpp.a
 # Python extension links via PYTHON_MODULE_EXTRA_LFLAGS (python3-config; -lpython3 is not a valid soname on many distros).
 # Boost.System is header-only since Boost 1.69; Fedora 44 (Boost 1.90) ships no libboost_system stub to link.
-LIBS_FLAGS = -lpthread -lcurl -lssl -lcrypto -lboost_thread -lavcodec -lavfilter -lavutil -lavformat -lavdevice -lswscale -lswresample -ldl -lz
+LIBS_FLAGS = -lpthread -lcurl -lssl -lcrypto -lboost_thread -lavcodec -lavfilter -lavutil -lavformat -lavdevice -lswscale -lswresample $(PLATFORM_LIBS) -lz
 
 ifeq ($(HAVE_LIBFABRIC),1)
 override CXXFLAGS += -DHAVE_LIBFABRIC=1
@@ -392,7 +424,7 @@ override CXXFLAGS += $(addprefix -I,$(EXTRA_NODES_INCLUDES))
 
 EXE = avplumber
 STATIC_LIBRARY = libavplumber.a
-CPPSRC_LIB = $(addprefix src/,$(CPPSRC)) $(nodes_list_file) $(NODES_SRC) $(BYTETRACK_SRC)
+CPPSRC_LIB = $(addprefix src/,$(CPPSRC)) $(nodes_list_file) $(NODES_SRC) $(METAL_SRC) $(BYTETRACK_SRC)
 CPPSRC_EXE = src/main.cpp $(CPPSRC_LIB)
 # Python extension translation units (not linked into the avplumber binary/static library).
 CPPSRC_PYTHON = src/avplumber_pybind.cpp
@@ -405,7 +437,7 @@ PYTHON_MODULE := _avplumber$(PYTHON_EXT_SUFFIX)
 # Build python-specific variants for translation units that depend on PYTHON_MODULE.
 PYTHON_MODULE_DEFINE_SRCS = src/avplumber.cpp src/graph_mgmt.cpp $(PYTHON_NODE_SRCS)
 PYTHON_MODULE_DEFINE_OBJS = $(patsubst src/%.cpp,objs/python/src/%.o,$(PYTHON_MODULE_DEFINE_SRCS))
-PYTHON_MODULE_COMMON_OBJS = $(filter-out $(patsubst %.cpp,objs/%.o,$(PYTHON_MODULE_DEFINE_SRCS)),$(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB)))
+PYTHON_MODULE_COMMON_OBJS = $(filter %.o,$(filter-out $(patsubst %.cpp,objs/%.o,$(PYTHON_MODULE_DEFINE_SRCS)),$(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB)))) $(METAL_OBJS)
 PYTHON_MODULE_OBJS = $(PYTHON_MODULE_COMMON_OBJS) $(PYTHON_MODULE_DEFINE_OBJS) objs/src/app_version.o $(patsubst %.cpp,objs/%.o,$(CPPSRC_PYTHON))
 
 DEPFLAGS = -MT $@ -MMD -MP -MF $(DEPDIR)/$*.Td
@@ -427,9 +459,15 @@ $(patsubst %.cpp,objs/%.o,$(CPPSRC_PYTHON)): objs/%.o: %.cpp
 	$(CXX) $(CXXFLAGS) $(PYTHON_MODULE_EXTRA_CXXFLAGS) -DPYTHON_MODULE $(DEPFLAGS) -c -o $@ $<
 	$(POSTCOMPILE)
 
-$(patsubst %.cpp,objs/%.o,$(CPPSRC_COMPILE)): objs/%.o: %.cpp
+$(filter %.o,$(patsubst %.cpp,objs/%.o,$(CPPSRC_COMPILE))): objs/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
+	$(POSTCOMPILE)
+
+# Objective-C++ (Metal/VideoToolbox), macOS only.
+$(METAL_OBJS): objs/%.o: %.mm
+	@mkdir -p $(dir $@)
+	$(CXX) -x objective-c++ $(CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 	$(POSTCOMPILE)
 
 # Own dependency files under objs/python: these translation units are compiled twice (once
@@ -460,13 +498,13 @@ objs/src/nodes/mixer_compositor.o $(nodes_list_file): $(vmm_stamp)
 $(nodes_list_file): ./generate_node_list Makefile src/edge_types.hpp $(NODES_SRC)
 	./generate_node_list $(NODES_SRC) > $(nodes_list_file)
 
-$(EXE): $(patsubst %.cpp,objs/%.o,$(CPPSRC_EXE)) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
+$(EXE): $(filter %.o,$(patsubst %.cpp,objs/%.o,$(CPPSRC_EXE))) $(METAL_OBJS) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
 	$(CXX) $(CXXFLAGS) $(LFLAGS) -o $@ $^ $(LIBS_FLAGS)
 
 build: $(EXE) compile_flags.txt
 
 
-$(STATIC_LIBRARY): $(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB)) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
+$(STATIC_LIBRARY): $(filter %.o,$(patsubst %.cpp,objs/%.o,$(CPPSRC_LIB))) $(METAL_OBJS) objs/src/app_version.o $(DEPS_LIBS) $(ALL_PTX_H)
 	@rm -f $@.tmp
 	ar -rcs $@.tmp $^
 	mv -f $@.tmp $@
@@ -493,12 +531,12 @@ clean_deps:
 
 deps/cpr/build/lib/libcpr.a:
 	mkdir -p deps/cpr/build
-	cd deps/cpr/build && cmake -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DUSE_SYSTEM_CURL=ON -DCPR_FORCE_USE_SYSTEM_CURL=ON -DBUILD_CPR_TESTS=OFF -DCPR_BUILD_TESTS=OFF -DCPR_BUILD_TESTS_SSL=OFF -DCMAKE_AR=`which gcc-ar` -DCMAKE_RANLIB=`which gcc-ranlib` .. && make VERBOSE=1
+	cd deps/cpr/build && cmake -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DUSE_SYSTEM_CURL=ON -DCPR_FORCE_USE_SYSTEM_CURL=ON -DBUILD_CPR_TESTS=OFF -DCPR_BUILD_TESTS=OFF -DCPR_BUILD_TESTS_SSL=OFF -DCMAKE_AR=$(PLATFORM_AR) -DCMAKE_RANLIB=$(PLATFORM_RANLIB) .. && make VERBOSE=1
 
 deps/avcpp/build/src/libavcpp.a:
 	rm -r deps/avcpp/build || true
 	mkdir -p deps/avcpp/build
-	cd deps/avcpp/build && PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DCMAKE_AR=`which gcc-ar` -DCMAKE_RANLIB=`which gcc-ranlib` ..
+	cd deps/avcpp/build && PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cmake -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_CXX_FLAGS="$(CXXFLAGS)" -DCMAKE_EXE_LINKER_FLAGS="$(LFLAGS)" -DCMAKE_AR=$(PLATFORM_AR) -DCMAKE_RANLIB=$(PLATFORM_RANLIB) ..
 	$(MAKE) -C deps/avcpp/build avcpp-static VERBOSE=1
 
 deps/cuda_loader/cuda_drvapi_dynlink.o: deps/cuda_loader/cuda_drvapi_dynlink.c
@@ -514,5 +552,5 @@ objs/src/rest_client.o: deps/cpr/build/lib/libcpr.a
 
 .PRECIOUS: objs/%.d
 
-include $(wildcard $(patsubst %.cpp,objs/%.d,$(CPPSRC_COMPILE) $(CPPSRC_PYTHON)))
+include $(wildcard $(filter %.d,$(patsubst %.cpp,objs/%.d,$(CPPSRC_COMPILE) $(CPPSRC_PYTHON))) $(patsubst %.mm,objs/%.d,$(METAL_SRC)))
 include $(wildcard $(patsubst %.o,%.d,$(PYTHON_MODULE_DEFINE_OBJS)))

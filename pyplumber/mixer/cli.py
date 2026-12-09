@@ -192,7 +192,7 @@ def _build(options: GraphOptions, api, on_error: ExitStack) -> MixerApplication:
         wait_for_sockets([f"{options.dmabuf_socket_dir}/{name}.sock" for name in dmabuf_ids],
                          options.preheat_timeout_sec)
 
-    avp = _init_avp(options, api, on_error)
+    avp = _init_avp(options, api, on_error, backend=getattr(options, "backend", "cuda"))
     input_edges = [
         _build_input(avp, api, index, url, loop=options.loop_inputs, fps=options.fps,
                      normalize=len(options.inputs) > DIRECT_INPUT_LIMIT, options=options)
@@ -237,6 +237,8 @@ def parse_args(argv: list[str] | None = None) -> GraphOptions:
         help="Override wipe color tags as SDR (default: preserve tags, assume SDR for missing tags)")
     add("--input-color", default="", choices=("", "sdr", "hlg", "pq"),
         help="color contract declared for every --input file (default: trust the decoded frame tags)")
+    add("--backend", default="cuda", choices=("cuda", "metal"),
+        help="Compositor backend: cuda (Linux/NVIDIA) or metal (macOS local mixer)")
     add("--working-format", default="nv12",
         help="compositor/transition sw_format; p210le keeps 10-bit 4:2:2 on the canvas "
              "(renditions subsample to P010/NV12 for NVENC automatically)")

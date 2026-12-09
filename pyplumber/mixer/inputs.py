@@ -56,7 +56,8 @@ def _add_packet_input(avp, api, tag: str, params: dict, *, group: str, live: boo
 
 
 def build_input(avp, api, tag: str, url: str, *, group: str, fps: int, fps_den: int = 1,
-                hwaccel: Optional[str] = "@gpu", loop: bool = False, continuous_loop: bool = False,
+                hwaccel: Optional[str] = "@gpu", decoder_pixel_format: str = "?cuda",
+                loop: bool = False, continuous_loop: bool = False,
                 input_params: Optional[dict] = None,
                 speed_team: Optional[str] = None, speed: float = 1.0,
                 pause_team: Optional[str] = None, sync_team: Optional[str] = None,
@@ -141,7 +142,7 @@ def build_input(avp, api, tag: str, url: str, *, group: str, fps: int, fps_den: 
         "name": f"decode_{tag}", "src": edge("video_packets"), "dst": edge("decoded"),
         # The GPU decodes: a libavcodec frame thread only reserves one more decode surface, 16 of them
         # (about 55 MB of VRAM per 1080p decoder) on a 16-vCPU host.
-        **({"pixel_format": "?cuda", "hwaccel": hwaccel, "options": {"threads": 1}} if hwaccel else {}),
+        **({"pixel_format": decoder_pixel_format, "hwaccel": hwaccel, "options": {"threads": 1}} if hwaccel else {}),
         "group": group, **restart,
         **(decoder_params or {}),
     }))

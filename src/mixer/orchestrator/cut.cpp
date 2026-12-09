@@ -56,7 +56,7 @@ void MixerOrchestrator::takeNotBeforeShowTick(std::optional<int64_t> show_tick, 
 }
 
 bool MixerOrchestrator::destinationReady(const av::VideoFrame* frame) const {
-    if (!frame || !frame->isValid() || !frame->pts().isValid()) return false;
+    if (!frame || !hasVideoData(*frame) || !frame->pts().isValid()) return false;
     const auto* revision = av_dict_get(frame->raw()->metadata, "avp.mixer.scene", nullptr, 0);
     return revision && revision->value == state_->pvwSlot().revision;
 }

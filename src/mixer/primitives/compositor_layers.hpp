@@ -18,6 +18,24 @@
 
 namespace avp::mixer {
 
+/// A chroma or luma key applied to a layer's source before it is drawn. The Metal compositor
+/// implements it; the CUDA one ignores it for now.
+struct KeySpec {
+    enum class Mode { None, Chroma, Luma };
+    Mode mode = Mode::None;
+    float color[3] = {0.f, 1.f, 0.f};   // the key colour, RGB 0..1
+    float similarity = 0.2f;            // the key starts beyond this distance
+    float softness = 0.1f;              // width of the transition
+    float spill = 0.f;                  // green-spill suppression
+    float luma_min = 0.f, luma_max = 1.f, luma_softness = 0.05f;
+    bool operator==(const KeySpec &o) const {
+        return mode == o.mode && color[0] == o.color[0] && color[1] == o.color[1] &&
+               color[2] == o.color[2] && similarity == o.similarity && softness == o.softness &&
+               spill == o.spill && luma_min == o.luma_min && luma_max == o.luma_max &&
+               luma_softness == o.luma_softness;
+    }
+};
+
 struct LayerSpec {
     int input = -1; // omitted: legacy one-layer-per-input order
     Rect tile;
@@ -59,6 +77,7 @@ struct LayerSpec {
     // `multisample_above`, `area_above`, `linear_light`). Bilinear unless the layer or its node's
     // default says otherwise.
     FilterSpec filter;
+    KeySpec key;
     // Layer transform (compositor_affine.hpp). Geometry rule: omitted in a layer object means
     // none, per-frame metadata included. rotation_deg clockwise, (-180, 180]; the pivot in scene
     // canvas pixels, the centre of the placed box when unset. crop_exact: a crop with a
@@ -95,6 +114,7 @@ struct LayerSpec {
                tile.w == other.tile.w && tile.h == other.tile.h && scene_w == other.scene_w && scene_h == other.scene_h &&
                dst_x == other.dst_x && dst_y == other.dst_y && z == other.z && blend == other.blend &&
                opacity == other.opacity && off == other.off && filter == other.filter &&
+               key == other.key &&
                crop_x == other.crop_x && crop_y == other.crop_y &&
                crop_w == other.crop_w && crop_h == other.crop_h &&
                dst_w == other.dst_w && dst_h == other.dst_h && fit == other.fit &&
@@ -251,6 +271,20 @@ inline void parseLayerFromJson(const Parameters &obj, LayerSpec &out) {
         }
     }
     // No crop object → crop_x/y/w/h all stay 0 (full source frame from origin).
+    if (obj.contains("key") && obj.at("key").is_object()) {
+        const auto &k = obj.at("key");
+        const std::string mode = k.value("mode", std::string("chroma"));
+        out.key.mode = mode == "luma" ? KeySpec::Mode::Luma
+                     : mode == "chroma" ? KeySpec::Mode::Chroma : KeySpec::Mode::None;
+        out.key.similarity = k.value("similarity", out.key.similarity);
+        out.key.softness = k.value("softness", out.key.softness);
+        out.key.spill = k.value("spill", out.key.spill);
+        out.key.luma_min = k.value("luma_min", out.key.luma_min);
+        out.key.luma_max = k.value("luma_max", out.key.luma_max);
+        out.key.luma_softness = k.value("luma_softness", out.key.luma_softness);
+        if (k.contains("color") && k.at("color").is_array() && k.at("color").size() == 3)
+            for (int i = 0; i < 3; ++i) out.key.color[i] = k.at("color")[i].get<float>();
+    }
     parseFilterFromJson(obj, out.filter);
 }
 

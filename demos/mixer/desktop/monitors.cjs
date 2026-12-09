@@ -6,7 +6,10 @@ const { ipcMain, sharedTexture } = require('electron');
 
 function registerMonitors(directory, allowed) {
   const windows = new Map(), feeds = new Map();
-  const native = process.platform === 'linux' ? require('./receiver.node') : null;
+  const native = require('./receiver.node');
+  const darwin = process.platform === 'darwin';
+  // Linux: 48-byte TexInfo + DMA-BUF fd. macOS: 80-byte SurfaceInfo + IOSurfaceRef.
+  const headerSize = darwin ? 80 : 48;
   // At most one pending wake: a timer while no feed is connected, else a native wait that ends
   // when a frame arrives. A new feed or a reconnect is picked up at the wait's timeout.
   let timer, waiting = false;
@@ -14,7 +17,10 @@ function registerMonitors(directory, allowed) {
     for (const [win, names] of windows) if (names.has(feed.id)) win.send('monitor-status', feed.id, message);
   }
   function disconnect(feed) {
-    if (feed.socket !== null) fs.closeSync(feed.socket);
+    if (feed.socket !== null) {
+      if (darwin) native.closeFeed(feed.socket);
+      else fs.closeSync(feed.socket);
+    }
     feed.socket = null;
     feed.retry = Date.now() + 1000;
     status(feed, 'Waiting for local video');
@@ -49,48 +55,64 @@ function registerMonitors(directory, allowed) {
     for (const feed of feeds.values()) {
       if (feed.socket === null) {
         if (Date.now() < feed.retry) continue;
-        const fd = native?.connectFeed(path.join(directory, feed.id + '.sock')) ?? -1;
+        const fd = native.connectFeed(path.join(directory, feed.id + '.sock'));
         if (fd < 0) { feed.retry = Date.now() + 1000; status(feed, 'Waiting for local video'); continue; }
         feed.socket = fd;
         feed.epoch++;
         feed.lastFrame = Date.now();
       }
-      const header = Buffer.alloc(48);
-      const fd = native.receive(feed.socket, header);
-      if (fd === -1) {
+      const header = Buffer.alloc(headerSize);
+      const handle = native.receive(feed.socket, header);
+      if (handle === -1) {
         if (feed.lastFrame && Date.now() - feed.lastFrame >= 2000) {
           status(feed, 'Waiting for local video');
           feed.lastFrame = 0;
         }
         continue;
       }
-      if (fd < 0) { disconnect(feed); continue; }
+      if (handle === -2) { disconnect(feed); continue; }
       feed.lastFrame = Date.now();
       const epoch = feed.epoch;
       const ack = () => {
         if (feed.socket === null || feed.epoch !== epoch) return;
         const bytes = Buffer.alloc(16);
         bytes.write('ACK1');
-        header.copy(bytes, 8, 40, 48);
+        header.copy(bytes, 8, darwin ? 72 : 40, darwin ? 80 : 48);
         try {
           if (fs.writeSync(feed.socket, bytes) !== bytes.length) disconnect(feed);
         } catch { disconnect(feed); }
       };
       let texture;
       try {
-        const width = header.readUInt32LE(0), height = header.readUInt32LE(4);
-        const stride = header.readUInt32LE(8), fourcc = header.readUInt32LE(12);
-        const offset = Number(header.readBigUInt64LE(24));
-        const size = fs.fstatSync(fd).size;
-        if (!width || !height || width > 16384 || height > 16384 || stride < width * 4 ||
-            !Number.isSafeInteger(offset) || !size || offset >= size) throw new Error('Invalid texture layout');
-        const pixelFormat = ({ 0x52474241: 'rgba', 0x42475241: 'bgra' })[fourcc];
-        if (!pixelFormat) throw new Error('Unsupported local texture format');
-        texture = sharedTexture.importSharedTexture({ textureInfo: {
-          pixelFormat, codedSize: { width, height }, timestamp: Number(header.readBigUInt64LE(32) / 1000n),
-          handle: { nativePixmap: { modifier: header.readBigUInt64LE(16).toString(),
-            planes: [{ fd, stride, offset, size }], supportsZeroCopyWebGpuImport: false } }
-        }, allReferencesReleased: ack });
+        const width = header.readUInt32LE(darwin ? 8 : 0);
+        const height = header.readUInt32LE(darwin ? 12 : 4);
+        const stride = header.readUInt32LE(darwin ? 16 : 8);
+        const fourcc = header.readUInt32LE(darwin ? 20 : 12);
+        const timestamp = Number(header.readBigUInt64LE(darwin ? 64 : 32) / 1000n);
+        if (!width || !height || width > 16384 || height > 16384 || stride < width * 4)
+          throw new Error('Invalid texture layout');
+        if (darwin) {
+          if (fourcc !== 0x42475241) throw new Error('Unsupported local texture format');
+          texture = sharedTexture.importSharedTexture({
+            textureInfo: {
+              pixelFormat: 'bgra', codedSize: { width, height }, timestamp,
+              handle: { ioSurface: handle }
+            },
+            allReferencesReleased: ack
+          });
+          native.releaseSurface(handle);   // Electron retained the IOSurface
+        } else {
+          const offset = Number(header.readBigUInt64LE(24));
+          const size = fs.fstatSync(handle).size;
+          if (!Number.isSafeInteger(offset) || !size || offset >= size) throw new Error('Invalid texture layout');
+          const pixelFormat = ({ 0x52474241: 'rgba', 0x42475241: 'bgra' })[fourcc];
+          if (!pixelFormat) throw new Error('Unsupported local texture format');
+          texture = sharedTexture.importSharedTexture({ textureInfo: {
+            pixelFormat, codedSize: { width, height }, timestamp,
+            handle: { nativePixmap: { modifier: header.readBigUInt64LE(16).toString(),
+              planes: [{ fd: handle, stride, offset, size }], supportsZeroCopyWebGpuImport: false } }
+          }, allReferencesReleased: ack });
+        }
         const sends = [];
         for (const [win, names] of windows) {
           if (!names.has(feed.id) || win.isDestroyed()) continue;
@@ -101,10 +123,11 @@ function registerMonitors(directory, allowed) {
         }
         Promise.allSettled(sends).finally(() => texture.release());
       } catch (error) {
-        if (texture) texture.release(); else ack();
+        if (texture) texture.release();
+        else { if (darwin) native.releaseSurface(handle); ack(); }
         status(feed, error.message);
       } finally {
-        fs.closeSync(fd); // Electron duplicates the native-pixmap plane on import.
+        if (!darwin) fs.closeSync(handle);   // Electron duplicates the native-pixmap plane on import.
       }
     }
     if (!feeds.size) return;
