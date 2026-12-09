@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
+from pathlib import Path
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -156,6 +158,68 @@ def iosurface_browser_input_nodes(api, *, prefix: str, socket: str, fps,
                                           "auto_restart": "group"}))
         return nodes, held_edge
     return nodes, frame_edge
+
+
+def electron_binary() -> str | None:
+    """The Electron runtime for the headless IOSurface capture, if one is installed."""
+    configured = os.environ.get("AVP_ELECTRON")
+    if configured:
+        return configured
+    root = Path(__file__).resolve().parents[2]
+    for relative in ("demos/iosurface-browser/node_modules/.bin/electron",
+                     "demos/mixer/desktop/node_modules/.bin/electron"):
+        binary = root / relative
+        if binary.exists():
+            return str(binary)
+    return None
+
+
+def open_iosurface_windows(windows, options) -> list:
+    """Launch one headless Electron capture per browser source (macOS).
+
+    Each process renders its page in an offscreen BrowserWindow and connects to the
+    ``iosurface_source`` socket ``<dmabuf_socket_dir>/<id>.sock`` (retrying until the graph has
+    created it). Returns the processes; ``stop_iosurface_windows`` ends them.
+    """
+    log = logging.getLogger(__name__)
+    binary = electron_binary()
+    if binary is None:
+        log.warning("iosurface browser capture: Electron is not installed (npm install in "
+                    "demos/iosurface-browser, or set AVP_ELECTRON); start the publisher yourself")
+        return []
+    root = Path(__file__).resolve().parents[2]
+    processes = []
+    for window in windows:
+        env = {**os.environ,
+               "AVP_SURFACE_SOCKET": f"{options.dmabuf_socket_dir}/{window['id']}.sock",
+               "AVP_SURFACE_URL": window["url"],
+               "AVP_SURFACE_WIDTH": str(window["width"]),
+               "AVP_SURFACE_HEIGHT": str(window["height"]),
+               "AVP_SURFACE_FPS": str(window["fps"])}
+        output = subprocess.DEVNULL
+        log_path = os.environ.get("AVP_MIXER_BROWSER_LOG")
+        if log_path:
+            output = open(f"{log_path}-{window['id']}.log", "w")
+        processes.append(subprocess.Popen(
+            [binary, "."], cwd=root / "demos/iosurface-browser", env=env,
+            stdout=output, stderr=subprocess.STDOUT))
+    return processes
+
+
+def stop_iosurface_windows(processes) -> None:
+    for process in processes:
+        try:
+            process.terminate()
+        except Exception:
+            pass
+    for process in processes:
+        try:
+            process.wait(timeout=3)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
 
 
 def rest_request(base_url: str, method: str, path: str, body=None, timeout: float = 60):

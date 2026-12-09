@@ -26,7 +26,7 @@ from .config import FEEDS
 from .control import BlockingConnection, MixerControl
 from .audio_gain import AudioGainController, register_audio_gain_commands
 from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, iosurface_browser_input_nodes,
-                            open_windows, paint_windows,
+                            open_iosurface_windows, open_windows, paint_windows, stop_iosurface_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
 from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v210_input, build_raw420_input
@@ -225,6 +225,7 @@ class MixerApplication:
     wipe_file: str | None = None
     wipe_files: tuple[str, ...] = ()
     browser_windows: tuple[str, ...] = ()   # reloaded after the chains start: static pages paint only on load
+    browser_processes: tuple = ()            # headless IOSurface capture processes (macOS)
     dmabuf_rest: str = ""
     aux_buses: AuxBuses | None = None                # pyplumber.mixer.aux.AuxBuses, with a config that has buses
     wipe_cache_mb: float = 640.0            # hold decoded wipes in GPU memory
@@ -753,6 +754,7 @@ class MixerApplication:
     def stop(self) -> None:
         started = time.monotonic()
         log.info("Stopping the graph")
+        stop_iosurface_windows(self.browser_processes)
         if self.aux_buses:
             self.aux_buses.stop()
         if self.rtcp_feedback_listener is not None:
@@ -1217,17 +1219,20 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     if options.cuda_ipc_output and (cfg.dsk_keys or cfg.wipes or options.wipe_file):
         raise ValueError("CUDA IPC output expects stingers rendered in the scene")
     browsers = {i: s for i, s in enumerate(cfg.sources) if s.kind == "browser" and s.id not in external}
+    browser_processes: list = []
     if browsers:
+        descriptors = [{"id": s.id, "url": s.location, "width": s.width,
+                        "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
+                        "ringSize": cfg.browser_frame_queue,
+                        "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()]
         if getattr(options, "backend", "cuda") == "metal":
-            # macOS: the IOSurface browser publisher connects to the source's own socket, which the
-            # graph creates when it starts; there is no dma-browser REST service to open windows.
-            # Launch demos/iosurface-browser with AVP_SURFACE_SOCKET=<dir>/<id>.sock (doc/iosurface.md).
-            pass
+            # macOS: each page is captured headlessly in an offscreen Electron window and connects
+            # to the source's own socket, which the graph creates when it starts. No dma-browser
+            # REST service and no window on screen.
+            browser_processes = open_iosurface_windows(descriptors, options)
+            on_error.callback(lambda: stop_iosurface_windows(browser_processes))
         else:
-            open_windows(options.dmabuf_rest, [{"id": s.id, "url": s.location, "width": s.width,
-                                                "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
-                                                "ringSize": cfg.browser_frame_queue,
-                                                "audio": s.has_audio, "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
+            open_windows(options.dmabuf_rest, descriptors)
             wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}{suffix}.sock" for s in browsers.values()
                               for suffix in (("", "-audio") if s.has_audio else ("",))],
                              options.preheat_timeout_sec)
@@ -1653,6 +1658,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     return _application(avp, mixer, options, input_edges, listener, compositor_inputs=tuple(compositor_inputs),
                         routed_inputs=False, held_outputs=tuple(held), browser_importers=importers,
                         wipe_files=tuple(w.path for w in cfg.wipes),
+                        browser_processes=tuple(browser_processes),
                         browser_windows=() if metal_browser else tuple(s.id for s in browsers.values()),
                         browser_input_edges=() if metal_browser else tuple(input_edges[i] for i in browsers),
                         delivery_monitor=True,
