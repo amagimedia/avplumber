@@ -1186,8 +1186,9 @@ def build_application(cfg: mixer_config.MixerConfig, options: MixerOptions | Non
     metal = getattr(options, "backend", "cuda") == "metal"
     if metal:
         # The metal backend builds no wipe subgraph yet, so there is no clip cache to preload
-        # and nothing to warm up.
+        # and nothing to warm up: declared wipes stay in the show but never reach the graph.
         options = replace(options, wipe_cache_mb=0, wipe_file="")
+        cfg = replace(cfg, wipes=())
     if not cfg.renditions and not options.output and not options.janus_output:
         # A metal show may be monitor-only: the local IOSurface sinks are its output.
         if not (metal and options.dmabuf_monitor_dir):
