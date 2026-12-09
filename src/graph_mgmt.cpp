@@ -362,17 +362,18 @@ void NodeWrapper::threadFunction() {
                         // so flush it
                         node_flushable->flush();
                     } else {
-                        // node should finish work
-                        // but doesn't have flushing interface
-                        // give it one last process() call, then force-exit
-                        processNode(node);
-                        if (!node_finishable->finished()) {
-                            logstream << "Node " << name_ << " did not finish after stop, forcing thread exit.";
-                            break;
-                        }
+                        // Told to finish work, and the node has no flushing interface.
+                        // Don't call process() again: stop() delivers a single wake-up per edge.
+                        // Once a blocking read or write has consumed it, the next one can block
+                        // forever (e.g. peek() on a queue whose producer is already stopped).
+                        break;
                     }
                 }
-                logstream << "Node " << name_ << " reported that it finished processing.";
+                if (node_finishable->finished()) {
+                    logstream << "Node " << name_ << " reported that it finished processing.";
+                } else {
+                    logstream << "Node " << name_ << " stopped on request without reporting finish (it has no flushing interface).";
+                }
             } else {
                 // dumb Node
                 while (dowork_) {
