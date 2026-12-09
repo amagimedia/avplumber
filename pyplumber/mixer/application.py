@@ -873,6 +873,11 @@ def load_avp_api():
     )
 
 
+# Output containers that can carry a second stream beside the picture. An elementary stream (h264,
+# hevc, ...) has no audio, so a rendition written in one is video only, whatever the program carries.
+AUDIO_CONTAINERS = frozenset({"mpegts", "flv", "mp4", "matroska", "mov"})
+
+
 def infer_output_format(output: str, explicit_format: str | None = None) -> str:
     if explicit_format:
         return explicit_format
@@ -1649,16 +1654,27 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     janus_audio_edge = program_audio_edge
     if program_audio_edge:
         records = [r for r in renditions if r.target not in ("janus", "mxl")]
-        readers = [r.id for r in records] + (["janus"] if options.janus_output else [])
+        audio_records = []
+        for r in records:
+            if infer_output_format(r.target, options.output_format) in AUDIO_CONTAINERS:
+                audio_records.append(r)
+            else:
+                log.warning("rendition %s: %s is an elementary stream without audio; the program audio is not muxed",
+                            r.id, r.target)
+        # A rendition id is also the prefix of its audio nodes, which the Janus audio nodes share.
+        if options.janus_output and any(r.id == "janus" for r in audio_records):
+            raise mixer_config.ConfigError("a file rendition may not be named \"janus\" with janus_output: "
+                                           "its audio nodes would collide with the Janus audio output's")
+        readers = [r.id for r in audio_records] + (["janus"] if options.janus_output else [])
         if len(readers) > 1:
             branches = [f"program_audio_{name}" for name in readers]
             avp.addNode(api.Split({"name": "split_program_audio_inputs", "src": program_audio_edge,
                                    "dst": branches, "group": OUTPUT_GROUP, "on_error": "panic",
                                    "drop": True}))
-            record_audio = dict(zip((r.id for r in records), branches))
+            record_audio = dict(zip((r.id for r in audio_records), branches))
             janus_audio_edge = branches[-1] if options.janus_output else None
         else:
-            record_audio = {r.id: program_audio_edge for r in records}
+            record_audio = {r.id: program_audio_edge for r in audio_records}
     if options.cuda_ipc_output:
         from pyplumber.node import InternalNode
         sink_type = type("CudaIpcSink", (InternalNode,), {"TYPE": "cuda_ipc_sink"})

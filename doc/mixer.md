@@ -339,6 +339,12 @@ overwrites while the native reader copies it is dropped (the node's `stats` coun
 its returns to the newest grain as `resets`); the demuxer does not check, and copies its grains too
 (inputs.py `MXL_READER_OPTIONS` says why its zero-copy stays off).
 
+A file or stream rendition (any target but `janus` and `mxl`) also muxes the program audio when the
+show has audio, as an AAC track beside the picture. That needs a container that carries a second
+stream: `mpegts`, `flv`, `mp4`, `matroska` or `mov`. Output formats are set for the whole show
+(`output_format`, or inferred from the target), so an elementary stream such as `h264` is written
+video only, with a warning. A file rendition may not be named `janus` while Janus output is on.
+
 A rendition `{"target": "mxl", "url": <domain directory>, "flow": <video flow id>}` publishes the
 program as that video flow. `width`, `height`, `fps`, `color` and `tonemap` work as for any
 rendition (colour defaults to the canvas's); the frames are converted to P210, `force_fps` fixes
