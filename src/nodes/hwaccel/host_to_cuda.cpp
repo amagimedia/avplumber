@@ -1,4 +1,5 @@
 #include "../node_common.hpp"
+#include "../../frame_alpha_mode.hpp"
 #include "../../frame_color_tags.hpp"
 #include "../../pinned_frame_memory.hpp"
 #include "AlphaConverter.hpp"
@@ -89,7 +90,12 @@ public:
         if (!uploader_ || format != format_ || src->width != width_ || src->height != height_ || interlaced != interlaced_)
             open(format, src->width, src->height, interlaced);
         const AlphaMode mode = alpha_mode_.load();
+#if AVP_HAVE_FRAME_ALPHA_MODE
         premultiplied_ = mode == AlphaMode::Premultiplied || (mode == AlphaMode::Auto && src->alpha_mode == AVALPHA_MODE_PREMULTIPLIED);
+#else
+        // No frame tag on this libavutil: auto is straight, as a frame without a tag is.
+        premultiplied_ = mode == AlphaMode::Premultiplied;
+#endif
         converter_->setSource(source_color_.space >= 0 ? static_cast<AVColorSpace>(source_color_.space) : src->colorspace,
                               source_color_.range >= 0 ? static_cast<AVColorRange>(source_color_.range) : src->color_range,
                               premultiplied_);

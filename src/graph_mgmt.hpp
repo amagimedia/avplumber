@@ -181,6 +181,7 @@ private:
     void stopNodesInternal();
     decltype(start_id_)::value_type startNodesInternal();
     void restartNodesInternal();
+    void clearInternalEdges();
     State currentState();
 public:
     void collectGarbage();

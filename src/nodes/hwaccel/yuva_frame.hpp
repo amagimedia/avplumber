@@ -19,6 +19,7 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 }
+#include "../../frame_alpha_mode.hpp"
 
 namespace avp::mixer {
 
@@ -58,22 +59,27 @@ inline YuvaLayout yuvaLayout(AVPixelFormat sw, int width, int height, int align 
     return l;
 }
 
-/// Points data[2]/data[3] of `f` at a block laid out by yuvaLayout() and marks the frame
-/// premultiplied. The caller keeps the block alive through one of f->buf[].
+/// Points data[2]/data[3] of `f` at a block laid out by yuvaLayout() and, from libavutil 60.11,
+/// marks the frame premultiplied. The caller keeps the block alive through one of f->buf[].
 inline void attachYuvaPlanes(AVFrame *f, uint64_t base, const YuvaLayout &l) {
     f->data[2] = reinterpret_cast<uint8_t *>(uintptr_t(base));
     f->data[3] = reinterpret_cast<uint8_t *>(uintptr_t(base + l.ac_offset));
     f->linesize[2] = l.a_pitch;
     f->linesize[3] = l.ac_pitch;
+#if AVP_HAVE_FRAME_ALPHA_MODE
     f->alpha_mode = AVALPHA_MODE_PREMULTIPLIED;
+#endif
 }
 
 /// True, filling `out` when given, only for an alpha layer: a CUDA frame of a canvas semiplanar
 /// sw_format with both alpha planes set and premultiplied alpha.
 inline bool yuvaPlanes(const AVFrame *f, YuvaPlanes *out = nullptr) {
-    if (!f || f->format != AV_PIX_FMT_CUDA || !f->hw_frames_ctx || !f->data[2] || !f->data[3] ||
-        f->alpha_mode != AVALPHA_MODE_PREMULTIPLIED)
+    if (!f || f->format != AV_PIX_FMT_CUDA || !f->hw_frames_ctx || !f->data[2] || !f->data[3])
         return false;
+    // Before libavutil 60.11 the planes alone identify the layout: the tag cannot be stored.
+#if AVP_HAVE_FRAME_ALPHA_MODE
+    if (f->alpha_mode != AVALPHA_MODE_PREMULTIPLIED) return false;
+#endif
     const auto *ctx = reinterpret_cast<const AVHWFramesContext *>(f->hw_frames_ctx->data);
     if (!yuvaCanvasFormat(ctx->sw_format)) return false;
     if (out) {

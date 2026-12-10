@@ -1,4 +1,5 @@
 #include "hwaccel/cuda_rect_compositor.hpp"
+#include "../frame_alpha_mode.hpp"
 #ifdef HAVE_CUDA_VMM_IPC
 #include "hwaccel/CudaVmmFrames.hpp"
 #endif
@@ -239,7 +240,9 @@ class MixerCompositor : public CudaRectCompositor,
             av_dict_set(&frame.raw()->metadata, "avp.mixer.scene", composition_revision_.c_str(), 0);
         if (flat_pool_) {
             // compose() gave the frame a member's properties; what it is, it says itself.
+#if AVP_HAVE_FRAME_ALPHA_MODE
             frame.raw()->alpha_mode = AVALPHA_MODE_PREMULTIPLIED;
+#endif
             av_dict_set(&frame.raw()->metadata, avp::mixer::kAlphaRectsKey,
                         avp::mixer::formatViewports(content_rects_).c_str(), 0);
             flat_last_ = frame;
