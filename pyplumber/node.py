@@ -338,7 +338,8 @@ class BroadcastMpegtsOutput(Output):
     def __init__(self, parameters):
         from .mpegts_transport import broadcast_parameters
         params = dict(parameters)
-        super().__init__(broadcast_parameters(params, params.pop("video_bps")))
+        video_bps = params.pop("video_bps")
+        super().__init__(broadcast_parameters(params, video_bps))
 
 
 class MuxNb(InternalNode):
