@@ -7,9 +7,9 @@ from contextlib import contextmanager
 
 def srt_copy_command(source, destination):
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-                   "-f", "data", "-raw_packet_size", "1316", "-probesize", "32",
-                   "-analyzeduration", "1", "-i", source, "-map", "0:0", "-c", "copy",
-                   "-flush_packets", "1", "-f", "data", destination]
+            "-f", "data", "-raw_packet_size", "1316", "-probesize", "32",
+            "-analyzeduration", "1", "-i", source, "-map", "0:0", "-c", "copy",
+            "-flush_packets", "1", "-f", "data", destination]
 
 
 @contextmanager
@@ -21,9 +21,11 @@ def srt_sender(destination):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
         sock.bind(("127.0.0.1", 0))
         command = srt_copy_command("pipe:0", destination)
+
         def start():
             # FFmpeg can echo a read passphrase or stream ID in error messages.
             return subprocess.Popen(command, stdin=sock, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
         stopped = threading.Event()
         process = start()
 

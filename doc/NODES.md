@@ -920,6 +920,28 @@ Format of text seek table: values as above separated by space, each record in on
 Pending seek-table entries are flushed and the canonical seek-table links are
 published when a finite input reaches EOF, including a final partial batch.
 
+### Broadcast MPEG-TS output in PyPlumber
+
+Connect encoded streams through `Mux`, then use `BroadcastMpegtsOutput` from
+`pyplumber.node` on the muxed edge. It configures the native `output` node with
+a 20 ms PCR period and a constant transport rate of `max(14000000, video_bps * 7 // 4)`.
+For SRT, keep the sender context open while the graph runs. The local UDP writer
+paces seven TS packets per datagram. The SRT process copies those bytes across
+caller or listener connections. A worker that remuxes after the graph must apply
+`pyplumber.mpegts_transport.mux_options` at that final mux.
+
+```python
+from pyplumber.node import BroadcastMpegtsOutput
+from pyplumber.srt_wire import srt_sender
+
+with srt_sender(destination) as wire:
+    avp.addNode(BroadcastMpegtsOutput({
+        "name": "program_output", "src": "program_muxed", "group": "output",
+        "url": wire, "video_bps": 8_000_000,
+    }))
+    run_show(avp)
+```
+
 ### `jack_sink`
 
 1 input: `av::AudioSamples` (sample format must be `fltp`, sample rate must be equal to JACK's)
