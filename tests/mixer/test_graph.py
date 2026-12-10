@@ -186,7 +186,8 @@ def fake_api():
         "ResampleAudio": "resample_audio",
         "SmoothTimestamps": "smooth_timestamps", "Split": "split", "PackedToCuda": "packed_to_cuda",
     }
-    return SimpleNamespace(AVPlumber=FakeAvp, MixerGraphBuilder=FakeMixer,
+    from pyplumber.node import BroadcastMpegtsOutput
+    return SimpleNamespace(AVPlumber=FakeAvp, MixerGraphBuilder=FakeMixer, BroadcastMpegtsOutput=BroadcastMpegtsOutput,
                            RtcpFeedbackListener=FakeRtcpFeedbackListener,
                            **{name: node_type(kind) for name, kind in types.items()})
 
@@ -308,6 +309,46 @@ def test_input_keeps_native_rate_and_outputs_use_configured_fps():
     assert nodes["realtime_0"]["sync_source"] == "input_0"
     # Without host sync the outputs keep the compositor's own timestamps and keyframes.
     assert "show_time" not in nodes["program_mux"] and "show_keyframes" not in nodes["program_encoder"]
+
+
+def test_broadcast_ts_network_rendition_uses_encoder_bitrate():
+    for protocol in ("udp", "srt"):
+        target = f"{protocol}://127.0.0.1:9010"
+        app = build_application(GraphOptions(inputs=("input.mp4",), output=target, bitrate="12M"), api=fake_api())
+        out = next(n.parameters for n in app.avp.nodes if n.parameters["name"] == "program_output")
+        assert out["options"]["pcr_period"] == 20
+        assert out["options"]["muxrate"] == 21_000_000
+        if protocol == "udp":
+            assert "bitrate=21000000" in out["url"] and not app.srt_destinations
+        else:
+            assert app.srt_destinations == (("program_output", target, 21_000_000),)
+
+
+def test_srt_start_failure_closes_pacer(monkeypatch):
+    from contextlib import contextmanager
+    from pyplumber.mixer import application
+
+    app = build_application(GraphOptions(inputs=("input.mp4",), output="srt://127.0.0.1:9010"), api=fake_api())
+    lifecycle = []
+
+    @contextmanager
+    def sender(destination):
+        lifecycle.append(destination)
+        try:
+            yield "udp://127.0.0.1:9123"
+        finally:
+            lifecycle.append("closed")
+
+    def fail():
+        raise RuntimeError("startup failed")
+
+    monkeypatch.setattr(application, "srt_sender", sender)
+    monkeypatch.setattr(app, "_start", fail)
+    with pytest.raises(RuntimeError, match="startup failed"):
+        app.start()
+    assert lifecycle == ["srt://127.0.0.1:9010", "closed"]
+    assert any('node.param.set program_output url "udp://127.0.0.1:9123?' in cmd
+               and "bitrate=14000000" in cmd for cmd in app.avp.commands)
 
 
 def test_host_sync_stamps_record_outputs_on_show_time(monkeypatch):
