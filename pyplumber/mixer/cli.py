@@ -209,9 +209,10 @@ def _build(options: GraphOptions, api, on_error: ExitStack) -> MixerApplication:
         from .dmabuf_outputs import tap_monitor
         program = tap_monitor(avp, api, mixer.backend, options.dmabuf_monitor_dir, "program", program,
                               mixer.color, options.working_format, OUTPUT_GROUP, HWACCEL)
-    listener = _build_renditions(avp, api, options, _flag_renditions(options, *canvas), program,
+    renditions = _flag_renditions(options, *canvas)
+    listener = _build_renditions(avp, api, options, renditions, program,
                                  canvas=canvas, working_format=options.working_format, backend=mixer.backend)
-    return _application(avp, mixer, options, input_edges, listener, routed_inputs=routed_inputs,
+    return _application(avp, mixer, options, input_edges, listener, renditions=renditions, routed_inputs=routed_inputs,
                         compositor_inputs=() if routed_inputs else tuple((i,) for i in range(len(input_edges))),
                         browser_windows=tuple(options.dmabuf_inputs))
 
