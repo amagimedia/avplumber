@@ -1132,7 +1132,7 @@ def test_a_live_srt_camera_uses_the_plain_input_node_not_input_rec():
     assert pacing["discontinuity_threshold"] == 0.1
     assert pacing["input_ts_queue"] == "input_0_packets" and pacing["max_buffered"] > 0
     # A lost SRT peer restarts the source's group the same way a lost NDI sender does.
-    assert app.live_inputs == ("input_0",)
+    assert app.restarting_inputs == ("input_0",)
     assert app.mixer.sources[0][1]["reconnects"] == (1920, 1080)
 
 
@@ -1527,6 +1527,7 @@ def test_config_builds_one_chain_per_source_with_alias_fanout(tmp_path, monkeypa
         "wipes": [{"id": "swoosh", "name": "swoosh", "path": "/media/swoosh.mov",
                    "duration_seconds": 0.0}],
         "encode_by_codec": [{"codec": "h264", "sessions": 1, "fps": 60}],
+        "scene_sources": {"full": ["cam"], "pip": ["page", "cam"]},
         # The page blends by default: listed with the scene's keys, even as its bottom layer.
         "scene_keys": {"pip": [{"id": "", "source": "page", "alpha_label": "web", "on": True, "opacity": 1.0, "z": 0}]}}
     # The settings name the compositor's inputs in the order the graph registered them.
