@@ -9,6 +9,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <set>
 #include <thread>
 #include <chrono>
 #ifdef PYTHON_MODULE
@@ -361,17 +362,18 @@ void NodeWrapper::threadFunction() {
                         // so flush it
                         node_flushable->flush();
                     } else {
-                        // node should finish work
-                        // but doesn't have flushing interface
-                        // give it one last process() call, then force-exit
-                        processNode(node);
-                        if (!node_finishable->finished()) {
-                            logstream << "Node " << name_ << " did not finish after stop, forcing thread exit.";
-                            break;
-                        }
+                        // Told to finish work, and the node has no flushing interface.
+                        // Don't call process() again: stop() delivers a single wake-up per edge.
+                        // Once a blocking read or write has consumed it, the next one can block
+                        // forever (e.g. peek() on a queue whose producer is already stopped).
+                        break;
                     }
                 }
-                logstream << "Node " << name_ << " reported that it finished processing.";
+                if (node_finishable->finished()) {
+                    logstream << "Node " << name_ << " reported that it finished processing.";
+                } else {
+                    logstream << "Node " << name_ << " stopped on request without reporting finish (it has no flushing interface).";
+                }
             } else {
                 // dumb Node
                 while (dowork_) {
@@ -734,6 +736,7 @@ void NodeGroup::stopNodesAndWait() {
 decltype(NodeGroup::start_id_)::value_type NodeGroup::startNodesInternal() {
     try {
         auto lock = getLock();
+        clearInternalEdges();
         decltype(start_id_)::value_type start_id = start_id_.load(std::memory_order_acquire);
         doWithNodes([this, start_id](NodeWrapper &n) {
             if (start_id == start_id_.load()) {
@@ -790,6 +793,17 @@ namespace NodeGroupUtils {
             }
         } else if (params.count("dst")==1) {
             we_offer = jsonToStringList(params["dst"]);
+        }
+        // cuda_transform names its edges in an `outputs` array of {dst, ...} instead of dst. Without
+        // this the group did not know it produced them: a restart left the previous run's frames in
+        // them, and their old PTS held the PTS joins of a sports lane until it deadlocked. (Other
+        // nodes' `outputs` is a mask or an object: not edges.)
+        if (params.count("outputs")==1 && params["outputs"].is_array()) {
+            for (const Parameters &spec : params["outputs"]) {
+                if (spec.is_object() && spec.contains("dst") && spec["dst"].is_string()) {
+                    we_offer.push_back(spec["dst"].get<std::string>());
+                }
+            }
         }
         // A second named output edge, as fabric_source's alpha_dst is to its dst. Without this the
         // sort would not know that the key chain reads from this node, and a consumer of that edge
@@ -882,6 +896,32 @@ void NodeGroup::sort() {
         auto lock = getLock();
         NodeGroupUtils::sort(sorted_nodes_, nodes_);
         is_sorted_ = true;
+    }
+}
+
+/// Empty the edges this group both produces and consumes before its nodes start again. All their
+/// producers are stopped here, so anything in them is left over from the previous run: a producer
+/// that stops after its consumer leaves that consumer's input with frames and an end-of-stream
+/// marker, and the next run's consumer would read the stale marker first and end at once (a
+/// restarted input group came back without its analysis lanes). Edges fed from another group keep
+/// what they hold: a still's one picture may be waiting there.
+void NodeGroup::clearInternalEdges() {
+    std::set<std::string> produced, consumed;
+    for (Item &item : nodes_) {
+        SolidItem node = item.lock();
+        if (node == nullptr) continue;
+        for (const std::string &edge : NodeGroupUtils::offers(node->parameters())) produced.insert(edge);
+        for (const std::string &edge : NodeGroupUtils::needs(node->parameters())) consumed.insert(edge);
+    }
+    for (const std::string &name : consumed) {
+        if (produced.count(name) == 0) continue;
+        std::shared_ptr<EdgeBase> edge = manager_->edges()->findAny(name);
+        if (edge == nullptr) continue;
+        const int left = edge->occupied();
+        if (left > 0) {
+            edge->clear();
+            logstream << "Cleared " << left << " item(s) a previous run left in edge " << name;
+        }
     }
 }
 

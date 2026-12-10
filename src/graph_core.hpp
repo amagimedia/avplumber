@@ -287,6 +287,20 @@ protected:
         }
     }
 
+    // TODO: finish_producer_ / finish_consumer_ represent a state ("the node is stopping") as a one-off
+    // wake-up, and the blocking calls handle them inconsistently:
+    // * enqueue() and wait_dequeue*() (via waitDo) check the flag before waiting and clear it on return,
+    //   so only one blocking call is interrupted and the next one blocks again.
+    // * wait_peek() checks the flag only after waiting and never clears it, so a flag that is already set
+    //   doesn't prevent the next call from blocking.
+    // Consequences:
+    // * A blocking edge operation called again after stop can block forever. NodeWrapper::threadFunction
+    //   doesn't call process() after stop for this reason, but flush() still runs after stop.
+    // * After stopSinks(), the first enqueue() that finds the queue full is aborted and its item is lost
+    //   (EdgeSink::put ignores the result); later ones block as usual.
+    // Probably should be split into a sticky "closed" state (checked before every wait, reset in
+    // setNodePointer) and a one-shot interrupt. flushAndSeek_start needs the latter, because it wakes up
+    // nodes that keep running afterwards.
     static inline void signalAltFinish(std::atomic_bool &flag, Event &event) {
         flag = true;
         event.signal();

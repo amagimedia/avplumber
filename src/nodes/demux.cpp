@@ -20,10 +20,11 @@ public:
         return finished_.load();
     }
     void stop() override {
-        // Publish termination before waking the read: the wake-up is consumed
-        // once, so the worker must not enter another blocking read afterwards.
-        finished_ = true;
         NodeSingleInput<av::Packet>::stop();
+        // Demux has nothing to flush, so report finish as soon as stop is requested.
+        // NodeWrapper exits the thread on stop anyway; this only makes finished()
+        // reflect it.
+        finished_ = true;
     }
     virtual void process() {
         if (finished()) {

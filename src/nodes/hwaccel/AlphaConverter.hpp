@@ -72,7 +72,9 @@ inline void tagAlphaLayer(AVFrame *frame, const FrameColorTags &color) {
     frame->colorspace = AVCOL_SPC_UNSPECIFIED;
     frame->color_range = AVCOL_RANGE_UNSPECIFIED;
     color.apply(frame);
+#if AVP_HAVE_FRAME_ALPHA_MODE
     frame->alpha_mode = AVALPHA_MODE_PREMULTIPLIED;
+#endif
 }
 
 class AlphaConverter: public DeviceConvert {

@@ -1,4 +1,5 @@
 #include "cuda_rect_draw.hpp"
+#include "../../frame_alpha_mode.hpp"
 #include <map>
 #include <mutex>
 #include "cuda_rect_texture.h"
@@ -233,7 +234,7 @@ CudaRectDraw::AlphaOccupancy CudaRectDraw::occupancy(CUstream stream, size_t buf
         mask = step == 2 ? 0xFFFFu : 0xFFu;
     } else if (isPackedRgb8(fmt, rgb_step, r_off, g_off, b_off) && rgb_step == 4 && packedAlphaOffset(fmt) >= 0) {
         bool premultiplied = false;
-#if LIBAVUTIL_VERSION_MAJOR >= 60
+#if AVP_HAVE_FRAME_ALPHA_MODE
         premultiplied = src->alpha_mode == AVALPHA_MODE_PREMULTIPLIED;
 #endif
         // Premultiplied colour is drawn even where alpha is 0 (it adds light): every byte counts.
@@ -362,7 +363,7 @@ void CudaRectDraw::fillTableEntry(const DrawOp &op, const AVFrame *canvas, AvpRe
         // stay on the stored codes. So does a transformed layer, and every layer of a table that
         // holds one: the affine entries do not have this code (compositeEntry).
         out.linear_light = L.filter.linear_light && avp_rect_tap_filter(out.filter);
-#if LIBAVUTIL_VERSION_MAJOR >= 60
+#if AVP_HAVE_FRAME_ALPHA_MODE
         out.premultiplied = src->alpha_mode == AVALPHA_MODE_PREMULTIPLIED;
 #endif
         if (const TextureFrameDesc *tex = texture) {
@@ -571,6 +572,11 @@ std::string CudaRectDraw::sourceProblem(const DrawOp &op, const AvpRectLayer &en
 // premultiplied that lost its alpha planes (a copy through av_frame_make_writable, a filter) or one
 // on another canvas would draw as an opaque box over the picture, or throw and cost the tick.
 std::string CudaRectDraw::alphaLayerProblem(const DrawOp &op) const {
+#if !AVP_HAVE_FRAME_ALPHA_MODE
+    // Nothing can be tagged premultiplied, so a lost-planes frame cannot be told from video.
+    (void)op;
+    return {};
+#else
     const AVFrame *src = op.src->raw();
     if (!op.layer.blend || src->format != AV_PIX_FMT_CUDA || src->alpha_mode != AVALPHA_MODE_PREMULTIPLIED) return {};
     const AVPixelFormat format = frameSwFormat(*op.src);
@@ -580,6 +586,7 @@ std::string CudaRectDraw::alphaLayerProblem(const DrawOp &op) const {
     if (format != canvas_.sw_fmt)
         return "alpha layer " + name + " cannot be drawn on a " + av_get_pix_fmt_name(canvas_.sw_fmt) + " canvas";
     return {};
+#endif
 }
 
 bool CudaRectDraw::splitAlphaLayers(const std::vector<DrawOp> &ops, std::vector<DrawOp> &split) const {
