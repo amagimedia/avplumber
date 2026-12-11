@@ -848,8 +848,8 @@ public:
             sent_eof_ = true;
             return;
         }
-        // A node that never ends (a show's scene slot) is not finished when the stream of every
-        // input it draws has ended, as when the one camera of the scene on air restarts: it draws
+        // A node that never ends (a show's scene slot or AUX bus) is not finished when the stream of
+        // every input it draws has ended, as when the one camera of the scene on air restarts: it draws
         // their last pictures at every tick until their frames return. Its end-of-stream marker
         // stopped the nodes after it, and nothing started them again when the camera was back.
         // Said once per occasion: the output is alive while its pictures stand still.
@@ -1191,12 +1191,14 @@ std::shared_ptr<MixerCompositor> MixerCompositor::create(NodeCreationInfo &nci) 
         node->silent_input_ns_ = std::max<int64_t>(250000000, 2 * node->playout_->latencyNs());
     }
     // A mixer's scene slot draws the show: a camera whose input restarts ends its stream and is
-    // back seconds later, and the program must not have ended by then. Elsewhere (a render of
-    // files, the wipe overlay, an AUX bus) the output ends with its inputs, unless told otherwise.
+    // back seconds later, and the program must not have ended by then. Nor may an AUX bus of the
+    // mixer: its encoder finishes on the end of stream and nothing starts it again. Elsewhere (a
+    // render of files, the wipe overlay, a monitor drawn on demand) the output ends with its
+    // inputs, unless told otherwise.
     if (params.contains("never_ends")) {
         if (!params.at("never_ends").is_boolean()) throw Error("mixer_compositor: never_ends must be true or false");
         node->playout_->setNeverEnds(params.at("never_ends").get<bool>());
-    } else if (!aux && params.contains("mixer")) {
+    } else if (params.contains("mixer") && !params.contains("peer_demand")) {
         node->playout_->setNeverEnds(true);
     }
     // With host sync on, the program's rate and playout latency are what two hosts must agree on
