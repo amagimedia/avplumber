@@ -60,6 +60,10 @@ class MixerCompositor : public CudaRectCompositor,
     avp::mixer::SourceMask heard_watched_;      // the inputs read by the previous pass
     std::vector<int64_t> silent_logged_ns_;     // per input: at most one line in ten seconds
     std::optional<int64_t> silence_due_ns_;     // when the next input still waited for turns silent
+    // `never_ends` (Playout::setNeverEnds): the output goes on when every input drawn has ended.
+    // Whether they have now (render thread), and how often that came about, for the status.
+    bool inputs_ended_ = false;
+    std::atomic<uint64_t> outlived_ends_{0};
     std::atomic<bool> composition_preparing_{false};
     std::string composition_error_; // protected by layers_mutex_
     std::string composition_revision_; // of the composition being drawn; protected by layers_mutex_
@@ -582,6 +586,8 @@ public:
             playout["input_poll_ms"] = input_poll_ms_;
             playout["input_passes"] = published_input_passes_;
             playout["missed_deadlines"] = published_missed_deadlines_;
+            // How often every input drawn had ended and the output went on (`never_ends`).
+            playout["outlived_ends"] = outlived_ends_.load();
             uint64_t repeats = 0, discarded = 0, overflow = 0;
             for (const auto &st : playout_stats_published_) {
                 repeats += st[0]; discarded += st[1]; overflow += st[2];
@@ -841,6 +847,18 @@ public:
             this->sink_->put(eof, aux_);
             sent_eof_ = true;
             return;
+        }
+        // A node that never ends (a show's scene slot) is not finished when the stream of every
+        // input it draws has ended, as when the one camera of the scene on air restarts: it draws
+        // their last pictures at every tick until their frames return. Its end-of-stream marker
+        // stopped the nodes after it, and nothing started them again when the camera was back.
+        // Said once per occasion: the output is alive while its pictures stand still.
+        if (const bool ended = playout_->everyInputEnded(); ended != inputs_ended_) {
+            inputs_ended_ = ended;
+            if (ended) ++outlived_ends_;
+            logstream << "mixer_compositor: " << (ended
+                ? "every input drawn has ended: the output goes on with their last pictures"
+                : "the inputs drawn have not all ended any more");
         }
         const bool require_all = (!aux_ || !frame_counter_ || (peer_demand_ && first_peer_frame_)) &&
             (warmup_timeout_ms_ <= 0 || wallclock.pts() - warmup_started_pts_ < warmup_timeout_ms_);
@@ -1171,6 +1189,15 @@ std::shared_ptr<MixerCompositor> MixerCompositor::create(NodeCreationInfo &nci) 
         node->silent_input_ns_ = int64_t(params.at("silent_input_ms").get<double>() * 1e6);
     } else if (!aux && params.contains("mixer")) {
         node->silent_input_ns_ = std::max<int64_t>(250000000, 2 * node->playout_->latencyNs());
+    }
+    // A mixer's scene slot draws the show: a camera whose input restarts ends its stream and is
+    // back seconds later, and the program must not have ended by then. Elsewhere (a render of
+    // files, the wipe overlay, an AUX bus) the output ends with its inputs, unless told otherwise.
+    if (params.contains("never_ends")) {
+        if (!params.at("never_ends").is_boolean()) throw Error("mixer_compositor: never_ends must be true or false");
+        node->playout_->setNeverEnds(params.at("never_ends").get<bool>());
+    } else if (!aux && params.contains("mixer")) {
+        node->playout_->setNeverEnds(true);
     }
     // With host sync on, the program's rate and playout latency are what two hosts must agree on
     // (RealTimeTeam::checkPeer): a different latency shows every frame that much later.
