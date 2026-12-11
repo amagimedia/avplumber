@@ -7,7 +7,8 @@ show ran out of device memory on 2026-12-11 from an NDI source whose group resta
 
 Checks, for host_to_cuda (BGRA, storage bgra) and packed_to_cuda (UYVY to NV12):
   * RESTARTS group restarts leave the device's free memory within two frames of where it was;
-  * a frame held across a restart keeps its memory (about one frame), and releasing it frees it.
+  * a frame still out when a restart replaces its upload keeps the pool's memory, and releasing
+    it frees it.
 The device's free memory is read with cuMemGetInfo: run it on an otherwise idle GPU.
 """
 import ctypes
@@ -47,10 +48,12 @@ class Device:
 
 
 def frames(edge, errors, count, timeout=10):
-    """The next `count` pictures from `edge` (EOF markers and restarts' gaps skipped)."""
+    """The next `count` pictures from `edge` (EOF markers and restarts' gaps skipped). A restart
+    interrupts the input ("Immediate exit requested"): that is no error."""
     got, deadline = [], time.monotonic() + timeout
     while len(got) < count:
-        assert not errors, f"node errors: {errors}"
+        real = [e for e in errors if "Immediate exit requested" not in e[2]]
+        assert not real, f"node errors: {real}"
         assert time.monotonic() < deadline, f"only {len(got)} of {count} frames in {timeout} s"
         frame = edge.tryGet(100)
         if frame is not None and frame.pts.timestamp != EOF:
@@ -82,31 +85,42 @@ def check(device, kind, fmt, upload_params, frame_mib):
                 nodes.append(n)
                 avp.addNode(n)
             out = avp.getEdge("uploaded", "VideoFrame")
-            avp.group("src").startNodes()
+
+            def command(line):
+                avp.executeCommandsFromString(line + "\n")
+
+            # Measured with the group stopped: a running upload's pool grows and shrinks by a frame.
+            command("group.start src")
             frames(out, errors, 4)
+            command("group.stop src")
             base = settle(device)
 
+            command("group.start src")
             for _ in range(RESTARTS):
-                avp.executeCommandsFromString("group.restart src\n")
+                command("group.restart src")
                 frames(out, errors, 4)
+            command("group.stop src")
             grown = settle(device) - base
             assert grown < 2 * frame_mib, (
                 f"{kind}: {RESTARTS} restarts kept {grown:.1f} MiB of device memory "
                 f"(a {frame_mib:.1f} MiB frame each would be {RESTARTS * frame_mib:.0f})")
             print(f"PASS: {kind} {fmt}: {RESTARTS} group restarts, device memory {grown:+.1f} MiB", flush=True)
 
+            # A frame still out when its upload goes (a restart makes a new one; a stopped group keeps
+            # its last nodes until it starts again) keeps that pool's memory; releasing it frees it.
+            command("group.start src")
             held = frames(out, errors, 1)
-            before = settle(device)
-            avp.executeCommandsFromString("group.restart src\n")
+            command("group.restart src")
             frames(out, errors, 4)
-            kept = settle(device) - before
+            command("group.stop src")
+            with_held = settle(device)
             assert held[0].width == W, "the held frame is still a frame"
             del held
-            freed = before + kept - settle(device)
+            freed = with_held - settle(device)
             assert freed > 0.5 * frame_mib, (
-                f"{kind}: releasing a frame of a restarted run freed {freed:.1f} MiB, not its {frame_mib:.1f} MiB pool frame")
-            print(f"PASS: {kind}: a frame held across a restart kept {kept:+.1f} MiB, releasing it freed {freed:.1f} MiB",
-                  flush=True)
+                f"{kind}: releasing the last frame of a restarted upload freed {freed:.1f} MiB, "
+                f"not its {frame_mib:.1f} MiB pool frame")
+            print(f"PASS: {kind}: releasing the last frame of a restarted upload freed {freed:.1f} MiB", flush=True)
         finally:
             finish(avp, nodes)
 
