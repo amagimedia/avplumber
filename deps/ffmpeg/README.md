@@ -89,6 +89,20 @@ and AArch64 patches, and the opt-in [libmxl demuxer and muxer](#the-series)
   `decode_slice_data()` returns before either runs. On NVDEC HEVC sources the
   clears were a quarter of the decoder thread's CPU. Software decoding is
   unchanged.
+- `0031`: a frame `tonemap_cuda` forwards unchanged in auto mode (the input
+  already in the output's transfer, depth and chroma layout) takes the filter's
+  frames context, as every frame on its output link must (`hwdownload` rejects any
+  other), but its buffer stays in the pool of the context it came with. A pool
+  frees its buffers through its frames context, and a frame's `hw_frames_ctx` is
+  what keeps that context alive; the filter used to drop that reference. A decoder
+  that closed while a compositor still held its last pictures was therefore freed
+  under them, and dropping the last picture ran `cuda_buffer_free()` on freed
+  memory: the mixer's crash in `frame_retirement` after a source group restart.
+  The forwarded frame's buffer now holds the original buffer and a reference to
+  its context, released in that order; nothing is copied. So the last picture a
+  consumer holds keeps its producer's pool allocated until it is dropped.
+  `tests/cuda/smoke_source_restart_frames.py` restarts a source under a compositor
+  that holds its pictures.
 - Upstream rejects a frame whose size differs from its link's (since
   `f2bf7a2440`). A writable copy of a decoded hardware frame comes from the
   decoder's pool, whose surfaces have the coded size (1920x1088 for 1080p

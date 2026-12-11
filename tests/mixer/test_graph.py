@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from pyplumber.mixer.application import infer_output_format
+from pyplumber.mixer.application import LIVE_READ_TIMEOUT_S, infer_output_format
 
 from pyplumber.mixer import config as mixer_config
 from pyplumber.mixer import config as mc
@@ -1165,7 +1165,7 @@ def test_a_live_srt_camera_uses_the_plain_input_node_not_input_rec():
     app = build_mixer(mc.parse(doc), MixerOptions(output="p.mp4"), api=fake_api())
     nodes = {node.parameters["name"]: node.parameters for node in app.avp.nodes}
     assert nodes["input_0"]["type"] == "input"
-    assert nodes["input_0"]["timeout"] == 5 and nodes["input_0"]["initial_timeout"] == 20
+    assert nodes["input_0"]["timeout"] == LIVE_READ_TIMEOUT_S and nodes["input_0"]["initial_timeout"] == 20
     assert nodes["input_0"]["url"] == "srt://10.0.0.1:9000?mode=caller"
     assert "loop" not in nodes["input_0"]       # InputRec's loop/loop_continuous_ts do not apply here
     assert nodes["demux_0"]["src"] == "input_0_packets"      # live_timeout always adds the demux hop

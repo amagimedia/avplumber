@@ -29,6 +29,7 @@ from .audio_gain import AudioGainController, register_audio_gain_commands
 from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, open_windows, paint_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
+from ..live_inputs import is_live_input
 from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v210_input, build_raw420_input
 from .browser_control import BrowserController, register_browser_commands
 from .source_control import (SETTABLE_KINDS, SourceController, SourceUrls, chain_teams,
@@ -61,12 +62,11 @@ NDI_INPUT_OPTIONS = {"wait_sources": "5"}
 # Seconds an NDI read may bring nothing before its input fails and the source's group restarts with a
 # new receiver: a receiver left unread for a while (as by a show's slow start) can go silent for good.
 NDI_READ_TIMEOUT_S = 2
-# Same reasoning for a live SRT camera: InputRec's file/replay semantics (seek, loop, the practically
-# unbounded INPUT_TIMEOUT_S) are the wrong fit for a live network feed whose receive buffer silently
-# falls behind during a slow show start and never recovers (SRT drops what arrives too late for its
-# latency window, rather than catching up). A short read timeout on the plain Input node instead
-# restarts the source's group with a fresh connection/handshake, the same recovery NDI already gets.
-SRT_READ_TIMEOUT_S = 5
+# Seconds a network feed (SRT, UDP, RTMP...) may bring nothing before its input fails and the source's
+# group restarts with a new connection. Without it a stalled SRT connection (keepalives only, no data:
+# the receiver read nothing and the sender held its packets back) waited forever, and a failed one
+# (EIO when the sender went away) ended its chain for good. 2 s is ten times a 200 ms SRT latency.
+LIVE_READ_TIMEOUT_S = 2
 # NDI is paced by arrival, as a network feed: a frame held a frame period absorbs arrival jitter, and
 # frames this far ahead of the timeline (anchored on a picture that waited, as during a show's slow
 # start) resync it. Held longer, they back up into the input, whose receiver then drops frames, and
@@ -270,7 +270,7 @@ class MixerApplication:
     start_stable_sec: float = START_STABLE_SEC
     start_stable_timeout_sec: float = START_STABLE_TIMEOUT_SEC
     compositor_inputs: tuple[tuple[int, ...], ...] = ()   # a compositor's inputs per input_edges entry; routed: none
-    # Input nodes that restart their own group when a read times out (NDI, with live_timeout): their
+    # Input nodes that restart their own group when a read times out (NDI and network feeds, with live_timeout): their
     # failure while the show starts is that restart, not the start's.
     restarting_inputs: tuple[str, ...] = ()
     input_slots: InputSlots | None = None   # a config show's sources, for mixer.input; --input shows: none
@@ -1374,8 +1374,8 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     pool_frames=cfg.raw_pool_frames, color=source.color, **file_params)
             else:
                 ndi = source.kind == "ndi"
-                srt_live = source.location.lower().startswith("srt://")
-                if ndi or srt_live:
+                network = not ndi and is_live_input(source.location)
+                if ndi or network:
                     restarting_inputs.append(f"input_{index}")
                 still = source.alpha and source.alpha_params.still
                 key_fill = alpha_inputs.is_key_fill(source)
@@ -1394,7 +1394,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     # changes format when the sender's frames turn opaque, which restarts the source.
                     **({"color_format": "bgra"} if source.alpha else {})}},
                     "live_timeout": NDI_READ_TIMEOUT_S} if ndi else
-                    {"live_timeout": SRT_READ_TIMEOUT_S} if srt_live else
+                    {"live_timeout": LIVE_READ_TIMEOUT_S} if network else
                     alpha_inputs.sequence_input(source))
                 if pause_team:
                     playback = _playback_input_kwargs(
@@ -1420,7 +1420,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                                              "intermediate_queues": [f"input_{index}_video_packets"],
                                              "max_buffered": NDI_BACKLOG_MAX * fps_den / fps_num,
                                              "min_buffered": NDI_BACKLOG_KEEP * fps_den / fps_num})}}
-                    if ndi or srt_live else {})
+                    if ndi or network else {})
                 edge, audio_edge = build_input(
                     avp, api, str(index), source.location, continuous_loop=True,
                     # NVDEC drops alpha: an alpha source decodes in software, in its codec's own
