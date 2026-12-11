@@ -22,8 +22,6 @@ public:
         if (!frame) return;
         // Parse before publication so malformed lineage cannot silently report perfect delivery.
         auto lineage = frame->isValid() ? avp::mixer::sourceFrames(frame->raw()) : avp::mixer::SourceFrames{};
-        for (auto& [name, frames] : lineage)
-            if (on_change_.count(name)) for (auto& capture : frames) capture.period_ns = 0;
         if (this->edgeSink()->tryPutForRetry(*frame)) {
             if (frame->isValid() && frame->pts().isValid()) {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -66,6 +64,7 @@ public:
         node->fps_ = parseRatio(nci.params.at("fps"));
         if (nci.params.contains("on_change_sources"))
             for (const auto& name : jsonToStringList(nci.params.at("on_change_sources"))) node->on_change_.insert(name);
+        node->delivery_.setOnChange(node->on_change_);
         node->period_ns_ = avp::mixer::TickGrid(node->fps_).time(1);
         return node;
     }

@@ -931,8 +931,14 @@ capture identities for that source, without retaining pixel buffers. Set
 
 Browser sources default to `capture_cadence: "continuous"`. Declare
 `"on_change"` for intentional static pages: reused captures then appear only as
-`static_holds`, while skipped new captures still count. The mixer never infers a
-static page from a stopped producer. The demo generator declares its static
+`static_holds`, while skipped new captures still count. NDI sources default to
+`"on_change"`: NDI is variable-rate, and a graphics sender sends nothing while
+its picture stands still, so the picture Program holds then is the source's, not
+a Program repeat. Declare `"continuous"` on an NDI camera whose stalls should
+count as repeats. An on-change source keeps its native period, so a faster
+source's rate conversion is still no loss, and after a hold at most one output
+tick's worth of captures may be skipped without counting. The mixer never infers
+a static page from a stopped producer. The demo generator declares its static
 preset automatically. The CUDA transition filter needs the source-metadata
 patch in the bundled FFmpeg series to preserve both inputs' identities.
 
