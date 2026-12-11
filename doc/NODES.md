@@ -920,6 +920,28 @@ Format of text seek table: values as above separated by space, each record in on
 Pending seek-table entries are flushed and the canonical seek-table links are
 published when a finite input reaches EOF, including a final partial batch.
 
+### Broadcast MPEG-TS output in PyPlumber
+
+Connect encoded streams through `Mux`, then use `BroadcastMpegtsOutput` from
+`pyplumber.node` on the muxed edge. It configures the native `output` node with
+a 20 ms PCR period and a constant transport rate of `max(14000000, video_bps * 7 // 4)`.
+For SRT, keep the sender context open while the graph runs. The local UDP writer
+paces seven TS packets per datagram. The SRT process copies those bytes across
+caller or listener connections. A worker that remuxes after the graph must apply
+`pyplumber.mpegts_transport.mux_options` at that final mux.
+
+```python
+from pyplumber.node import BroadcastMpegtsOutput
+from pyplumber.srt_wire import srt_sender
+
+with srt_sender(destination) as wire:
+    avp.addNode(BroadcastMpegtsOutput({
+        "name": "program_output", "src": "program_muxed", "group": "output",
+        "url": wire, "video_bps": 8_000_000,
+    }))
+    run_show(avp)
+```
+
 ### `jack_sink`
 
 1 input: `av::AudioSamples` (sample format must be `fltp`, sample rate must be equal to JACK's)
@@ -1746,6 +1768,15 @@ Parameters, in addition:
     of wake-ups a second. Each input's queue must hold what arrives within one interval.
     `node.object.get <node> status` reports the setting and `input_passes`, how often
     the thread has looked.
+-   `never_ends` (bool, default `true` for a node with `mixer`, a scene slot or an AUX bus,
+    unless it has `peer_demand`; else `false`) - `false`: once the stream of every input drawn
+    has ended, the node sends the end of stream and draws nothing more, as a render of files
+    needs. `true`: it goes on, drawing the inputs' last pictures at every tick until their
+    frames return (a camera whose input group restarts ends its stream and is back seconds
+    later). `status` counts these occasions as `playout.outlived_ends`.
+-   `silent_input_ms` (float, default for a scene slot the longer of 250 and two `latency_ms`,
+    else `0`: off) - an input without a picture that gives no frame for this long is not waited
+    for by a tick or a scene load, until it gives a frame
 -   `gpu_handoff` (bool, default `true`) - hand each frame on once its draw is queued, without
     waiting for the GPU: the next tick waits for the draw before it (normally long finished) and
     the source frames a draw reads stay held until then. Consumers order on the frame's CUDA

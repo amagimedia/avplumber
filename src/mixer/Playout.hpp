@@ -48,6 +48,12 @@ private:
         // Its source left the show (releaseInput) and has shown nothing since: no tick waits for
         // it and it does not keep the playout from finishing, until a tick shows its picture.
         bool released = false;
+        // The source gives nothing and the playout has no picture of it: a warm reset found its
+        // held picture stale, or its node heard nothing from it for as long as it would wait
+        // (markSilent). No tick and no layout switch waits for it, as for a released one, until a
+        // tick shows its picture. Unlike a released one it still counts for finished(): its
+        // stream has not ended, so going silent can never end the playout.
+        bool silent = false;
         bool active = true;
         bool prewarm = false;
         int64_t offset_ticks = 0;   // configuration: survives resetInput
@@ -64,6 +70,7 @@ private:
     std::vector<size_t> consume_;
     bool started_ = false;
     uint64_t missed_deadlines_ = 0;
+    bool never_ends_ = false;   // see setNeverEnds()
     // The ticks before the first commit after a reset were held for warm-up or not
     // clocked at all (a node idles an inactive playout); they are not missed deadlines.
     bool reset_since_commit_ = false;
@@ -181,7 +188,8 @@ public:
                 const auto &input = inputs_[i];
                 // A source joining a running output (released) must not move the tick to its
                 // first frame: it shows nothing until that frame's tick comes on its own.
-                if (!input.active || input.held || input.ended || input.released) continue;
+                // Nor one that went silent: a tick must not wait for a source that may never come.
+                if (!input.active || input.held || input.ended || input.released || input.silent) continue;
                 if (input.queue.empty()) {
                     held_back_by_ = i;
                     return nullptr;
@@ -243,6 +251,7 @@ public:
                 input.held = std::move(next);
                 input.held_index = input.queue[consume_[i] - 1].index;
                 input.released = false;   // its picture is on air: an input like any other again
+                input.silent = false;
                 for (size_t count = consume_[i]; count; --count) input.queue.pop_front();
             } else if (input.held) {
                 ++input.stats.repeats;
@@ -262,8 +271,25 @@ public:
         if (!index_) return false;
         const auto scheduled = std::max(*index_, rate_.atOrBefore(now_ns - latency_ns_));
         const auto &state = inputs_.at(input);
+        // A released or silent source without a picture is not waited for by a tick (prepare()),
+        // so a layout switch does not wait for it either: its layer shows nothing until it is back.
+        if ((state.released || state.silent) && state.queue.empty() && !state.held) return true;
         return (state.held_index && *state.held_index <= scheduled) ||
                (!state.queue.empty() && state.queue.front().index <= scheduled);
+    }
+    /// The input has a picture a tick could show: one held, or one queued.
+    bool hasPicture(size_t input) const {
+        const auto &state = inputs_.at(input);
+        return state.held || !state.queue.empty();
+    }
+    bool released(size_t input) const { return inputs_.at(input).released; }
+    bool silent(size_t input) const { return inputs_.at(input).silent; }
+    /// The source has given nothing for as long as its node waits for one: no tick and no layout
+    /// switch waits for it from here on (see Input::silent). Only an input without a picture can
+    /// be silent; one with a picture is never waited for anyway, it repeats.
+    void markSilent(size_t input) {
+        auto &state = inputs_.at(input);
+        if (!state.held && state.queue.empty()) state.silent = true;
     }
 
     const Stats &stats(size_t input) const { return inputs_.at(input).stats; }
@@ -281,7 +307,8 @@ public:
             // instead of repeating until it reaches the window. Frames arrive in
             // order: anything stamped after the held tick is newer.
             auto from = *valid_from_ns;
-            if (state.held_index && rate_.time(*state.held_index + int64_t(kQueueCapacity)) < from) {
+            const bool stopped = state.held_index && rate_.time(*state.held_index + int64_t(kQueueCapacity)) < from;
+            if (stopped) {
                 if (state.held) release(*state.held, nullptr);
                 state.held.reset();
                 state.held_index.reset();
@@ -292,6 +319,10 @@ public:
                 state.queue.pop_front();
                 ++state.stats.discarded;
             }
+            // The source that stopped is not waited for: without this the new scene would hold its
+            // first tick until that source's next frame, which a dead one never gives and a
+            // restarting one gives once per restart (and that one frame is the next stale picture).
+            if (stopped && state.queue.empty()) state.silent = true;
             state.valid_from_ns = from;
             waiting_deadline_.reset();
             return;
@@ -305,6 +336,7 @@ public:
         state.cadence.reset();
         state.valid_from_ns = valid_from_ns;
         state.ended = false;
+        state.silent = false;   // read anew: its node says when it has been silent for too long again
         waiting_deadline_.reset();
     }
     void setActive(size_t input, bool active) {
@@ -320,8 +352,13 @@ public:
         if (!prewarm && !state.active) resetInput(input);
     }
     /// The source's stream ended: no tick waits for its next frame, and once every active input
-    /// has ended the playout is finished().
+    /// has ended the playout is finished(), unless it never ends.
     void endInput(size_t input) { inputs_.at(input).ended = true; }
+    /// The output of a show: it goes on when its inputs end. A camera whose input restarts ends
+    /// its stream and is back seconds later; an output that took that for its own end would have
+    /// stopped for good by then. Every tick is still drawn, from the pictures held, an ended
+    /// input is not waited for, and its next frame shows at its own tick (push()).
+    void setNeverEnds(bool never_ends) { never_ends_ = never_ends; }
     /// The source left the show, for now or for good: its frames go (as resetInput), no tick
     /// waits for it, and it never finishes the playout, since a show goes on without it. When
     /// it comes back, its frames show from their own ticks on; see prepare().
@@ -329,7 +366,10 @@ public:
         resetInput(input);
         inputs_.at(input).released = true;
     }
-    bool finished() const {
+    bool finished() const { return !never_ends_ && everyInputEnded(); }
+    /// The stream of every input drawn has ended and its frames are used up (an input released
+    /// from the show does not count): from here on every tick repeats the pictures held.
+    bool everyInputEnded() const {
         bool any_active = false;
         for (const auto &input : inputs_) {
             if (!input.active || (input.released && input.queue.empty())) continue;

@@ -60,7 +60,12 @@ struct DeviceConvert {
 /// FFmpeg's own pool grows to the most frames ever out at once and keeps them for its life, so one
 /// stall of the consumers sets the device memory of the source for good. A frame may carry extra
 /// bytes behind its planes (an alpha layer's A and Ac planes, yuva_frame.hpp). Frames still out
-/// keep the pool's memory alive after this object has gone.
+/// keep the pool's memory alive after this object has gone; the last one back frees it.
+///
+/// libavutil frees only a pool it made itself (hwframe_ctx_free uninits pool_internal): one a caller
+/// puts in AVHWFramesContext::pool is the caller's to uninit, here from the context's free callback.
+/// Without that every pool kept each frame it ever made, and a source whose group restarts (a
+/// silent NDI sender, every 2 s) left a frame of device memory behind per restart.
 class CudaFramePool {
     // The pool's state lives as long as FFmpeg's pool, which outlives this object with its frames.
     struct State {
@@ -74,6 +79,9 @@ class CudaFramePool {
     bool extra_checked_ = false;
 
     static void forget(void *opaque) { delete static_cast<State *>(opaque); }
+    // hwframe_ctx_free calls it once the last frame holding the context is gone: the buffers back in
+    // the pool are freed now, and the pool with its State once any buffer still out comes back.
+    static void uninitPool(AVHWFramesContext *frames) { av_buffer_pool_uninit(&frames->pool); }
     static AVBufferRef *allocate(void *opaque, size_t size) {
         auto *pool = static_cast<State *>(opaque);
         if (pool->limit > 0 && pool->allocated.load() >= pool->limit) return nullptr;
@@ -134,6 +142,7 @@ public:
             delete state_;
             state_ = nullptr;
         }
+        frames->free = &CudaFramePool::uninitPool;   // also on the failed init below
         std::string error;
         if (frame_bytes <= 0 || !frames->pool)
             error = "cannot lay out a frames pool";

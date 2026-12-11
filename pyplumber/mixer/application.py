@@ -36,6 +36,8 @@ from .source_control import (SETTABLE_KINDS, SourceController, SourceUrls, chain
 from .input_slots import InputSlots, register_input_commands, release_input_commands
 from .janus import (DEFAULT_KEYFRAME_MIN_INTERVAL_MS, JANUS_KEYFRAME_NODE, JanusVideoConfig,
                     RtcpFeedbackGroup, add_nodes, build_janus_output, dpb_options, release_commands)
+from ..mpegts_transport import mux_rate, paced_udp_url
+from ..srt_wire import srt_sender
 from ..transform import transform_output, transform_params
 
 
@@ -278,6 +280,8 @@ class MixerApplication:
     absent_inputs: tuple[str, ...] = field(default=(), init=False)   # edges of sources that gave no frame
     failed_inputs: tuple[str, ...] = field(default=(), init=False)   # those of them whose group did not start
     startup: dict | None = field(default=None, init=False)   # how going on air went; `mixer.startup` answers with it
+    srt_destinations: tuple[tuple[str, str, int], ...] = field(default=(), repr=False)
+    _srt_senders: ExitStack = field(default_factory=ExitStack, init=False, repr=False)
     _startup_error: str | None = field(default=None, init=False, repr=False)
     # Audio edges held empty while preheating, see _drain_preheat_audio: set once the
     # inputs start, emptied again as soon as the router consumes them.
@@ -449,7 +453,14 @@ class MixerApplication:
             original(name, kind, message)
         self.avp.on_exception = failed
         try:
+            for name, destination, rate in self.srt_destinations:
+                wire = self._srt_senders.enter_context(srt_sender(destination))
+                url = paced_udp_url(wire, rate)
+                self.avp.executeCommandsFromString(f"node.param.set {name} url {json.dumps(url)}")
             self._start()
+        except BaseException:
+            self._srt_senders.close()
+            raise
         finally:
             self.avp.on_exception = original
 
@@ -795,7 +806,10 @@ class MixerApplication:
             # shutdown() joining groups that stop concurrently (its group order was never defined).
             for group in (*self.input_groups, *(bus.group for bus in self.aux_buses or ())):
                 self.avp.group(group).stopNodes()
-        self.avp.shutdown()
+        try:
+            self.avp.shutdown()
+        finally:
+            self._srt_senders.close()
         log.info("Graph stopped in %.1f s", time.monotonic() - started)
 
 
@@ -805,6 +819,7 @@ def load_avp_api():
     from pyplumber.node import (
         AssumeVideoFormat,
         Bsf,
+        BroadcastMpegtsOutput,
         CudaToV210,
         CudaTransform,
         AudioMixer,
@@ -848,6 +863,7 @@ def load_avp_api():
         MixerGraphBuilder=MixerGraphBuilder,
         AssumeVideoFormat=AssumeVideoFormat,
         Bsf=Bsf,
+        BroadcastMpegtsOutput=BroadcastMpegtsOutput,
         CudaToV210=CudaToV210,
         CudaTransform=CudaTransform,
         AudioMixer=AudioMixer,
@@ -905,7 +921,7 @@ def infer_output_format(output: str, explicit_format: str | None = None) -> str:
     lowered = output.lower()
     if lowered.startswith("rtmp://") or lowered.endswith(".flv"):
         return "flv"
-    if lowered.startswith("srt://") or lowered.endswith(".ts"):
+    if lowered.startswith(("srt://", "udp://")) or lowered.endswith(".ts"):
         return "mpegts"
     if lowered.endswith(".mp4"):
         return "mp4"
@@ -1036,6 +1052,7 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
     name = lambda suffix: f"{prefix or r.id}_{suffix}"  # noqa: E731
     mxl = r.target == "mxl"
     output_format = "mxl" if mxl else infer_output_format(r.target, output_format)
+    live_ts = output_format == "mpegts" and r.target.lower().startswith(("srt://", "udp://"))
     bitrate = f"{r.bitrate_kbps}k"
     profile = r.profile or (("main10" if enc_format in TEN_BIT_FORMATS else "main") if "hevc" in codec else "high")
     gop = max(1, round(r.fps)) * 2
@@ -1044,6 +1061,8 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
     # enc_video show_keyframes; forced-idr makes NVENC's forced picture an IDR). MPEG-TS wraps the
     # large show timestamps the same way on both hosts; an MP4 or FLV would start months in.
     show = os.environ.get("AVP_CLOCK_ORIGIN") == "tai" and output_format == "mpegts"
+    output_kind = "BroadcastMpegtsOutput" if live_ts else "Output"
+    output_params = {"video_bps": r.bitrate_kbps * 1000} if live_ts else {}
     add_nodes(avp, api, [
         # The MXL muxer writes each packet to the next grain, so force_fps's constant rate is the flow's.
         ("ForceFPS", {"name": name("fps"), "src": edge, "dst": name("fps"), "fps": mixer_config.rate_text(r.fps)}),
@@ -1064,7 +1083,8 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
                  "src": [name("encoded"), audio_edge] if audio_edge and not mxl else [name("encoded")],
                  "dst": name("muxed"), "ts_sort_wait": 0,
                  **({"show_time": True} if show else {})}),
-        ("Output", {"name": name("output"), "src": name("muxed"), "url": r.url if mxl else r.target,
+        (output_kind, {**output_params,
+                    "name": name("output"), "src": name("muxed"), "url": r.url if mxl else r.target,
                     "format": output_format, **({"options": {"video_flow_id": r.flow}} if mxl else {}),
                     "auto_restart": failure_mode}),
     ], group=group)
@@ -1212,9 +1232,12 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
     return RtcpFeedbackGroup(listeners) if len(listeners) > 1 else next(iter(listeners), None)
 
 
-def _application(avp, mixer, options: MixerOptions, input_edges, listener, **extra) -> MixerApplication:
+def _application(avp, mixer, options: MixerOptions, input_edges, listener, *, renditions, **extra) -> MixerApplication:
+    srt_destinations = tuple((f"{r.id}_output", r.target, mux_rate(r.bitrate_kbps * 1000))
+                             for r in renditions if r.target.lower().startswith("srt://")
+                             and infer_output_format(r.target, options.output_format) == "mpegts")
     return MixerApplication(
-        avp=avp, mixer=mixer, input_edges=tuple(input_edges),
+        avp=avp, mixer=mixer, input_edges=tuple(input_edges), srt_destinations=srt_destinations,
         input_groups=tuple(_input_group(index) for index in range(len(input_edges))),
         rtcp_feedback_listener=listener, preheat_timeout_sec=options.preheat_timeout_sec,
         wipe_file=options.wipe_file, dmabuf_rest=options.dmabuf_rest, wipe_cache_mb=options.wipe_cache_mb,
@@ -1735,7 +1758,8 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             avp, api, program_audio_edge,
             JanusAudioConfig(host=options.janus_host),
             group=OUTPUT_GROUP, prefix="janus_audio")
-    return _application(avp, mixer, options, input_edges, listener, compositor_inputs=tuple(compositor_inputs),
+    return _application(avp, mixer, options, input_edges, listener, renditions=() if options.cuda_ipc_output else renditions,
+                        compositor_inputs=tuple(compositor_inputs),
                         routed_inputs=False, held_outputs=tuple(held), browser_importers=importers,
                         wipe_files=tuple(w.path for w in cfg.wipes), browser_windows=tuple(s.id for s in browsers.values()),
                         browser_input_edges=tuple(input_edges[i] for i in browsers),
