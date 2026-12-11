@@ -70,6 +70,7 @@ private:
     std::vector<size_t> consume_;
     bool started_ = false;
     uint64_t missed_deadlines_ = 0;
+    bool never_ends_ = false;   // see setNeverEnds()
     // The ticks before the first commit after a reset were held for warm-up or not
     // clocked at all (a node idles an inactive playout); they are not missed deadlines.
     bool reset_since_commit_ = false;
@@ -351,8 +352,13 @@ public:
         if (!prewarm && !state.active) resetInput(input);
     }
     /// The source's stream ended: no tick waits for its next frame, and once every active input
-    /// has ended the playout is finished().
+    /// has ended the playout is finished(), unless it never ends.
     void endInput(size_t input) { inputs_.at(input).ended = true; }
+    /// The output of a show: it goes on when its inputs end. A camera whose input restarts ends
+    /// its stream and is back seconds later; an output that took that for its own end would have
+    /// stopped for good by then. Every tick is still drawn, from the pictures held, an ended
+    /// input is not waited for, and its next frame shows at its own tick (push()).
+    void setNeverEnds(bool never_ends) { never_ends_ = never_ends; }
     /// The source left the show, for now or for good: its frames go (as resetInput), no tick
     /// waits for it, and it never finishes the playout, since a show goes on without it. When
     /// it comes back, its frames show from their own ticks on; see prepare().
@@ -360,7 +366,10 @@ public:
         resetInput(input);
         inputs_.at(input).released = true;
     }
-    bool finished() const {
+    bool finished() const { return !never_ends_ && everyInputEnded(); }
+    /// The stream of every input drawn has ended and its frames are used up (an input released
+    /// from the show does not count): from here on every tick repeats the pictures held.
+    bool everyInputEnded() const {
         bool any_active = false;
         for (const auto &input : inputs_) {
             if (!input.active || (input.released && input.queue.empty())) continue;

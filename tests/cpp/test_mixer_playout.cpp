@@ -275,6 +275,191 @@ void a_silent_input_never_finishes_the_playout() {
     CHECK(mix.finished());
 }
 
+// The playout of a mixer's scene slot (mixer_compositor `never_ends`): the output of a show.
+static avp::mixer::Playout<int> showOutput(size_t inputs) {
+    auto mix = liveShow(inputs);
+    mix.setNeverEnds(true);
+    return mix;
+}
+// Ticks [from, to) with nothing new from any input: each is drawn at its own deadline and shows
+// `picture` on input 0 (nullptr: nothing).
+static void ticksOnHeldPictures(avp::mixer::Playout<int> &mix, int64_t from, int64_t to, const int *picture) {
+    for (int64_t t = from; t < to; ++t) {
+        auto tick = mix.prepare(due(t), true);
+        CHECK(tick && tick->index == t);
+        CHECK(picture ? tick->frames[0] && *tick->frames[0] == *picture : tick->frames[0] == nullptr);
+        mix.commit();
+        CHECK(!mix.finished());
+    }
+}
+
+void a_show_goes_on_with_the_last_picture_when_its_only_camera_ends_and_shows_it_again() {
+    // Program on a scene of one camera, whose input group restarts (the Jio show, 2026-12-09):
+    // its stream ends, it is away for one second, then five, and its frames return. A playout
+    // that finished there made its compositor send the end of stream: the nodes after it stopped
+    // and Program stood still for good. The show's ticks go on at their deadlines instead.
+    auto mix = showOutput(1);
+    int64_t t = 0;
+    int id = 100;
+    for (const int64_t away : {60, 300, 60}) {             // ticks at 60 fps: restarted three times
+        for (int n = 0; n < 5; ++n, ++t, ++id) {
+            mix.push(0, id, kGrid60.time(t));
+            auto tick = mix.prepare(due(t), true);
+            CHECK(tick && tick->index == t && *tick->frames[0] == id);   // the camera's picture is back
+            mix.commit();
+            CHECK(!mix.everyInputEnded());
+        }
+        // The end arrives behind two frames still queued: they show at their own ticks first.
+        mix.push(0, id, kGrid60.time(t));
+        mix.push(0, id + 1, kGrid60.time(t + 1));
+        mix.endInput(0);
+        CHECK(!mix.everyInputEnded());
+        for (int n = 0; n < 2; ++n, ++t, ++id) {
+            auto tick = mix.prepare(due(t), true);
+            CHECK(tick && tick->index == t && *tick->frames[0] == id);
+            mix.commit();
+        }
+        CHECK(mix.everyInputEnded());                        // where a file render's output ends
+        CHECK(!mix.finished());                              // a show's does not
+        const int last = id - 1;
+        ticksOnHeldPictures(mix, t, t + away, &last);
+        t += away;
+    }
+    CHECK(mix.missedDeadlines() == 0);
+    CHECK(mix.stats(0).repeats == 60 + 300 + 60 && mix.stats(0).discarded == 0);
+}
+
+void a_render_still_ends_with_its_inputs() {
+    // What must not change: without never_ends the playout finishes once every input has ended
+    // and its frames are used up, so a render of files ends and its encoder flushes.
+    auto mix = liveShow(2);
+    mix.push(0, 100, kGrid60.time(0));
+    mix.push(1, 200, kGrid60.time(0));
+    mix.push(1, 201, kGrid60.time(1));
+    mix.endInput(0);
+    mix.endInput(1);
+    CHECK(mix.prepare(due(0), true));
+    mix.commit();
+    CHECK(!mix.finished());                    // a frame is still queued
+    CHECK(mix.prepare(due(1), true));
+    mix.commit();
+    CHECK(mix.finished() && mix.everyInputEnded());
+    mix.setNeverEnds(true);                    // the same state in a show
+    CHECK(!mix.finished() && mix.everyInputEnded());
+}
+
+void a_show_goes_on_when_its_camera_ends_beside_a_released_or_a_silent_source() {
+    // The scenes of the Jio show: a camera and an NDI graphic that is absent (released at the
+    // start of the show) or dead (given up on as silent). The camera's end must not end Program.
+    for (const bool released : {true, false}) {
+        auto mix = showOutput(2);
+        mix.push(0, 100, kGrid60.time(0));
+        if (released) mix.releaseInput(1);
+        else mix.markSilent(1);
+        CHECK(mix.prepare(due(0), true));
+        mix.commit();
+        mix.endInput(0);
+        CHECK(mix.everyInputEnded() == released);   // a released input does not count, a silent one has not ended
+        CHECK(!mix.finished());
+        const int last = 100;
+        ticksOnHeldPictures(mix, 1, 301, &last);
+        // The graphic comes back first, then the camera: each shows from its own tick on.
+        mix.push(1, 200, kGrid60.time(301));
+        auto tick = mix.prepare(due(301), true);
+        CHECK(tick && tick->index == 301 && *tick->frames[0] == 100 && *tick->frames[1] == 200);
+        mix.commit();
+        mix.push(0, 101, kGrid60.time(302));
+        tick = mix.prepare(due(302), true);
+        CHECK(tick && tick->index == 302 && *tick->frames[0] == 101 && *tick->frames[1] == 200);
+        mix.commit();
+        CHECK(!mix.everyInputEnded() && mix.missedDeadlines() == 0);
+    }
+}
+
+void a_camera_coming_back_ahead_of_the_clock_moves_no_tick() {
+    // Its first frame after the restart is stamped two ticks ahead: the ticks before it are drawn
+    // on time from the old picture, not held for the new one.
+    auto mix = showOutput(1);
+    mix.push(0, 100, kGrid60.time(0));
+    CHECK(mix.prepare(due(0), true));
+    mix.commit();
+    mix.endInput(0);
+    const int last = 100;
+    ticksOnHeldPictures(mix, 1, 61, &last);
+    mix.push(0, 101, kGrid60.time(63));
+    ticksOnHeldPictures(mix, 61, 63, &last);
+    auto tick = mix.prepare(due(63), true);
+    CHECK(tick && tick->index == 63 && *tick->frames[0] == 101);
+    mix.commit();
+    CHECK(mix.missedDeadlines() == 0);
+}
+
+void a_cut_to_the_scene_of_a_camera_that_is_away_goes_on_and_shows_it_when_it_is_back() {
+    // The camera of the scene in the idle, prewarmed slot restarts and is away for five seconds;
+    // the cut comes in between. The warm load drops its stale picture, so the scene draws nothing
+    // from it; the slot must tick all the same (it finished at once before), and show the camera
+    // from its first frame on. Input 1 is a second source of the scene that keeps running.
+    for (const bool alone : {true, false}) {
+        auto mix = showOutput(2);
+        for (size_t input : {0, 1}) mix.setPrewarm(input, true);
+        for (size_t input : {0, 1}) mix.setActive(input, false);
+        int64_t t = 0;
+        for (; t < 10; ++t) {
+            mix.push(0, int(100 + t), kGrid60.time(t));
+            mix.push(1, int(1000 + t), kGrid60.time(t));
+            CHECK(mix.prepare(due(t), true));
+            mix.commit();
+        }
+        mix.endInput(0);
+        if (alone) mix.endInput(1);            // one group feeds both, as the two items of clean-ml-debug
+        for (; t < 100; ++t) {                 // away, the slot idle
+            if (!alone) mix.push(1, int(1000 + t), kGrid60.time(t));
+            CHECK(mix.prepare(due(t), true));
+            mix.commit();
+            CHECK(!mix.everyInputEnded());     // nothing is drawn there: not an end
+        }
+        warmLoad(mix, t);                      // the cut
+        CHECK(!mix.finished());
+        for (; t < 300; ++t) {
+            if (!alone) mix.push(1, int(1000 + t), kGrid60.time(t));
+            auto tick = mix.prepare(due(t), true);
+            CHECK(tick && tick->index == t && tick->frames[0] == nullptr);   // on time, without the camera
+            CHECK(alone ? tick->frames[1] == nullptr : *tick->frames[1] == 1000 + t);
+            mix.commit();
+            CHECK(!mix.finished());
+        }
+        mix.push(0, 900, kGrid60.time(t));     // back
+        mix.push(1, int(1000 + t), kGrid60.time(t));
+        auto tick = mix.prepare(due(t), true);
+        CHECK(tick && tick->index == t && *tick->frames[0] == 900 && *tick->frames[1] == 1000 + t);
+        mix.commit();
+        CHECK(mix.missedDeadlines() == 0);
+    }
+}
+
+void a_cold_load_of_the_scene_of_a_camera_that_is_away_waits_only_until_it_is_given_up_on() {
+    // Without prewarm the load reads the camera anew: its end is forgotten, the first tick waits
+    // for it as for any input of a cold load, until its node gives up on it (markSilent). From
+    // there the scene ticks without it, also when its next restart ends its stream again.
+    auto mix = showOutput(1);
+    mix.push(0, 100, kGrid60.time(0));
+    CHECK(mix.prepare(due(0), true));
+    mix.commit();
+    mix.endInput(0);
+    mix.resetInput(0, kGrid60.time(10));       // the cold load, the camera away
+    CHECK(!mix.prepare(due(10), true));
+    mix.markSilent(0);
+    ticksOnHeldPictures(mix, 10, 20, nullptr);
+    mix.endInput(0);                           // a restart that found no feed ends the stream again
+    CHECK(mix.everyInputEnded() && !mix.finished());
+    ticksOnHeldPictures(mix, 20, 30, nullptr);
+    mix.push(0, 101, kGrid60.time(30));
+    auto tick = mix.prepare(due(30), true);
+    CHECK(tick && tick->index == 30 && *tick->frames[0] == 101);
+    mix.commit();
+    CHECK(!mix.silent(0) && !mix.everyInputEnded());
+}
+
 void only_an_input_without_a_picture_turns_silent_and_a_reset_reads_it_anew() {
     auto mix = liveShow(2);
     mix.push(0, 100, kGrid60.time(0));
@@ -1282,6 +1467,12 @@ int main(int argc, char **argv) {
         {"a_silent_input_holds_neither_a_tick_nor_a_layout_switch_until_its_picture_shows", a_silent_input_holds_neither_a_tick_nor_a_layout_switch_until_its_picture_shows},
         {"a_silent_input_never_finishes_the_playout", a_silent_input_never_finishes_the_playout},
         {"only_an_input_without_a_picture_turns_silent_and_a_reset_reads_it_anew", only_an_input_without_a_picture_turns_silent_and_a_reset_reads_it_anew},
+        {"a_show_goes_on_with_the_last_picture_when_its_only_camera_ends_and_shows_it_again", a_show_goes_on_with_the_last_picture_when_its_only_camera_ends_and_shows_it_again},
+        {"a_render_still_ends_with_its_inputs", a_render_still_ends_with_its_inputs},
+        {"a_show_goes_on_when_its_camera_ends_beside_a_released_or_a_silent_source", a_show_goes_on_when_its_camera_ends_beside_a_released_or_a_silent_source},
+        {"a_camera_coming_back_ahead_of_the_clock_moves_no_tick", a_camera_coming_back_ahead_of_the_clock_moves_no_tick},
+        {"a_cut_to_the_scene_of_a_camera_that_is_away_goes_on_and_shows_it_when_it_is_back", a_cut_to_the_scene_of_a_camera_that_is_away_goes_on_and_shows_it_when_it_is_back},
+        {"a_cold_load_of_the_scene_of_a_camera_that_is_away_waits_only_until_it_is_given_up_on", a_cold_load_of_the_scene_of_a_camera_that_is_away_waits_only_until_it_is_given_up_on},
         {"a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up", a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up},
         {"latency_and_backpressure", latency_and_backpressure},
         {"burst_keeps_every_frame", burst_keeps_every_frame},
