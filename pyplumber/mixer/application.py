@@ -1465,7 +1465,8 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     avp.addNode(api.MixerDelivery({
         "name": "mixer_delivery", "src": "program_clocked", "dst": monitored,
         "fps": mixer_config.rate_text(cfg.fps), "group": OUTPUT_GROUP,
-        "on_change_sources": [s.id for s in cfg.sources if s.capture_cadence == "on_change"],
+        "on_change_sources": [s.id for s in cfg.sources
+                              if s.capture_cadence == "on_change" or (s.alpha and s.alpha_params.still)],
     }))
     feeds = {name: monitored if edge == feeds["dirty"] else edge for name, edge in feeds.items()}
     pgm_taps = [b.pgm_edge for b in aux or () if b.pgm_edge]

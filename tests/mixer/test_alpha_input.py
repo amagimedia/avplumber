@@ -193,6 +193,7 @@ def test_no_alpha_chain_has_a_cpu_conversion_or_an_upload_filter(source, native_
     assert not [n for n in upstream if any(word in str(n.get("graph", "")) for word in FORBIDDEN)]
     upload, decode = nodes[f"alpha_upload_{index}"], nodes[f"decode_{index}"]
     spec = cfg.source(sid).alpha_params
+    assert nodes["mixer_delivery"]["on_change_sources"] == ([sid] if spec.still else [])
     assert upload in upstream and decode in upstream
     assert (upload["storage"], upload["alpha_mode"], upload["source"], upload["hwaccel"]) == ("bgra", spec.mode, sid, "mixer_gpu")
     # After pacing, so a seek still walks up to the decoder; the frames it makes are SDR graphics.
