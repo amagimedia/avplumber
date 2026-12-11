@@ -10,6 +10,7 @@ all restarted with the group). Its sender does one of:
   dies        the same for the first three connections, then nothing at all: the input is never
               created again. Cuts failed after 2 s ("transition stopped producing usable frames").
   never       nothing from the start: the input is never created.
+  healthy     a stream like the cameras': the control. No input may be given up on.
 
 Two cameras (raw BGRA senders at the canvas rate) each have a scene; the source is a layer of both,
 drawn (--layer visible) or faded off (--layer off, as the show had it). The test cuts between the
@@ -17,16 +18,21 @@ scenes, spread over the source's 2 s cycle, and prints how long each cut took fr
 Program showing the scene, or that it failed. Unless --report-only, every cut must flip within
 MAX_WARM_MS with --prewarm and within the scene slot's silent-input wait plus that without, and
 neither slot may miss a deadline or stop drawing, also not when the camera on air restarts beside
-the silent source (--camera-restarts).
+the silent source (--camera-restarts). A fast cut to a picture with its camera missing would pass
+all of that, so every drawn tick of the new scene is read back (the slot's sync_trace): it must
+show the scene's camera, and with a healthy source the source as well.
 
 Run on an NVIDIA host in an isolated instance:
     python3 tests/cuda/smoke_silent_source_cut.py --port 7911 --mode restarting --prewarm
 """
 import argparse
 import json
+import os
 import socket
 import threading
 import time
+
+os.environ["AVP_SYNC_TRACE"] = "1"   # the slots record which input frames each tick showed
 
 from _harness import wait_for
 from pyplumber import AVPlumber
@@ -108,7 +114,8 @@ def run(args):
     # A restarted camera is away for a second: longer than the playout holds its queued frames.
     cameras = [Sender(width, height, colour, away=1) for colour in ((40, 40, 200, 255), (200, 40, 40, 255))]
     graphic = Sender(width, height, (40, 160, 40, 128), frames=1,
-                     connections={"restarting": None, "dies": 3, "never": 0}[args.mode])
+                     connections={"restarting": None, "dies": 3, "never": 0}[args.mode]) \
+        if args.mode != "healthy" else Sender(width, height, (40, 160, 40, 128))
     avp = AVPlumber()
     errors = []
     avp.on_exception = lambda *error: errors.append(tuple(map(str, error)))
@@ -155,17 +162,24 @@ def run(args):
 
     result = {"mode": args.mode, "layer": args.layer, "prewarm": args.prewarm, "cuts": []}
     try:
-        for i in range(2):
-            avp.group(f"input_camera{i}").startNodes()
-        # A source that is not there does not start; the show goes on without it (MixerApplication).
-        def start_graphic():
-            try:
-                avp.group("input_graphic").startNodes()
-            except Exception as error:   # noqa: BLE001 - the group retries on its own
-                print(f"graphic group did not start: {error}", flush=True)
-        threading.Thread(target=start_graphic, daemon=True).start()
-        wait_for(lambda: all(avp.getEdge(f"camera{i}_bgra").enqueued_total for i in range(2)), "camera startup", 20)
+        def start_sources():
+            for i in range(2):
+                avp.group(f"input_camera{i}").startNodes()
+            # A source that is not there does not start; the show goes on without it (MixerApplication).
+            def start_graphic():
+                try:
+                    avp.group("input_graphic").startNodes()
+                except Exception as error:   # noqa: BLE001 - the group retries on its own
+                    print(f"graphic group did not start: {error}", flush=True)
+            threading.Thread(target=start_graphic, daemon=True).start()
+            wait_for(lambda: all(avp.getEdge(f"camera{i}_bgra").enqueued_total for i in range(2)), "camera startup", 20)
+        if not args.sources_after_mixer:
+            start_sources()
         mixer.start_groups()
+        if args.sources_after_mixer:
+            # As a show that starts its inputs last: the slots run a second with nothing to read.
+            time.sleep(1)
+            start_sources()
         if args.release_at_start:
             # What MixerApplication does for a source absent when the show starts.
             wait_for(lambda: all(avp.node(f"sil_comp_{slot}").isWorking for slot in "ab"), "compositors", 15)
@@ -212,7 +226,7 @@ def run(args):
                 time.sleep(0.7 + (n % 5) * 0.013)
             target = 1 - target
             since_frame = time.monotonic() - graphic.connected[-1] if graphic.connected else None
-            before = time.monotonic()
+            before, before_ns = time.monotonic(), time.monotonic_ns()
             command("mixer.cut " + json.dumps({"mixer": "sil", "scene": f"scene{target}"}))
             took = None
             while time.monotonic() < before + TAKE_GIVES_UP_S + 1:
@@ -220,10 +234,25 @@ def run(args):
                     took = round((time.monotonic() - before) * 1000, 1)
                     break
                 time.sleep(.002)
-            result["cuts"].append({"scene": f"scene{target}", "ms": took,
-                                   "ms_since_connection": None if since_frame is None else round(since_frame * 1000)})
+            cut = {"scene": f"scene{target}", "ms": took,
+                   "ms_since_connection": None if since_frame is None else round(since_frame * 1000)}
+            if took is not None:
+                # What the new scene's ticks showed: per input its frame's timestamp, or -1 for none.
+                slot = command("mixer.status sil")["pgm_slot"].lower()
+                time.sleep(.25)
+                # A slot that was drawing (the first cut finds the preheat's scene in it) draws its
+                # old layout until the new one's inputs are in: those ticks show the other camera.
+                ticks = [row[2] for row in command(f"node.object.get sil_comp_{slot} sync_trace")["ticks"]
+                         if row[1] >= before_ns and row[2][1 - target] < 0]
+                cut.update(ticks=len(ticks), without_camera=sum(shown[target] < 0 for shown in ticks),
+                           with_source=sum(shown[2] >= 0 for shown in ticks))
+                if cut["without_camera"]:
+                    print(f"  first ticks of scene{target} on slot {slot}: {ticks[:4]}", flush=True)
+            result["cuts"].append(cut)
             print(f"cut {n} to scene{target}: {'FAILED' if took is None else f'{took} ms'}"
-                  + ("" if since_frame is None else f" ({since_frame * 1000:.0f} ms after the sender's last connection)"),
+                  + ("" if since_frame is None else f" ({since_frame * 1000:.0f} ms after the sender's last connection)")
+                  + ("" if took is None else f"; {cut['ticks']} ticks drawn, {cut['without_camera']} without the camera, "
+                                             f"{cut['with_source']} with the source"),
                   flush=True)
             if took is None:
                 target = 1 - target   # Program stayed where it was
@@ -242,7 +271,11 @@ def run(args):
             print(f"{args.camera_restarts} restart(s) of camera{target} on air: Program at "
                   f"{result['program_fps_over_camera_restarts']} fps", flush=True)
         times = [cut["ms"] for cut in result["cuts"] if cut["ms"] is not None]
+        drawn = [cut for cut in result["cuts"] if cut["ms"] is not None]
         result.update(failed=len(result["cuts"]) - len(times), max_ms=max(times, default=None),
+                      ticks=sum(cut["ticks"] for cut in drawn),
+                      ticks_without_camera=sum(cut["without_camera"] for cut in drawn),
+                      ticks_with_source=sum(cut["with_source"] for cut in drawn),
                       median_ms=sorted(times)[len(times) // 2] if times else None,
                       connections=len(graphic.connected),
                       program_fps=program_fps,
@@ -255,6 +288,10 @@ def run(args):
         assert not result["failed"], f"{result['failed']} cut(s) failed"
         assert result["max_ms"] <= limit, f"a cut took {result['max_ms']} ms, over {limit} ms"
         assert abs(result["program_fps"] - FPS) < 1, f"Program ran at {result['program_fps']} fps"
+        assert all(cut["ticks"] for cut in drawn), "a cut's scene drew no tick that could be read back"
+        assert not result["ticks_without_camera"], f"{result['ticks_without_camera']} tick(s) drawn without the camera"
+        if args.mode == "healthy":
+            assert result["ticks_with_source"] == result["ticks"], "a healthy source was missing from a tick"
         assert not any(result["missed_deadlines"].values()), result["missed_deadlines"]
         assert abs(result.get("program_fps_over_camera_restarts", FPS) - FPS) < 1, "Program stopped with its camera"
         print("PASS", flush=True)
@@ -271,7 +308,9 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, required=True, help="unused control port for this isolated instance")
-    parser.add_argument("--mode", choices=("restarting", "dies", "never"), default="restarting")
+    parser.add_argument("--mode", choices=("restarting", "dies", "never", "healthy"), default="restarting")
+    parser.add_argument("--sources-after-mixer", action="store_true",
+                        help="start the source groups a second after the mixer's, as a show that starts inputs last")
     parser.add_argument("--layer", choices=("off", "visible"), default="off", help="the source's layer in both scenes")
     parser.add_argument("--prewarm", action="store_true", help="keep every scene's sources warm in both slots")
     parser.add_argument("--cuts", type=int, default=12)
@@ -283,5 +322,4 @@ if __name__ == "__main__":
                         help="after the cuts, restart the group of the camera on air this many times")
     parser.add_argument("--report-only", action="store_true", help="print the cut times without judging them")
     run(parser.parse_args())
-    import os
     os._exit(0)   # a group in its restart loop can hold shutdown
