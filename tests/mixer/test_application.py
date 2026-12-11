@@ -836,6 +836,21 @@ def test_program_delivery_and_explicit_static_cadence():
         config.parse(doc)
 
 
+def test_ndi_sources_count_held_pictures_as_static_holds():
+    """An NDI sender sends a picture when it has a new one (a graphics key that stands still sends
+    nothing), so its held picture is no repeat of Program: NDI is on_change unless the show says not."""
+    # In the place of the fixture's browser "page", which its scenes show.
+    ndi = {"id": "page", "kind": "ndi", "name": "HOST (avp-smoke)", "color": "sdr", "width": 1920, "height": 1080}
+    def parsed(source):
+        return config.parse({**CONFIG, "sources": [CONFIG["sources"][0], source]})
+    assert parsed(ndi).sources[1].capture_cadence == "on_change"
+    assert parsed({**ndi, "capture_cadence": "continuous"}).sources[1].capture_cadence == "continuous"
+    with pytest.raises(config.ConfigError, match="capture_cadence"):
+        parsed({"id": "page", "kind": "video", "path": "/media/page.mp4", "width": 1920, "height": 1080,
+                "capture_cadence": "on_change"})
+    assert parsed(CONFIG["sources"][1]).sources[1].capture_cadence == "continuous"
+
+
 def test_production_api_exposes_program_delivery_node(native_boundary):
     from pyplumber.mixer.application import load_avp_api
     assert load_avp_api().MixerDelivery.TYPE == "mixer_delivery"
