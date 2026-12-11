@@ -1,0 +1,267 @@
+"""CUDA smoke: a dead or restarting source in a scene must not delay or fail a cut to it.
+
+The source is the NDI graphic of the Jio cricket show (2026-12-11), rebuilt on TCP: raw BGRA
+through the chain its group had (input with a 2 s read timeout and auto_restart group, demux,
+dec_video, realtime, host_to_cuda, then the mixer's EOF-ignoring format declaration and fan-out,
+all restarted with the group). Its sender does one of:
+
+  restarting  one frame per connection, then silence: the read times out and the group restarts
+              every ~2 s, for ever. Cuts waited 0 to 2 s for the next connection's frame.
+  dies        the same for the first three connections, then nothing at all: the input is never
+              created again. Cuts failed after 2 s ("transition stopped producing usable frames").
+  never       nothing from the start: the input is never created.
+
+Two cameras (raw BGRA senders at the canvas rate) each have a scene; the source is a layer of both,
+drawn (--layer visible) or faded off (--layer off, as the show had it). The test cuts between the
+scenes, spread over the source's 2 s cycle, and prints how long each cut took from the command to
+Program showing the scene, or that it failed. Unless --report-only, every cut must flip within
+MAX_WARM_MS with --prewarm and within the scene slot's silent-input wait plus that without, and
+neither slot may miss a deadline or stop drawing.
+
+Run on an NVIDIA host in an isolated instance:
+    python3 tests/cuda/smoke_silent_source_cut.py --port 7911 --mode restarting --prewarm
+"""
+import argparse
+import json
+import socket
+import threading
+import time
+
+from _harness import wait_for
+from pyplumber import AVPlumber
+from pyplumber import node as api
+from pyplumber.mixer import MixerGraphBuilder
+
+FPS = 25
+MAX_WARM_MS = 200      # the playout latency (80 ms) and a few ticks
+SILENT_INPUT_MS = 250  # a scene slot's default wait for a silent input (mixer_compositor)
+TAKE_GIVES_UP_S = 2    # kTakeReadyTimeoutMs
+
+
+class Sender:
+    """A raw BGRA sender on a TCP port. `frames`: how many frames a connection gets, None for a
+    stream at FPS; `connections`: how many connections get any, None for all."""
+
+    def __init__(self, width, height, colour, frames=None, connections=None):
+        self.frame = bytes(colour) * (width * height)
+        self.frames, self.limit = frames, connections
+        self.connected = []   # monotonic time of each connection
+        self.socket = socket.socket()
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(4)
+        self.port = self.socket.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            connection, _ = self.socket.accept()
+            self.connected.append(time.monotonic())
+            threading.Thread(target=self._serve, args=(connection, len(self.connected)), daemon=True).start()
+
+    def _serve(self, connection, number):
+        try:
+            silent = self.limit is not None and number > self.limit
+            sent, started = 0, time.monotonic()
+            while not silent and (self.frames is None or sent < self.frames):
+                connection.sendall(self.frame)
+                sent += 1
+                time.sleep(max(0, started + sent / FPS - time.monotonic()))
+            connection.settimeout(120)
+            while connection.recv(65536):   # silence until the reader gives up
+                pass
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+
+def source_chain(avp, tag, sender, width, height, hwaccel):
+    """The NDI graphic's chain of the show, reading *sender*; returns its last edge."""
+    group, restart = f"input_{tag}", {"auto_restart": "group"}
+    for node, params in (
+        (api.Input, {"name": f"input_{tag}", "dst": f"{tag}_packets", "format": "rawvideo",
+                     "url": f"tcp://127.0.0.1:{sender.port}", "initial_timeout": 3, "timeout": 2,
+                     "options": {"video_size": f"{width}x{height}", "pixel_format": "bgra", "framerate": str(FPS)}}),
+        (api.Demux, {"name": f"demux_{tag}", "src": f"{tag}_packets", "routing": {"?v:0": f"{tag}_video"},
+                     "wait_for_keyframe": False}),
+        (api.DecVideo, {"name": f"decode_{tag}", "src": f"{tag}_video", "dst": f"{tag}_decoded", "hwaccel": hwaccel,
+                        "hwaccel_only_for_codecs": [], "options": {"threads": 1}, "pixel_format": "?cuda"}),
+        (api.Realtime, {"name": f"realtime_{tag}", "src": f"{tag}_decoded", "dst": f"{tag}_paced", "set_pts": True,
+                        "time_base": "1/120000", "negative_time_tolerance": 0.25, "discontinuity_threshold": 1.0}),
+    ):
+        avp.addNode(node({"group": group, **restart, **params}))
+    avp.addNode(api.NodeBase({
+        "type": "host_to_cuda", "name": f"alpha_upload_{tag}", "group": group, **restart,
+        "src": f"{tag}_paced", "dst": f"{tag}_bgra", "alpha_mode": "auto", "hwaccel": hwaccel,
+        "frame_color": {"color_primaries": "bt709", "color_range": "tv", "color_trc": "bt709", "colorspace": "bt709"},
+        "source": tag, "storage": "bgra"}))
+    return f"{tag}_bgra"
+
+
+def run(args):
+    width, height = args.size
+    cameras = [Sender(width, height, colour) for colour in ((40, 40, 200, 255), (200, 40, 40, 255))]
+    graphic = Sender(width, height, (40, 160, 40, 128), frames=1,
+                     connections={"restarting": None, "dies": 3, "never": 0}[args.mode])
+    avp = AVPlumber()
+    errors = []
+    avp.on_exception = lambda *error: errors.append(tuple(map(str, error)))
+    avp.enableControlServer(args.port)
+    avp.executeCommandsFromString('hwaccel.init {"name":"silent_gpu","type":"cuda"}')
+    avp.edges.planCapacity("*", 3)
+    mixer = MixerGraphBuilder(avp, name="sil", canvas=(width, height), fps=(FPS, 1), hwaccel="silent_gpu",
+                              defer_output=True, enable_wipe=False, latency_ms=80)
+    rgb = {"color": "sdr", "pixel_format": "bgra", "packed_rgb": True, "premultiplied_alpha": True}
+    for i, sender in enumerate(cameras):
+        mixer.add_source(f"camera{i}", source_chain(avp, f"camera{i}", sender, width, height, "silent_gpu"),
+                         f"input_camera{i}", **rgb)
+    # As the show registers an NDI source: its group's EOF never reaches the fan-out.
+    mixer.add_source("graphic", source_chain(avp, "graphic", graphic, width, height, "silent_gpu"),
+                     "input_graphic", reconnects=(width, height), **rgb)
+    full = {"dst_x": 0, "dst_y": 0, "dst_w": width, "dst_h": height}
+    for i in range(2):
+        mixer.add_scene(f"scene{i}", {
+            f"camera{i}": full,
+            "graphic": {**full, "dst_w": width // 2, "dst_h": height // 2, "z": 1,
+                        **({"off": True, "fade_key": f"scene{i}/graphic"} if args.layer == "off" else {})}})
+    mixer.set_initial_scene("scene0")
+    output = mixer.build()
+    avp.addNode(api.NullSink({"name": "program_sink", "group": "output", "src": output}))
+
+    control = channel = None
+
+    def command(line):
+        channel.write(line.encode() + b"\n")
+        status = channel.readline()
+        assert status.startswith((b"200 ", b"201 ")), status
+        if status.startswith(b"200 "):
+            return None
+        body = []
+        while True:
+            part = channel.readline()
+            if part in (b"\n", b"\r\n"):
+                return json.loads(b"".join(body))
+            assert part, "control closed"
+            body.append(part)
+
+    def playout(slot):
+        return command(f"node.object.get sil_comp_{slot} status")["playout"]
+
+    result = {"mode": args.mode, "layer": args.layer, "prewarm": args.prewarm, "cuts": []}
+    try:
+        for i in range(2):
+            avp.group(f"input_camera{i}").startNodes()
+        # A source that is not there does not start; the show goes on without it (MixerApplication).
+        def start_graphic():
+            try:
+                avp.group("input_graphic").startNodes()
+            except Exception as error:   # noqa: BLE001 - the group retries on its own
+                print(f"graphic group did not start: {error}", flush=True)
+        threading.Thread(target=start_graphic, daemon=True).start()
+        wait_for(lambda: all(avp.getEdge(f"camera{i}_bgra").enqueued_total for i in range(2)), "camera startup", 20)
+        mixer.start_groups()
+        if args.release_at_start:
+            # What MixerApplication does for a source absent when the show starts.
+            wait_for(lambda: all(avp.node(f"sil_comp_{slot}").isWorking for slot in "ab"), "compositors", 15)
+            avp.executeCommandsFromString("\n".join(
+                f"node.object.set sil_comp_{slot} release_input 2" for slot in "ab"))
+        try:
+            wait_for(lambda: all(avp.node(name).isWorking for name in (
+                "sil_comp_a", "sil_comp_b", "sil_otm_scene_a", "sil_otm_scene_b", "sil_out_sel_transition")),
+                "mixer startup", 15)
+            mixer.begin_transition_preheat()
+            wait_for(lambda: avp.getEdge("sil_trans_out").enqueued_total > 0, "preheat", 15)
+            mixer.finish_transition_preheat()
+            avp.group("output").startNodes()
+            mixer.start_output()
+            wait_for(lambda: avp.getEdge(output).enqueued_total > 2 * FPS, "program frames", 15)
+        except AssertionError as error:
+            result["start"] = f"failed: {error}"
+            print("SILENT_SOURCE_RESULT " + json.dumps(result), flush=True)
+            assert args.report_only, f"the show did not start with the source silent: {error}"
+            return
+        result["start"] = "ok"
+        avp.setReady()   # the control server answers from here on
+        control = socket.create_connection(("127.0.0.1", args.port), timeout=5)
+        channel = control.makefile("rwb", buffering=0)
+        assert channel.readline().startswith(b"100 ")
+        if args.prewarm:
+            command("mixer.prewarm " + json.dumps({"mixer": "sil", "scenes": mixer.scenes()}))
+        time.sleep(1)
+        if args.mode == "dies":
+            wait_for(lambda: len(graphic.connected) > 3, "the sender's last frame", 30)
+            time.sleep(1)   # its last picture is stale in the idle slot
+        for slot in "ab":
+            command(f"node.object.set sil_comp_{slot} reset_counters true")
+        program = avp.getEdge(output)
+        frames_before, started = program.enqueued_total, time.monotonic()
+        target = 0
+        for n in range(args.cuts):
+            if args.mode == "restarting":
+                # Spread over the cycle: just after the connection's one frame, and long after it.
+                seen = len(graphic.connected)
+                wait_for(lambda: len(graphic.connected) > seen, "the next connection", 10)
+                time.sleep(max(0, (0.1, 0.6, 1.1, 1.6)[n % 4] - (time.monotonic() - graphic.connected[-1])))
+            else:
+                time.sleep(0.7 + (n % 5) * 0.013)
+            target = 1 - target
+            since_frame = time.monotonic() - graphic.connected[-1] if graphic.connected else None
+            before = time.monotonic()
+            command("mixer.cut " + json.dumps({"mixer": "sil", "scene": f"scene{target}"}))
+            took = None
+            while time.monotonic() < before + TAKE_GIVES_UP_S + 1:
+                if command("mixer.status sil")["pgm_scene"] == f"scene{target}":
+                    took = round((time.monotonic() - before) * 1000, 1)
+                    break
+                time.sleep(.002)
+            result["cuts"].append({"scene": f"scene{target}", "ms": took,
+                                   "ms_since_connection": None if since_frame is None else round(since_frame * 1000)})
+            print(f"cut {n} to scene{target}: {'FAILED' if took is None else f'{took} ms'}"
+                  + ("" if since_frame is None else f" ({since_frame * 1000:.0f} ms after the sender's last connection)"),
+                  flush=True)
+            if took is None:
+                target = 1 - target   # Program stayed where it was
+        time.sleep(1)
+        elapsed = time.monotonic() - started
+        times = [cut["ms"] for cut in result["cuts"] if cut["ms"] is not None]
+        result.update(failed=len(result["cuts"]) - len(times), max_ms=max(times, default=None),
+                      median_ms=sorted(times)[len(times) // 2] if times else None,
+                      connections=len(graphic.connected),
+                      program_fps=round((program.enqueued_total - frames_before) / elapsed, 2),
+                      missed_deadlines={slot: playout(slot)["missed_deadlines"] for slot in "ab"},
+                      errors=[" ".join(error)[:200] for error in errors])
+        print("SILENT_SOURCE_RESULT " + json.dumps(result), flush=True)
+        if args.report_only:
+            return
+        limit = MAX_WARM_MS + (0 if args.prewarm else SILENT_INPUT_MS)
+        assert not result["failed"], f"{result['failed']} cut(s) failed"
+        assert result["max_ms"] <= limit, f"a cut took {result['max_ms']} ms, over {limit} ms"
+        assert abs(result["program_fps"] - FPS) < 1, f"Program ran at {result['program_fps']} fps"
+        assert not any(result["missed_deadlines"].values()), result["missed_deadlines"]
+        print("PASS", flush=True)
+    finally:
+        if channel:
+            channel.close()
+        if control:
+            control.close()
+        worker = threading.Thread(target=avp.shutdown, daemon=True)
+        worker.start()
+        worker.join(10)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--port", type=int, required=True, help="unused control port for this isolated instance")
+    parser.add_argument("--mode", choices=("restarting", "dies", "never"), default="restarting")
+    parser.add_argument("--layer", choices=("off", "visible"), default="off", help="the source's layer in both scenes")
+    parser.add_argument("--prewarm", action="store_true", help="keep every scene's sources warm in both slots")
+    parser.add_argument("--cuts", type=int, default=12)
+    parser.add_argument("--size", type=lambda s: tuple(map(int, s.split("x"))), default=(320, 180))
+    parser.add_argument("--release-at-start", action="store_true",
+                        help="release the source from both slots when the show starts, as MixerApplication does "
+                             "for an absent one")
+    parser.add_argument("--report-only", action="store_true", help="print the cut times without judging them")
+    run(parser.parse_args())
+    import os
+    os._exit(0)   # a group in its restart loop can hold shutdown
