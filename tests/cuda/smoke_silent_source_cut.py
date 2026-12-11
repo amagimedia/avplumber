@@ -16,7 +16,8 @@ drawn (--layer visible) or faded off (--layer off, as the show had it). The test
 scenes, spread over the source's 2 s cycle, and prints how long each cut took from the command to
 Program showing the scene, or that it failed. Unless --report-only, every cut must flip within
 MAX_WARM_MS with --prewarm and within the scene slot's silent-input wait plus that without, and
-neither slot may miss a deadline or stop drawing.
+neither slot may miss a deadline or stop drawing, also not when the camera on air restarts beside
+the silent source (--camera-restarts).
 
 Run on an NVIDIA host in an isolated instance:
     python3 tests/cuda/smoke_silent_source_cut.py --port 7911 --mode restarting --prewarm
@@ -40,11 +41,12 @@ TAKE_GIVES_UP_S = 2    # kTakeReadyTimeoutMs
 
 class Sender:
     """A raw BGRA sender on a TCP port. `frames`: how many frames a connection gets, None for a
-    stream at FPS; `connections`: how many connections get any, None for all."""
+    stream at FPS; `connections`: how many connections get any, None for all; `away`: seconds a
+    connection after the first waits for its first frame, as a feed that takes its time to come back."""
 
-    def __init__(self, width, height, colour, frames=None, connections=None):
+    def __init__(self, width, height, colour, frames=None, connections=None, away=0):
         self.frame = bytes(colour) * (width * height)
-        self.frames, self.limit = frames, connections
+        self.frames, self.limit, self.away = frames, connections, away
         self.connected = []   # monotonic time of each connection
         self.socket = socket.socket()
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -62,6 +64,8 @@ class Sender:
     def _serve(self, connection, number):
         try:
             silent = self.limit is not None and number > self.limit
+            if number > 1:
+                time.sleep(self.away)
             sent, started = 0, time.monotonic()
             while not silent and (self.frames is None or sent < self.frames):
                 connection.sendall(self.frame)
@@ -101,7 +105,8 @@ def source_chain(avp, tag, sender, width, height, hwaccel):
 
 def run(args):
     width, height = args.size
-    cameras = [Sender(width, height, colour) for colour in ((40, 40, 200, 255), (200, 40, 40, 255))]
+    # A restarted camera is away for a second: longer than the playout holds its queued frames.
+    cameras = [Sender(width, height, colour, away=1) for colour in ((40, 40, 200, 255), (200, 40, 40, 255))]
     graphic = Sender(width, height, (40, 160, 40, 128), frames=1,
                      connections={"restarting": None, "dies": 3, "never": 0}[args.mode])
     avp = AVPlumber()
@@ -223,12 +228,24 @@ def run(args):
             if took is None:
                 target = 1 - target   # Program stayed where it was
         time.sleep(1)
-        elapsed = time.monotonic() - started
+        program_fps = round((program.enqueued_total - frames_before) / (time.monotonic() - started), 2)
+        if args.camera_restarts:
+            # The camera on air restarts beside the silent source and stays away for a second: its
+            # EOF reaches the slot (no format declaration drops it) and its queued frames run out.
+            # A slot that took that for the end of its last input would send EOF and never draw again.
+            frames, since = program.enqueued_total, time.monotonic()
+            for _ in range(args.camera_restarts):
+                avp.group(f"input_camera{target}").restartNodes()
+                time.sleep(2)
+            result["program_fps_over_camera_restarts"] = round(
+                (program.enqueued_total - frames) / (time.monotonic() - since), 2)
+            print(f"{args.camera_restarts} restart(s) of camera{target} on air: Program at "
+                  f"{result['program_fps_over_camera_restarts']} fps", flush=True)
         times = [cut["ms"] for cut in result["cuts"] if cut["ms"] is not None]
         result.update(failed=len(result["cuts"]) - len(times), max_ms=max(times, default=None),
                       median_ms=sorted(times)[len(times) // 2] if times else None,
                       connections=len(graphic.connected),
-                      program_fps=round((program.enqueued_total - frames_before) / elapsed, 2),
+                      program_fps=program_fps,
                       missed_deadlines={slot: playout(slot)["missed_deadlines"] for slot in "ab"},
                       errors=[" ".join(error)[:200] for error in errors])
         print("SILENT_SOURCE_RESULT " + json.dumps(result), flush=True)
@@ -239,6 +256,7 @@ def run(args):
         assert result["max_ms"] <= limit, f"a cut took {result['max_ms']} ms, over {limit} ms"
         assert abs(result["program_fps"] - FPS) < 1, f"Program ran at {result['program_fps']} fps"
         assert not any(result["missed_deadlines"].values()), result["missed_deadlines"]
+        assert abs(result.get("program_fps_over_camera_restarts", FPS) - FPS) < 1, "Program stopped with its camera"
         print("PASS", flush=True)
     finally:
         if channel:
@@ -261,6 +279,8 @@ if __name__ == "__main__":
     parser.add_argument("--release-at-start", action="store_true",
                         help="release the source from both slots when the show starts, as MixerApplication does "
                              "for an absent one")
+    parser.add_argument("--camera-restarts", type=int, default=0,
+                        help="after the cuts, restart the group of the camera on air this many times")
     parser.add_argument("--report-only", action="store_true", help="print the cut times without judging them")
     run(parser.parse_args())
     import os
