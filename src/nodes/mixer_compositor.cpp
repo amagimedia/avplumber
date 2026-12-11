@@ -49,10 +49,17 @@ class MixerCompositor : public CudaRectCompositor,
     // A drawing scene slot warms its staged composition's inputs beside the drawn ones (render thread).
     avp::mixer::SourceMask staging_inputs_;
     int64_t staged_deadline_ns_ = 0;
-    // When each input last gave this slot a frame, or began to be read (render thread): a source
-    // silent for longer than a staged load waits is released, so no tick or load waits for it.
+    // `silent_input_ms`, 0 for off: an input read for this long without giving a frame, of which
+    // the playout has no picture, is silent (Playout::markSilent): no tick and no scene load waits
+    // for it. A scene slot's default is the time a staged load waits, so a dead or restarting
+    // source in a scene, drawn or faded off, costs a cold cut that long once and a warm cut
+    // nothing; every other node waits as before unless it is given a value.
+    int64_t silent_input_ns_ = 0;
+    // When each input last gave a frame, or began to be read (render thread).
     std::vector<int64_t> heard_ns_;
-    avp::mixer::SourceMask heard_watched_;
+    avp::mixer::SourceMask heard_watched_;      // the inputs read by the previous pass
+    std::vector<int64_t> silent_logged_ns_;     // per input: at most one line in ten seconds
+    std::optional<int64_t> silence_due_ns_;     // when the next input still waited for turns silent
     std::atomic<bool> composition_preparing_{false};
     std::string composition_error_; // protected by layers_mutex_
     std::string composition_revision_; // of the composition being drawn; protected by layers_mutex_
@@ -292,20 +299,47 @@ class MixerCompositor : public CudaRectCompositor,
         return std::max<int64_t>(250000000, 2 * playout_->latencyNs());
     }
 
-    /// A source that has given this slot nothing for as long as a staged load waits, and has no
-    /// picture to show, is dead or stalled (an NDI graphic that never connected, an input
-    /// restarting): it is released as with `release_input`. No tick and no scene load waits for
-    /// it, so a cut to a scene that holds it, even as a layer faded off, flips at the next
-    /// deadline instead of when the source next ends or the take gives up; its layer shows
-    /// nothing. Its first frame back shows from its own tick on (Playout::prepare).
-    void releaseSilentInputs(avp::mixer::SourceMask watched, int64_t now_ns) {
-        const int64_t silence_ns = std::max<int64_t>(250000000, 2 * playout_->latencyNs());
+    void logSilent(size_t input, int64_t now_ns, const char *how) {
+        if (silent_logged_ns_.size() != source_edges_.size()) silent_logged_ns_.assign(source_edges_.size(), 0);
+        if (silent_logged_ns_[input] && now_ns - silent_logged_ns_[input] < 10000000000) return;
+        silent_logged_ns_[input] = now_ns;
+        logstream << "mixer_compositor: input " << input << " " << how
+                  << ": no tick or scene load waits for it until it gives a frame";
+    }
+
+    /// The passes that take frames in call this with the inputs they read; a pass that reads none
+    /// (nothing to draw, an output that ended) calls it with none, so an input read again later
+    /// starts its silence anew instead of counting the time nobody listened.
+    void watchInputs(avp::mixer::SourceMask watched, int64_t now_ns) {
+        if (heard_ns_.size() != source_edges_.size()) heard_ns_.assign(source_edges_.size(), now_ns);
+        for (size_t i = 0; i < source_edges_.size(); ++i)
+            if (watched.test((int)i) && !heard_watched_.test((int)i)) heard_ns_[i] = now_ns;
+        heard_watched_ = watched;
+    }
+
+    /// After a pass took in what the inputs had: an input read for `silent_input_ms` without a
+    /// frame, with no picture held or queued, is dead or stalled (a graphic that never connected,
+    /// a feed whose group restarts every two seconds and gives one frame each time). It becomes
+    /// silent in the playout: the tick being waited for is drawn without it, and so is every scene
+    /// loaded later, until its next frame shows at that frame's own tick. An input with a picture
+    /// is never waited for, it repeats, so this takes nothing off the screen. The inputs a staged
+    /// load is warming are left to that load's own timeout, whose outcome (the new layout, or the
+    /// previous one kept) must not depend on which of two equal waits ends first.
+    void markSilentInputs(avp::mixer::SourceMask watched, int64_t now_ns) {
+        silence_due_ns_.reset();
+        if (silent_input_ns_ <= 0) return;
+        if (staged_composition_) watched &= ~(staged_mask_ & ~applied_active_mask_);
         for (size_t i = 0; i < source_edges_.size(); ++i) {
-            if (!watched.test((int)i) || now_ns - heard_ns_[i] < silence_ns) continue;
-            if (playout_->released(i) || playout_->hasPicture(i)) continue;
-            playout_->releaseInput(i);
-            logstream << "mixer_compositor: input " << i << " gave no frame for "
-                      << (now_ns - heard_ns_[i]) / 1000000 << " ms: released, no tick or scene load waits for it";
+            if (!watched.test((int)i) || playout_->silent(i) || playout_->released(i) || playout_->hasPicture(i)) continue;
+            const int64_t due = heard_ns_[i] + silent_input_ns_;
+            if (now_ns < due) {
+                if (!silence_due_ns_ || due < *silence_due_ns_) silence_due_ns_ = due;
+                continue;
+            }
+            playout_->markSilent(i);
+            std::ostringstream how;
+            how << "gave no frame for " << (now_ns - heard_ns_[i]) / 1000000 << " ms";
+            logSilent(i, now_ns, how.str().c_str());
         }
     }
 
@@ -663,6 +697,7 @@ public:
                 this->sink_->put(createEofMarker<av::VideoFrame>());
                 sent_eof_ = true;
             }
+            watchInputs({}, avp::mixer::monotonicNs());
             if (!stopping_) this->waitForInput();
             return;
         }
@@ -684,8 +719,11 @@ public:
                 playout_->setActive(i, active.test((int)i));
                 if (generation != applied_generation_) {
                     const auto from = input_valid_from_ns_.load(std::memory_order_acquire);
+                    const bool was_silent = playout_->silent(i);
                     playout_->resetInput(i, from ? std::optional<int64_t>(from) : std::nullopt,
                                          preserve_warm_input_.load(std::memory_order_acquire));
+                    if (!was_silent && playout_->silent(i) && active.test((int)i))
+                        logSilent(i, now, "stopped while the slot kept it warm");
                     if (peer_demand_ && peer_ended_inputs_.test(i)) playout_->endInput(i);
                 }
             }
@@ -699,10 +737,12 @@ public:
         if (sent_eof_) {
             // Nothing left to draw until an input change above resets it; returning at once would
             // spin the thread. The node's own wait, which input polling also uses.
+            watchInputs({}, now);
             waitForFrames();
             return;
         }
         if (!(active | prewarm).any()) {
+            watchInputs({}, now);
             waitForFrames();
             return;
         }
@@ -716,10 +756,7 @@ public:
         }
         bool more_queued = false;   // an input still holds frames beyond this pass's bound
         const int64_t pass_ns = avp::mixer::monotonicNs();
-        if (heard_ns_.size() != source_edges_.size()) heard_ns_.assign(source_edges_.size(), pass_ns);
-        for (size_t i = 0; i < source_edges_.size(); ++i)   // read from now on: silent from now on
-            if ((active | prewarm).test((int)i) && !heard_watched_.test((int)i)) heard_ns_[i] = pass_ns;
-        heard_watched_ = active | prewarm;
+        watchInputs(active | prewarm, pass_ns);
         for (size_t i = 0; i < source_edges_.size(); ++i) {
             if (!may_hold_frames_[i] || !(active | prewarm).test((int)i)) continue;
             // Bound ingestion as well as storage; an unpaced producer must not
@@ -750,7 +787,7 @@ public:
             // Seen empty: a frame given from here on signals the edge.
             else if (emptied || received == 8) may_hold_frames_[i] = 0;
         }
-        releaseSilentInputs(active | prewarm, pass_ns);
+        markSilentInputs(active | prewarm, pass_ns);
         if (staged_composition_ && !aux_ && active.none()) {
             // The slot was taken off duty meanwhile (a dropped transition); whoever needs it
             // next loads it again.
@@ -819,7 +856,11 @@ public:
             // is read, so a frame that arrived after the pass ends the wait at once.
             if (!more_queued && !stopping_) {
                 avp::timeline::Scope wait("wait inputs");
-                waitForFrames(avp::mixer::waitMilliseconds(playout_->nextDeadline(), waiting));
+                // No later than an input waited for turns silent: with the others silent too, or
+                // drawn from held pictures, no frame would wake this thread to find that out.
+                int timeout_ms = avp::mixer::waitMilliseconds(playout_->nextDeadline(), waiting);
+                if (silence_due_ns_) timeout_ms = std::min(timeout_ms, avp::mixer::waitMilliseconds(silence_due_ns_, waiting));
+                waitForFrames(timeout_ms);
             }
             longest_input_wait_ns_ = std::max(longest_input_wait_ns_, avp::mixer::monotonicNs() - waiting);
             return;
@@ -1122,6 +1163,15 @@ std::shared_ptr<MixerCompositor> MixerCompositor::create(NodeCreationInfo &nci) 
     }
     if (!aux && params.contains("mixer"))
         node->mixer_ = InstanceSharedObjects<avp::mixer::MixerState>::get(nci.instance, params.at("mixer"));
+    // A mixer's scene slot is where a take waits for every input of its scene (no warmup timeout):
+    // there a silent input is given up on after the time a staged load waits. Elsewhere only on request.
+    if (params.contains("silent_input_ms")) {
+        if (!params.at("silent_input_ms").is_number() || params.at("silent_input_ms").get<double>() < 0)
+            throw Error("mixer_compositor: silent_input_ms must be a number of milliseconds, 0 for off");
+        node->silent_input_ns_ = int64_t(params.at("silent_input_ms").get<double>() * 1e6);
+    } else if (!aux && params.contains("mixer")) {
+        node->silent_input_ns_ = std::max<int64_t>(250000000, 2 * node->playout_->latencyNs());
+    }
     // With host sync on, the program's rate and playout latency are what two hosts must agree on
     // (RealTimeTeam::checkPeer): a different latency shows every frame that much later.
     if (!aux && params.contains("mixer") && avp::clockOriginEnabled()) {
