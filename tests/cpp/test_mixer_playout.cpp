@@ -149,6 +149,32 @@ void a_cold_reset_input_still_holds_the_tick_for_its_first_frame() {
     CHECK(tick && tick->index == 4 && *tick->frames[1] == 250);
 }
 
+void a_released_source_without_a_picture_holds_neither_a_tick_nor_a_layout_switch() {
+    // A dead source (an NDI graphic that never connected) in a scene being loaded: the compositor
+    // releases it, and the new layout flips at the next deadline instead of waiting for it.
+    auto mix = liveShow(2);
+    mix.push(0, 100, kGrid60.time(0));
+    mix.push(1, 200, kGrid60.time(0));
+    CHECK(mix.prepare(due(0), true));
+    mix.commit();
+    mix.resetInput(1);                         // a cold load: nothing to show from it yet
+    mix.push(0, 101, kGrid60.time(1));
+    CHECK(!mix.hasPicture(1) && !mix.released(1));
+    CHECK(!mix.readyAtNextTick(1, due(1)));    // a source not yet given up on is still waited for
+    mix.releaseInput(1);
+    CHECK(mix.released(1) && mix.readyAtNextTick(1, due(1)));
+    auto tick = mix.prepare(due(1), true);
+    CHECK(tick && tick->index == 1 && *tick->frames[0] == 101 && tick->frames[1] == nullptr);
+    mix.commit();
+    mix.push(0, 102, kGrid60.time(2));
+    mix.push(1, 252, kGrid60.time(2));         // back: it shows from its own tick on
+    CHECK(mix.hasPicture(1) && mix.readyAtNextTick(1, due(2)));
+    tick = mix.prepare(due(2), true);
+    CHECK(tick && tick->index == 2 && *tick->frames[1] == 252);
+    mix.commit();
+    CHECK(!mix.released(1) && mix.missedDeadlines() == 0);
+}
+
 void a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up() {
     // What a decoder out of surfaces looks like to the playout: its frames stop for a while.
     auto mix = liveShow(2);
@@ -1126,6 +1152,8 @@ int main(int argc, char **argv) {
         {"a_released_input_neither_finishes_the_playout_nor_holds_a_tick", a_released_input_neither_finishes_the_playout_nor_holds_a_tick},
         {"a_source_joining_a_running_output_does_not_delay_the_tick", a_source_joining_a_running_output_does_not_delay_the_tick},
         {"a_cold_reset_input_still_holds_the_tick_for_its_first_frame", a_cold_reset_input_still_holds_the_tick_for_its_first_frame},
+        {"a_released_source_without_a_picture_holds_neither_a_tick_nor_a_layout_switch",
+         a_released_source_without_a_picture_holds_neither_a_tick_nor_a_layout_switch},
         {"a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up", a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up},
         {"latency_and_backpressure", latency_and_backpressure},
         {"burst_keeps_every_frame", burst_keeps_every_frame},
