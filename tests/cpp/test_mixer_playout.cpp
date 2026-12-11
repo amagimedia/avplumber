@@ -149,9 +149,9 @@ void a_cold_reset_input_still_holds_the_tick_for_its_first_frame() {
     CHECK(tick && tick->index == 4 && *tick->frames[1] == 250);
 }
 
-void a_released_source_without_a_picture_holds_neither_a_tick_nor_a_layout_switch() {
-    // A dead source (an NDI graphic that never connected) in a scene being loaded: the compositor
-    // releases it, and the new layout flips at the next deadline instead of waiting for it.
+void a_released_source_without_a_picture_holds_no_layout_switch() {
+    // A source that left the show (an NDI graphic absent at its start) in a scene being loaded
+    // into a drawing slot: no tick waits for it, so the staged layout does not either.
     auto mix = liveShow(2);
     mix.push(0, 100, kGrid60.time(0));
     mix.push(1, 200, kGrid60.time(0));
@@ -159,20 +159,140 @@ void a_released_source_without_a_picture_holds_neither_a_tick_nor_a_layout_switc
     mix.commit();
     mix.resetInput(1);                         // a cold load: nothing to show from it yet
     mix.push(0, 101, kGrid60.time(1));
-    CHECK(!mix.hasPicture(1) && !mix.released(1));
-    CHECK(!mix.readyAtNextTick(1, due(1)));    // a source not yet given up on is still waited for
+    CHECK(!mix.readyAtNextTick(1, due(1)));    // a source not given up on is still waited for
     mix.releaseInput(1);
-    CHECK(mix.released(1) && mix.readyAtNextTick(1, due(1)));
+    CHECK(mix.readyAtNextTick(1, due(1)));
+}
+
+// The one-frame-per-connection source of the Jio show (an NDI sender whose receiver times out and
+// restarts every two seconds), in an idle slot that keeps both inputs warm: for `ticks` ticks from
+// `from` on input 0 runs and input 1 gives a frame every `gap` ticks (0: none). Returns the next tick.
+static int64_t idleSlotWithARestartingSource(avp::mixer::Playout<int> &mix, int64_t from, int64_t ticks, int64_t gap) {
+    for (size_t input : {0, 1}) mix.setActive(input, false);
+    for (int64_t t = from; t < from + ticks; ++t) {
+        mix.push(0, int(1000 + t), kGrid60.time(t));
+        if (gap && (t - from) % gap == 0) mix.push(1, int(2000 + t), kGrid60.time(t));
+        CHECK(mix.prepare(due(t), true));
+        mix.commit();
+    }
+    return from + ticks;
+}
+// The compositor's warm scene load (warm_reset): valid from one period before the playout window.
+static void warmLoad(avp::mixer::Playout<int> &mix, int64_t tick) {
+    for (size_t input : {0, 1}) {
+        mix.setActive(input, true);
+        mix.resetInput(input, due(tick) - mix.latencyNs() - kGrid60.time(1), true);
+    }
+}
+
+void a_source_that_stopped_while_its_slot_was_idle_does_not_hold_a_warm_scene_load() {
+    // The cut that waited 0.8 to 1.6 s, and then failed for good, on the Jio show: the idle slot
+    // holds the picture the source gave at its last restart. A warm load drops that picture as
+    // stale, and the first tick of the new scene must not wait for the source's next one.
+    auto mix = liveShow(2);
+    for (size_t input : {0, 1}) mix.setPrewarm(input, true);
+    int64_t t = idleSlotWithARestartingSource(mix, 0, 100, 120);   // one frame at tick 0, then silence
+    warmLoad(mix, t);
+    mix.push(0, int(1000 + t), kGrid60.time(t));
+    auto tick = mix.prepare(due(t), true);
+    CHECK(tick && tick->index == t);           // the cut flips at its own deadline
+    CHECK(*tick->frames[0] == 1000 + t && tick->frames[1] == nullptr);   // without the stale picture
+    mix.commit();
+    // The restart's one frame shows at its own tick and moves no deadline...
+    ++t;
+    mix.push(0, int(1000 + t), kGrid60.time(t));
+    mix.push(1, int(2000 + t), kGrid60.time(t));
+    tick = mix.prepare(due(t), true);
+    CHECK(tick && tick->index == t && *tick->frames[1] == 2000 + t);
+    mix.commit();
+    // ...and is the next stale picture: after it the source must not hold the next cut either.
+    t = idleSlotWithARestartingSource(mix, t + 1, 100, 0);         // nothing more from it
+    warmLoad(mix, t);
+    mix.push(0, int(1000 + t), kGrid60.time(t));
+    tick = mix.prepare(due(t), true);
+    CHECK(tick && tick->index == t && tick->frames[1] == nullptr);
+    mix.commit();
+    CHECK(mix.missedDeadlines() == 0);
+}
+
+void a_warm_scene_load_keeps_the_picture_of_a_source_that_still_runs() {
+    // The other side of the rule above: a picture within the queue budget is kept and repeated,
+    // and its source is an input like any other, not a silent one.
+    auto mix = liveShow(2);
+    for (size_t input : {0, 1}) mix.setPrewarm(input, true);
+    int64_t t = idleSlotWithARestartingSource(mix, 0, 100, 4);     // a frame every fourth tick, the last at 96
+    warmLoad(mix, t);
+    CHECK(!mix.silent(1));
+    mix.push(0, int(1000 + t), kGrid60.time(t));
+    auto tick = mix.prepare(due(t), true);
+    CHECK(tick && tick->index == t && *tick->frames[1] == 2096);
+}
+
+void a_silent_input_holds_neither_a_tick_nor_a_layout_switch_until_its_picture_shows() {
+    // A source that gives nothing after a cold load (a graphic that never connected): its node
+    // gives up on it, the scene draws without it, and its first frame shows from its own tick on.
+    auto mix = liveShow(2);
+    mix.push(0, 100, kGrid60.time(0));
+    mix.push(1, 200, kGrid60.time(0));
+    CHECK(mix.prepare(due(0), true));
+    mix.commit();
+    mix.resetInput(1);                         // a cold load: nothing to show from it yet
+    mix.push(0, 101, kGrid60.time(1));
+    CHECK(!mix.hasPicture(1) && !mix.silent(1));
+    CHECK(!mix.prepare(due(1), true));         // waited for, as before
+    CHECK(!mix.readyAtNextTick(1, due(1)));
+    mix.markSilent(1);
+    CHECK(mix.silent(1) && mix.readyAtNextTick(1, due(1)));
     auto tick = mix.prepare(due(1), true);
     CHECK(tick && tick->index == 1 && *tick->frames[0] == 101 && tick->frames[1] == nullptr);
     mix.commit();
     mix.push(0, 102, kGrid60.time(2));
-    mix.push(1, 252, kGrid60.time(2));         // back: it shows from its own tick on
-    CHECK(mix.hasPicture(1) && mix.readyAtNextTick(1, due(2)));
+    mix.push(1, 253, kGrid60.time(3));         // back, a tick ahead: it must not move tick 2
     tick = mix.prepare(due(2), true);
-    CHECK(tick && tick->index == 2 && *tick->frames[1] == 252);
+    CHECK(tick && tick->index == 2 && tick->frames[1] == nullptr);
     mix.commit();
-    CHECK(!mix.released(1) && mix.missedDeadlines() == 0);
+    CHECK(mix.silent(1));                      // until its picture shows
+    mix.push(0, 103, kGrid60.time(3));
+    tick = mix.prepare(due(3), true);
+    CHECK(tick && tick->index == 3 && *tick->frames[1] == 253);
+    mix.commit();
+    CHECK(!mix.silent(1) && mix.missedDeadlines() == 0);
+}
+
+void a_silent_input_never_finishes_the_playout() {
+    // A scene of a camera and a dead graphic: when the camera's stream ends (its group restarts),
+    // the playout must not finish, or its compositor sends EOF and never draws again. Giving up
+    // on the graphic must not change that; only an input released from the show does not count.
+    auto mix = liveShow(2);
+    mix.push(0, 100, kGrid60.time(0));
+    CHECK(!mix.prepare(due(0), true));
+    mix.markSilent(1);
+    CHECK(mix.prepare(due(0), true));
+    mix.commit();
+    mix.endInput(0);
+    CHECK(!mix.finished());
+    mix.releaseInput(1);                       // the difference
+    CHECK(mix.finished());
+}
+
+void only_an_input_without_a_picture_turns_silent_and_a_reset_reads_it_anew() {
+    auto mix = liveShow(2);
+    mix.push(0, 100, kGrid60.time(0));
+    mix.push(1, 200, kGrid60.time(0));
+    mix.markSilent(1);                         // a frame queued: there is something to show
+    CHECK(!mix.silent(1));
+    CHECK(mix.prepare(due(0), true));
+    mix.commit();
+    mix.markSilent(1);                         // a picture held: it repeats, nothing waits for it
+    CHECK(!mix.silent(1));
+    mix.resetInput(1);
+    mix.markSilent(1);
+    CHECK(mix.silent(1));
+    mix.resetInput(1);                         // a cold load reads the input anew: waited for again
+    CHECK(!mix.silent(1));
+    mix.push(0, 101, kGrid60.time(1));
+    CHECK(!mix.prepare(due(1), true));
+    CHECK(mix.heldBackBy() && *mix.heldBackBy() == 1);
 }
 
 void a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up() {
@@ -845,14 +965,18 @@ void inactive_prewarm_retains_live_frames_without_rendering() {
     CHECK(frame && *frame->frames[0] == 29);
     mix.commit();
     CHECK(mix.queued(0) <= 8);
-    // A stalled source's old held picture is NOT evidence of a ready warm cut.
+    // A stalled source's old held picture is NOT shown by a warm cut as if it were current, and
+    // the cut does not wait for the source either: the scene draws without it, and its next
+    // frame shows at that frame's own tick.
     mix.setActive(0, false);
     mix.resetInput(0, rate.time(100), true);
     mix.setActive(0, true);
-    CHECK(!mix.prepare(rate.time(102), true));
+    frame = mix.prepare(rate.time(102), true);
+    CHECK(frame && frame->index == 100 && frame->frames[0] == nullptr);
+    mix.commit();
     mix.push(0, 101, rate.time(101));
     frame = mix.prepare(rate.time(103) + 1, true);
-    CHECK(frame && *frame->frames[0] == 101);
+    CHECK(frame && frame->index == 101 && *frame->frames[0] == 101);
     mix.commit();
     mix.setActive(0, false);
     mix.setPrewarm(0, false);
@@ -1152,8 +1276,12 @@ int main(int argc, char **argv) {
         {"a_released_input_neither_finishes_the_playout_nor_holds_a_tick", a_released_input_neither_finishes_the_playout_nor_holds_a_tick},
         {"a_source_joining_a_running_output_does_not_delay_the_tick", a_source_joining_a_running_output_does_not_delay_the_tick},
         {"a_cold_reset_input_still_holds_the_tick_for_its_first_frame", a_cold_reset_input_still_holds_the_tick_for_its_first_frame},
-        {"a_released_source_without_a_picture_holds_neither_a_tick_nor_a_layout_switch",
-         a_released_source_without_a_picture_holds_neither_a_tick_nor_a_layout_switch},
+        {"a_released_source_without_a_picture_holds_no_layout_switch", a_released_source_without_a_picture_holds_no_layout_switch},
+        {"a_source_that_stopped_while_its_slot_was_idle_does_not_hold_a_warm_scene_load", a_source_that_stopped_while_its_slot_was_idle_does_not_hold_a_warm_scene_load},
+        {"a_warm_scene_load_keeps_the_picture_of_a_source_that_still_runs", a_warm_scene_load_keeps_the_picture_of_a_source_that_still_runs},
+        {"a_silent_input_holds_neither_a_tick_nor_a_layout_switch_until_its_picture_shows", a_silent_input_holds_neither_a_tick_nor_a_layout_switch_until_its_picture_shows},
+        {"a_silent_input_never_finishes_the_playout", a_silent_input_never_finishes_the_playout},
+        {"only_an_input_without_a_picture_turns_silent_and_a_reset_reads_it_anew", only_an_input_without_a_picture_turns_silent_and_a_reset_reads_it_anew},
         {"a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up", a_source_without_new_frames_repeats_while_its_neighbour_moves_and_catches_up},
         {"latency_and_backpressure", latency_and_backpressure},
         {"burst_keeps_every_frame", burst_keeps_every_frame},
