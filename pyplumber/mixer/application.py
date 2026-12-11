@@ -72,6 +72,12 @@ NDI_EARLY_RESYNC_S = 0.1
 # frame periods between the picture being paced and the newest one received: the older ones are
 # dropped until NDI_BACKLOG_KEEP are left. Between whole periods, so that jitter decides neither.
 NDI_BACKLOG_MAX, NDI_BACKLOG_KEEP = 3.5, 1.5
+# A live source whose team is pinned to its arrival (a fixed offset: realtime.team.set_offset) holds
+# its newest frame its delay after it came. A timestamp jump the engine places late, or a sender's
+# burst when it reconnects, would hold every frame longer for the rest of the show (the Jio cameras
+# 3.8 s against 2 s, 2026-12-11): held more than this beyond the delay for a second, the backlog is
+# dropped and the newest frames keep the delay (realtime "fixed_max_buffered"). Off while unpinned.
+FIXED_BACKLOG_MAX_S = 0.2
 # Nothing in a show reads what input_rec stamps on decoded frames (realtime's frame counters serve
 # its teams and the OBS embedding, speed nodes read frame_ts); stamping costs every hop a copy.
 SOURCE_FRAME_METADATA: list = []
@@ -1305,11 +1311,13 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     # and audio queued in its own chain would flush the pictures with it (untested).
                     **({"realtime_params": {"jitter_margin": fps_den / fps_num, "initial_jitter_margin": fps_den / fps_num,
                                             "discontinuity_threshold": NDI_EARLY_RESYNC_S,
+                                            "fixed_max_buffered": FIXED_BACKLOG_MAX_S,
                                             **({} if source.has_audio else {
                                                 "input_ts_queue": f"input_{index}_packets",
                                                 "intermediate_queues": [f"input_{index}_video_packets"],
                                                 "max_buffered": NDI_BACKLOG_MAX * fps_den / fps_num,
-                                                "min_buffered": NDI_BACKLOG_KEEP * fps_den / fps_num})}} if ndi else {}),
+                                                "min_buffered": NDI_BACKLOG_KEEP * fps_den / fps_num})}} if ndi else
+                       {"realtime_params": {"fixed_max_buffered": FIXED_BACKLOG_MAX_S}} if network else {}),
                     # A still is one picture: its file is read once, and nothing restarts at its end.
                     **{**file_params, **({"loop": False, "auto_restart": None} if still else {})})
                 if audio_edge:
