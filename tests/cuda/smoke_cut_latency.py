@@ -3,6 +3,10 @@
 The CPU decode is solely the pixel assertion boundary AFTER NVENC. No download
 or upload is inserted into the CUDA decode → mixer → encoder processing path.
 Run only in an isolated instance, never against a production mixer's control port.
+
+--dead-source adds a source that never gives a frame (an NDI graphic that never connected) to
+every scene as a layer faded off: the show must start and every cut must still flip within a
+few ticks, not wait for that source.
 """
 import argparse
 import json
@@ -38,10 +42,14 @@ def run(args):
             avp.addNode(node({"name": f"input_{i}_{j}", "group": "inputs", **params}))
     mixer = MixerGraphBuilder(avp, name="cut_test", canvas=(1080, 1920), fps=(30, 1),
                               hwaccel="cut_test_gpu", defer_output=True, enable_wipe=False)
+    if args.dead_source:
+        mixer.add_source("dead", "dead_raw", "dead")   # nothing ever writes dead_raw
     for i in range(args.source_count):
         mixer.add_source(f"camera{i}", f"f{i}", "inputs")
         mixer.add_scene(f"scene{i}", {f"camera{i}": {
-            "dst_x": 0, "dst_y": 0, "dst_w": 1080, "dst_h": 1920, "fit": "contain"}})
+            "dst_x": 0, "dst_y": 0, "dst_w": 1080, "dst_h": 1920, "fit": "contain"},
+            **({"dead": {"dst_x": 0, "dst_y": 0, "dst_w": 100, "dst_h": 100, "z": 1,
+                         "off": True, "fade_key": f"scene{i}/dead"}} if args.dead_source else {})})
     mixer.set_initial_scene("scene0")
     if args.layout_test:
         assert args.source_count == 2
@@ -91,6 +99,8 @@ def run(args):
     channel = None
     try:
         avp.group("inputs").startNodes()
+        if args.dead_source:
+            avp.group("dead").startNodes()
         wait_for(lambda: all(avp.getEdge(f"f{i}").enqueued_total for i in range(args.source_count)),
                  "input startup", 15, errors)
         mixer.start_groups()
@@ -168,6 +178,10 @@ def run(args):
                 results.append({"mode": mode, "avp_ms": sample["ms"], "observed_encoded_ms": observed_ms,
                                 "before": before, "target": target, "pts": sample["encoded_pts"]})
                 previous = target
+        if args.dead_source:
+            # A cut waits for the dead source neither until it ends nor until the take gives up.
+            slowest = max(r["avp_ms"] for r in results)
+            assert slowest < 250, ("a cut waited for the dead source", slowest)
         status = command("mixer.status cut_test")["cut_latency"]
         for mode in ("direct", "previewed"):
             assert [s["encoded_pts"] for s in status[mode]["recent"]] == [
@@ -228,5 +242,7 @@ if __name__ == "__main__":
     parser.add_argument("--prewarm", action="store_true", help="retain source queues before direct cuts")
     parser.add_argument("--source-count", type=int, default=2, choices=(2, 16))
     parser.add_argument("--layout-test", action="store_true", help="swap two layers while source set stays fixed")
+    parser.add_argument("--dead-source", action="store_true",
+                        help="add a source that never gives a frame to every scene, faded off")
     parser.add_argument("--hold-seconds", type=float, default=1, help="steady-state load sampling interval")
     run(parser.parse_args())

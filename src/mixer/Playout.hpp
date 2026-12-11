@@ -262,9 +262,18 @@ public:
         if (!index_) return false;
         const auto scheduled = std::max(*index_, rate_.atOrBefore(now_ns - latency_ns_));
         const auto &state = inputs_.at(input);
+        // A released source without a picture is not waited for by a tick (prepare()), so a
+        // layout switch does not wait for it either: its layer shows nothing until it is back.
+        if (state.released && state.queue.empty() && !state.held) return true;
         return (state.held_index && *state.held_index <= scheduled) ||
                (!state.queue.empty() && state.queue.front().index <= scheduled);
     }
+    /// The input has a picture a tick could show: one held, or one queued.
+    bool hasPicture(size_t input) const {
+        const auto &state = inputs_.at(input);
+        return state.held || !state.queue.empty();
+    }
+    bool released(size_t input) const { return inputs_.at(input).released; }
 
     const Stats &stats(size_t input) const { return inputs_.at(input).stats; }
     void resetInput(size_t input, std::optional<int64_t> valid_from_ns = {}, bool preserve_warm = false) {

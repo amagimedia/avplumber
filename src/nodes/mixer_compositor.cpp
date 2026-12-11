@@ -49,6 +49,10 @@ class MixerCompositor : public CudaRectCompositor,
     // A drawing scene slot warms its staged composition's inputs beside the drawn ones (render thread).
     avp::mixer::SourceMask staging_inputs_;
     int64_t staged_deadline_ns_ = 0;
+    // When each input last gave this slot a frame, or began to be read (render thread): a source
+    // silent for longer than a staged load waits is released, so no tick or load waits for it.
+    std::vector<int64_t> heard_ns_;
+    avp::mixer::SourceMask heard_watched_;
     std::atomic<bool> composition_preparing_{false};
     std::string composition_error_; // protected by layers_mutex_
     std::string composition_revision_; // of the composition being drawn; protected by layers_mutex_
@@ -286,6 +290,23 @@ class MixerCompositor : public CudaRectCompositor,
     int64_t stageTimeoutNs(const Parameters &value) const {
         if (value.contains("stage_timeout_ms")) return int64_t(value.at("stage_timeout_ms").get<double>() * 1e6);
         return std::max<int64_t>(250000000, 2 * playout_->latencyNs());
+    }
+
+    /// A source that has given this slot nothing for as long as a staged load waits, and has no
+    /// picture to show, is dead or stalled (an NDI graphic that never connected, an input
+    /// restarting): it is released as with `release_input`. No tick and no scene load waits for
+    /// it, so a cut to a scene that holds it, even as a layer faded off, flips at the next
+    /// deadline instead of when the source next ends or the take gives up; its layer shows
+    /// nothing. Its first frame back shows from its own tick on (Playout::prepare).
+    void releaseSilentInputs(avp::mixer::SourceMask watched, int64_t now_ns) {
+        const int64_t silence_ns = std::max<int64_t>(250000000, 2 * playout_->latencyNs());
+        for (size_t i = 0; i < source_edges_.size(); ++i) {
+            if (!watched.test((int)i) || now_ns - heard_ns_[i] < silence_ns) continue;
+            if (playout_->released(i) || playout_->hasPicture(i)) continue;
+            playout_->releaseInput(i);
+            logstream << "mixer_compositor: input " << i << " gave no frame for "
+                      << (now_ns - heard_ns_[i]) / 1000000 << " ms: released, no tick or scene load waits for it";
+        }
     }
 
     void applyAuxComposition(const Parameters &value, avp::mixer::SourceMask mask) {
@@ -694,6 +715,11 @@ public:
             noteSignalled();
         }
         bool more_queued = false;   // an input still holds frames beyond this pass's bound
+        const int64_t pass_ns = avp::mixer::monotonicNs();
+        if (heard_ns_.size() != source_edges_.size()) heard_ns_.assign(source_edges_.size(), pass_ns);
+        for (size_t i = 0; i < source_edges_.size(); ++i)   // read from now on: silent from now on
+            if ((active | prewarm).test((int)i) && !heard_watched_.test((int)i)) heard_ns_[i] = pass_ns;
+        heard_watched_ = active | prewarm;
         for (size_t i = 0; i < source_edges_.size(); ++i) {
             if (!may_hold_frames_[i] || !(active | prewarm).test((int)i)) continue;
             // Bound ingestion as well as storage; an unpaced producer must not
@@ -712,6 +738,7 @@ public:
                     source_edges_[i]->pop();
                     break;
                 }
+                heard_ns_[i] = pass_ns;
                 if (frameUsable(*frame)) {
                     requireDrawable(*frame);
                     const auto timestamp = frame->pts().timestamp({1, 1000000000});
@@ -723,6 +750,7 @@ public:
             // Seen empty: a frame given from here on signals the edge.
             else if (emptied || received == 8) may_hold_frames_[i] = 0;
         }
+        releaseSilentInputs(active | prewarm, pass_ns);
         if (staged_composition_ && !aux_ && active.none()) {
             // The slot was taken off duty meanwhile (a dropped transition); whoever needs it
             // next loads it again.
