@@ -32,6 +32,7 @@ from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v21
 from .input_slots import InputSlots, register_input_commands, release_input_commands
 from .janus import (DEFAULT_KEYFRAME_MIN_INTERVAL_MS, JANUS_KEYFRAME_NODE, JanusVideoConfig,
                     RtcpFeedbackGroup, add_nodes, build_janus_output, dpb_options, release_commands)
+from ..live_inputs import is_live_input
 from ..mpegts_transport import mux_rate, paced_udp_url
 from ..srt_wire import srt_sender
 from ..transform import transform_output, transform_params
@@ -1268,6 +1269,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     pool_frames=cfg.raw_pool_frames, color=source.color, **file_params)
             else:
                 ndi = source.kind == "ndi"
+                network = is_live_input(source.location)
                 if ndi:
                     restarting_inputs.append(f"input_{index}")
                 still = source.alpha and source.alpha_params.still
