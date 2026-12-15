@@ -1,8 +1,12 @@
 #pragma once
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include "node_common.hpp"
+extern "C" {
 #include <libavutil/channel_layout.h>
+#include <libavutil/time.h>
+}
 
 // Reading one libavformat input (FFmpeg's container/demuxer layer, hence "format"): open,
 // stream probing, packet reads with timeouts, and the description of its streams. Shared by
@@ -18,6 +22,29 @@ private:
     AVTS wait_max_ = AV_NOPTS_VALUE;
     std::function<void()> on_timeout_;
     Parameters streams_, programs_;
+    // libndi_newtek reports on the demux thread, including during idle reads.
+    // The control thread must never access the receiver or its format context.
+    mutable std::mutex ndi_mutex_;
+    struct {
+        int64_t opened = 0, sampled = 0, frames = 0, dropped = 0, reconnects = 0;
+        bool connected = false;
+    } ndi_;
+
+    static int ndiMessage(AVFormatContext *ctx, int type, void *data, size_t size) {
+        if (type != MKBETAG('N','D','I','S') || size != 4 * sizeof(int64_t) || !data)
+            return AVERROR(ENOSYS);
+        auto &self = *static_cast<FormatInput *>(ctx->opaque);
+        const auto *v = static_cast<const int64_t *>(data);
+        std::lock_guard<std::mutex> lock(self.ndi_mutex_);
+        auto &ndi = self.ndi_;
+        ndi.sampled = av_gettime_relative();
+        if (!ndi.opened) ndi.opened = ndi.sampled;
+        ndi.connected = v[0] != 0;
+        ndi.frames = v[1];
+        ndi.dropped = v[2];
+        ndi.reconnects = v[3];
+        return 0;
+    }
 
     void setTimeout(int64_t timeout) {
         if (timeout < 0) {
@@ -180,6 +207,16 @@ public:
         setTimeout(initial_timeout);
         ictx_.openInput(params["url"], opts, ifmt);
         warnUnusedInputOptions(opts);
+        auto *ctx = ictx_.raw();
+        if (std::string_view(ctx->iformat->name) == "libndi_newtek") {
+            // With older FFmpeg builds keep the legacy watchdog rather than
+            // leaving an abandoned receiver in an unbounded read.
+            for (auto &entry : opts)
+                if (std::string_view(entry.key()) == "disconnect_timeout" && timeout < 0)
+                    timeout = 2;
+            ctx->opaque = this;
+            ctx->control_message_cb = ndiMessage;
+        }
         if (params.value("wait_for_video_headers", false)) {
             probeLiveMpegtsVideo(params);
         } else {
@@ -262,6 +299,15 @@ public:
     av::FormatContext &ctx() {
         return ictx_;
     }
+    Parameters ndiStatus() const {
+        std::lock_guard<std::mutex> lock(ndi_mutex_);
+        if (!ndi_.sampled || av_gettime_relative() - ndi_.sampled > 1000000)
+            return nullptr; // unknown when the reader itself is blocked
+        return {{"connected", ndi_.connected}, {"video_frames", ndi_.frames},
+                {"dropped_frames", ndi_.dropped}, {"reconnects", ndi_.reconnects},
+                {"opened_us", ndi_.opened}, {"sampled_us", ndi_.sampled}};
+    }
+
     // The node's "streams" and "programs" objects.
     const Parameters &streams() const {
         return streams_;

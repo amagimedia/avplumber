@@ -139,6 +139,8 @@ public:
     virtual Parameters getObject(const std::string name) {
         if (name=="streams") {
             return input_.streams();
+        } else if (name=="ndi_status") {
+            return input_.ndiStatus();
         } else if (name=="programs") {
             return input_.programs();
         } else {

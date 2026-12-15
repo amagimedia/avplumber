@@ -53,9 +53,9 @@ HWACCEL = "mixer_gpu"
 ALPHA_UPLOAD = RGBA_UPLOAD
 # NDI (FFmpeg's libndi_newtek, ENABLE_NDI=1 images): source discovery waits this long when opening.
 NDI_INPUT_OPTIONS = {"wait_sources": "5"}
-# Seconds an NDI read may bring nothing before its input fails and the source's group restarts with a
-# new receiver: a receiver left unread for a while (as by a show's slow start) can go silent for good.
+# Continuous cameras must deliver packets. Graphics may hold one picture indefinitely.
 NDI_READ_TIMEOUT_S = 2
+NDI_DISCONNECT_TIMEOUT_S = 10
 # Seconds a network feed (SRT, UDP, RTMP...) may bring nothing before its input fails and the source's
 # group restarts with a new connection. Without it a stalled SRT connection (keepalives only, no data:
 # the receiver read nothing and the sender held its packets back) waited forever, and a failed one
@@ -980,6 +980,25 @@ def _kbps(bitrate: str) -> int:
     return int(float(bitrate[:-1]) * scale) if scale else int(bitrate) // 1000
 
 
+def _ndi_input(source):
+    options = dict(NDI_INPUT_OPTIONS)
+    if source.extra_ips:
+        options["extra_ips"] = source.extra_ips
+    if source.alpha:
+        options["color_format"] = "bgra"  # keep one format when graphics turn opaque
+    timeout = NDI_READ_TIMEOUT_S
+    if source.capture_cadence == "on_change":
+        # The device polls the connection even during a blocking read. A negative
+        # packet timeout still keeps group restart on errors and the bounded probe.
+        options["disconnect_timeout"] = str(NDI_DISCONNECT_TIMEOUT_S)
+        timeout = -1
+        if not source.has_audio:
+            # One raw frame supplies all video parameters. Never wait for a second
+            # picture in stream discovery, or let an audio packet win that probe.
+            options.update(video_only="1", probesize="32")
+    return {"input_params": {"format": "libndi_newtek", "options": options}, "live_timeout": timeout}
+
+
 def _flag_renditions(options: MixerOptions, width: int, height: int) -> tuple:
     """``--output`` / ``--janus-output`` as renditions: a ``program`` record file
     at the CLI codec and bitrate, and a ``janus`` stream whose codec follows depth."""
@@ -1287,12 +1306,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                              alpha_inputs.pair_team(index) if key_fill else None)
                 edge, audio_edge = build_input(
                     avp, api, str(index), source.location, continuous_loop=True,
-                    **({"input_params": {"format": "libndi_newtek", "options": {
-                        **NDI_INPUT_OPTIONS, **({"extra_ips": source.extra_ips} if source.extra_ips else {}),
-                        # A sender with alpha is asked for BGRA always: left to choose, the receiver
-                        # changes format when the sender's frames turn opaque, which restarts the source.
-                        **({"color_format": "bgra"} if source.alpha else {})}},
-                        "live_timeout": NDI_READ_TIMEOUT_S} if ndi else
+                    **(_ndi_input(source) if ndi else
                        {"live_timeout": LIVE_READ_TIMEOUT_S} if network else alpha_inputs.sequence_input(source)),
                     # NVDEC drops alpha: an alpha source decodes in software, in its codec's own
                     # format (argb, yuva444p12...), and its frames go to the GPU as they are after its
