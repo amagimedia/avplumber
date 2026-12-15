@@ -59,9 +59,9 @@ HWACCEL = "mixer_gpu"
 ALPHA_UPLOAD = RGBA_UPLOAD
 # NDI (FFmpeg's libndi_newtek, ENABLE_NDI=1 images): source discovery waits this long when opening.
 NDI_INPUT_OPTIONS = {"wait_sources": "5"}
-# Seconds an NDI read may bring nothing before its input fails and the source's group restarts with a
-# new receiver: a receiver left unread for a while (as by a show's slow start) can go silent for good.
+# Continuous cameras must deliver packets. Graphics may hold one picture indefinitely.
 NDI_READ_TIMEOUT_S = 2
+NDI_DISCONNECT_TIMEOUT_S = 10
 # Seconds a network feed (SRT, UDP, RTMP...) may bring nothing before its input fails and the source's
 # group restarts with a new connection. Without it a stalled SRT connection (keepalives only, no data:
 # the receiver read nothing and the sender held its packets back) waited forever, and a failed one
@@ -78,6 +78,12 @@ NDI_EARLY_RESYNC_S = 0.1
 # frame periods between the picture being paced and the newest one received: the older ones are
 # dropped until NDI_BACKLOG_KEEP are left. Between whole periods, so that jitter decides neither.
 NDI_BACKLOG_MAX, NDI_BACKLOG_KEEP = 3.5, 1.5
+# A live source whose team is pinned to its arrival (a fixed offset: realtime.team.set_offset) holds
+# its newest frame its delay after it came. A timestamp jump the engine places late, or a sender's
+# burst when it reconnects, would hold every frame longer for the rest of the show (the Jio cameras
+# 3.8 s against 2 s, 2026-12-11): held more than this beyond the delay for a second, the backlog is
+# dropped and the newest frames keep the delay (realtime "fixed_max_buffered"). Off while unpinned.
+FIXED_BACKLOG_MAX_S = 0.2
 # Nothing in a show reads what input_rec stamps on decoded frames (realtime's frame counters serve
 # its teams and the OBS embedding, speed nodes read frame_ts); stamping costs every hop a copy.
 SOURCE_FRAME_METADATA: list = []
@@ -1018,6 +1024,25 @@ def _kbps(bitrate: str) -> int:
     return int(float(bitrate[:-1]) * scale) if scale else int(bitrate) // 1000
 
 
+def _ndi_input(source):
+    options = dict(NDI_INPUT_OPTIONS)
+    if source.extra_ips:
+        options["extra_ips"] = source.extra_ips
+    if source.alpha:
+        options["color_format"] = "bgra"  # keep one format when graphics turn opaque
+    timeout = NDI_READ_TIMEOUT_S
+    if source.capture_cadence == "on_change":
+        # The device polls the connection even during a blocking read. A negative
+        # packet timeout still keeps group restart on errors and the bounded probe.
+        options["disconnect_timeout"] = str(NDI_DISCONNECT_TIMEOUT_S)
+        timeout = -1
+        if not source.has_audio:
+            # One raw frame supplies all video parameters. Never wait for a second
+            # picture in stream discovery, or let an audio packet win that probe.
+            options.update(video_only="1", probesize="32")
+    return {"input_params": {"format": "libndi_newtek", "options": options}, "live_timeout": timeout}
+
+
 def _flag_renditions(options: MixerOptions, width: int, height: int) -> tuple:
     """``--output`` / ``--janus-output`` as renditions: a ``program`` record file
     at the CLI codec and bitrate, and a ``janus`` stream whose codec follows depth."""
@@ -1388,14 +1413,9 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     playback_control=options.playback_control and not still and not key_fill)
                 if sync_team is None and key_fill:
                     sync_team = alpha_inputs.pair_team(index)
-                input_kwargs = ({"input_params": {"format": "libndi_newtek", "options": {
-                    **NDI_INPUT_OPTIONS, **({"extra_ips": source.extra_ips} if source.extra_ips else {}),
-                    # A sender with alpha is asked for BGRA always: left to choose, the receiver
-                    # changes format when the sender's frames turn opaque, which restarts the source.
-                    **({"color_format": "bgra"} if source.alpha else {})}},
-                    "live_timeout": NDI_READ_TIMEOUT_S} if ndi else
-                    {"live_timeout": LIVE_READ_TIMEOUT_S} if network else
-                    alpha_inputs.sequence_input(source))
+                input_kwargs = (_ndi_input(source) if ndi else
+                                {"live_timeout": LIVE_READ_TIMEOUT_S} if network else
+                                alpha_inputs.sequence_input(source))
                 if pause_team:
                     playback = _playback_input_kwargs(
                         pause_team, sync_team,
@@ -1415,6 +1435,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     {"realtime_params": {"jitter_margin": fps_den / fps_num,
                                          "initial_jitter_margin": fps_den / fps_num,
                                          "discontinuity_threshold": NDI_EARLY_RESYNC_S,
+                                         "fixed_max_buffered": FIXED_BACKLOG_MAX_S,
                                          **({} if source.has_audio else {
                                              "input_ts_queue": f"input_{index}_packets",
                                              "intermediate_queues": [f"input_{index}_video_packets"],

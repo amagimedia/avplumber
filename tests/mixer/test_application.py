@@ -309,9 +309,14 @@ def test_an_ndi_source_is_received_converted_to_nv12_and_uploaded(native_boundar
     app = build_application(cfg, api=api)
     nodes = {n.parameters["name"]: n.parameters for n in app.avp.nodes}
     received = nodes["input_0"]
-    # The plain input node, whose reads time out: a silent receiver fails it and its group restarts.
+    # On-change graphics use the SDK connection watchdog, even with embedded audio.
     assert (received["type"], received["url"], received["format"]) == ("input", "HOST (avp-smoke)", "libndi_newtek")
-    assert received["options"] == {"wait_sources": "5", "extra_ips": "127.0.0.1"} and received["timeout"] == 2
+    options = {"wait_sources": "5", "extra_ips": "127.0.0.1"}
+    assert received["options"] == {**options, "disconnect_timeout": "10"}
+    assert received["timeout"] == -1 and received["initial_timeout"] == 20
+    camera = build_application(ndi_show({**ndi, "capture_cadence": "continuous"}), api=fake_api_with(native_boundary))
+    continuous = next(n.parameters for n in camera.avp.nodes if n.parameters["name"] == "input_0")
+    assert continuous["options"] == options and continuous["timeout"] == 2
     assert "loop" not in received and nodes["demux_0"]["src"] == received["dst"] and received["auto_restart"] == "group"
     pacing = nodes["realtime_0"]
     # Arrival-paced with a frame of jitter buffer, resynced when frames run ahead (a stale anchor).
@@ -347,7 +352,9 @@ def test_an_ndi_source_is_received_converted_to_nv12_and_uploaded(native_boundar
     # that format.
     keyed = build_application(ndi_show({**ndi, "alpha": True}), api=fake_api_with(native_boundary))
     nodes = {n.parameters["name"]: n.parameters for n in keyed.avp.nodes}
-    assert nodes["input_0"]["options"] == {"wait_sources": "5", "extra_ips": "127.0.0.1", "color_format": "bgra"}
+    assert nodes["input_0"]["options"] == {**options, "color_format": "bgra", "disconnect_timeout": "10",
+                                          "video_only": "1", "probesize": "32"}
+    assert nodes["input_0"]["timeout"] == -1 and nodes["input_0"]["auto_restart"] == "group"
     upload = nodes["alpha_upload_0"]
     assert (upload["type"], upload["storage"], upload["dst"]) == ("host_to_cuda", "bgra", "input_0_bgra")
     live = next(n for n in nodes.values() if n.get("dst") == nodes["mixer_otm_cam"]["src"])
@@ -834,6 +841,21 @@ def test_program_delivery_and_explicit_static_cadence():
     doc["sources"][1]["capture_cadence"] = "guess"
     with pytest.raises(config.ConfigError, match="capture_cadence"):
         config.parse(doc)
+
+
+def test_ndi_sources_count_held_pictures_as_static_holds():
+    """An NDI sender sends a picture when it has a new one (a graphics key that stands still sends
+    nothing), so its held picture is no repeat of Program: NDI is on_change unless the show says not."""
+    # In the place of the fixture's browser "page", which its scenes show.
+    ndi = {"id": "page", "kind": "ndi", "name": "HOST (avp-smoke)", "color": "sdr", "width": 1920, "height": 1080}
+    def parsed(source):
+        return config.parse({**CONFIG, "sources": [CONFIG["sources"][0], source]})
+    assert parsed(ndi).sources[1].capture_cadence == "on_change"
+    assert parsed({**ndi, "capture_cadence": "continuous"}).sources[1].capture_cadence == "continuous"
+    with pytest.raises(config.ConfigError, match="capture_cadence"):
+        parsed({"id": "page", "kind": "video", "path": "/media/page.mp4", "width": 1920, "height": 1080,
+                "capture_cadence": "on_change"})
+    assert parsed(CONFIG["sources"][1]).sources[1].capture_cadence == "continuous"
 
 
 def test_production_api_exposes_program_delivery_node(native_boundary):

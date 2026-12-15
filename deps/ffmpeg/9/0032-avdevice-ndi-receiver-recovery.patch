@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avplumber patches <patches@local>
+Date: Tue, 15 Dec 2026 09:07:41 +0000
+Subject: [PATCH] avdevice/ndi: tolerate idle senders and report receiver
+ health
+
+---
+ doc/indevs.texi                 |  8 +++++
+ libavdevice/libndi_newtek_dec.c | 52 +++++++++++++++++++++++++++++++--
+ 2 files changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/doc/indevs.texi b/doc/indevs.texi
+index fae3940..81810e1 100644
+--- a/doc/indevs.texi
++++ b/doc/indevs.texi
+@@ -1162,6 +1162,14 @@ receives UYVY for frames without alpha and BGRA for frames with alpha.
+ If set to @option{true}, print a list of found/available NDI sources and exit.
+ Defaults to @option{false}.
+ 
++@item disconnect_timeout
++Fail the read after this duration without an active NDI connection. The default
++of zero lets the SDK reconnect indefinitely. A connected but idle sender does
++not time out.
++
++@item video_only
++Capture video without audio. Defaults to false.
++
+ @item wait_sources
+ Override time to wait until the number of online sources have changed.
+ Defaults to @option{0.5}.
+diff --git a/libavdevice/libndi_newtek_dec.c b/libavdevice/libndi_newtek_dec.c
+index 62a1f3b..8737400 100644
+--- a/libavdevice/libndi_newtek_dec.c
++++ b/libavdevice/libndi_newtek_dec.c
+@@ -11,7 +11,8 @@ typedef struct {
+     const AVClass *class;
+     char *extra_ips;
+     int list, fields, bgra;
+-    int64_t wait;
++    int video_only, connected, ever_connected;
++    int64_t wait, disconnect_timeout, offline_since, next_check, reconnects;
+     NDIlib_recv_instance_t receiver;
+     AVStream *video, *audio;
+ } NDIInput;
+@@ -158,6 +159,47 @@ static int audio_packet(AVFormatContext *s, AVPacket *pkt, NDIlib_audio_frame_v2
+     return 0;
+ }
+ 
++/* NDI graphics may legitimately deliver one picture and stay idle forever.
++ * Allow the SDK to reconnect in place. Only sustained loss of the connection
++ * warrants a new receiver, never the age of the last picture. */
++static int check_receiver(AVFormatContext *s)
++{
++    NDIInput *n = s->priv_data;
++    int64_t now = av_gettime_relative();
++    int connected;
++
++    if (now < n->next_check)
++        return 0;
++    n->next_check = now + 250000;
++    connected = NDIlib_recv_get_no_connections(n->receiver) > 0;
++    if (connected) {
++        if (!n->connected && n->ever_connected)
++            n->reconnects++;
++        n->ever_connected = 1;
++        n->offline_since = 0;
++    } else if (!n->offline_since) {
++        n->offline_since = now;
++    }
++    n->connected = connected;
++
++    if (s->control_message_cb) {
++        NDIlib_recv_performance_t total, dropped;
++        int64_t stats[4];
++        NDIlib_recv_get_performance(n->receiver, &total, &dropped);
++        stats[0] = connected;
++        stats[1] = total.video_frames;
++        stats[2] = dropped.video_frames;
++        stats[3] = n->reconnects;
++        s->control_message_cb(s, MKBETAG('N','D','I','S'), stats, sizeof(stats));
++    }
++    if (n->disconnect_timeout && !connected && now - n->offline_since >= n->disconnect_timeout) {
++        av_log(s, AV_LOG_WARNING, "NDI receiver disconnected for %"PRId64" ms\n",
++               (now - n->offline_since) / 1000);
++        return AVERROR(ETIMEDOUT);
++    }
++    return 0;
++}
++
+ static int ndi_read(AVFormatContext *s, AVPacket *pkt)
+ {
+     NDIInput *n = s->priv_data;
+@@ -165,12 +207,16 @@ static int ndi_read(AVFormatContext *s, AVPacket *pkt)
+         NDIlib_video_frame_v2_t v;
+         NDIlib_audio_frame_v2_t a;
+         int ret;
+-        switch (NDIlib_recv_capture_v2(n->receiver, &v, &a, NULL, 40)) {
++        if ((n->disconnect_timeout || s->control_message_cb) && (ret = check_receiver(s)) < 0)
++            return ret;
++        switch (NDIlib_recv_capture_v2(n->receiver, &v, n->video_only ? NULL : &a, NULL, 40)) {
+         case NDIlib_frame_type_video:
++            n->offline_since = 0;
+             ret = video_packet(s, pkt, &v);
+             NDIlib_recv_free_video_v2(n->receiver, &v);
+             return ret;
+         case NDIlib_frame_type_audio:
++            n->offline_since = 0;
+             ret = audio_packet(s, pkt, &a);
+             NDIlib_recv_free_audio_v2(n->receiver, &a);
+             return ret;
+@@ -196,6 +242,8 @@ static const AVOption options[] = {
+     { "auto", "UYVY or BGRA according to the source", 0, AV_OPT_TYPE_CONST, {.i64=0}, 0, 0, DEC, .unit="color_format" },
+     { "bgra", "Always output BGRA", 0, AV_OPT_TYPE_CONST, {.i64=1}, 0, 0, DEC, .unit="color_format" },
+     { "find_sources", "List discovered NDI sources", OFFSET(list), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, DEC },
++    { "disconnect_timeout", "Continuous NDI disconnection before failing the read", OFFSET(disconnect_timeout), AV_OPT_TYPE_DURATION, {.i64=0}, 0, INT64_MAX, DEC },
++    { "video_only", "Only receive video", OFFSET(video_only), AV_OPT_TYPE_BOOL, {.i64=0}, 0, 1, DEC },
+     { "wait_sources", "Source discovery timeout", OFFSET(wait), AV_OPT_TYPE_DURATION, {.i64=500000}, 0, INT_MAX, DEC },
+     { "extra_ips", "Additional discovery addresses", OFFSET(extra_ips), AV_OPT_TYPE_STRING, {.str=NULL}, 0, 0, DEC },
+     { "allow_video_fields", "Allow interlaced video", OFFSET(fields), AV_OPT_TYPE_BOOL, {.i64=1}, 0, 1, DEC },
+-- 
+2.53.0
+

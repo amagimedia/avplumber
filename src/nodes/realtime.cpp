@@ -52,6 +52,15 @@ protected:
     std::list<std::shared_ptr<EdgeBase>> intermediate_queues_;
     float max_buffered_ = 5.5;
     float min_buffered_ = 0.5;
+    // "fixed_max_buffered" / "fixed_min_buffered": a fixed team's backlog bound (boundFixedBacklog).
+    float fixed_max_buffered_ = -1;           // below 0: off
+    float fixed_min_buffered_ = 0;
+    AVTS newest_seen_ = AV_NOPTS_VALUE;       // the input_ts_queue's newest timestamp, last look
+    AVTS newest_changed_at_ = AV_NOPTS_VALUE; // when it last changed
+    AVTS queue_jump_at_ = AV_NOPTS_VALUE;     // a timestamp jump entered the queue, not yet followed
+    AVTS excess_since_ = AV_NOPTS_VALUE;      // held beyond the bound since
+    AVTS excess_min_ = 0;                     // the least excess seen since then
+    std::atomic<uint64_t> fixed_backlog_trims_{0};
     bool is_master_ = true; // by default everyone is master and can resync
     // TODO: master election in case of failure of master specified by user
     bool set_pts_ = false;
@@ -175,6 +184,62 @@ protected:
         logstream << "fixed offset: timestamps of " << sync_source_ << " jumped by " << printDuration(step)
                   << ", correction " << printDuration(shift) << " (realtime.team.source_shift gives it to the other host)";
         return false;
+    }
+
+    /// "fixed_max_buffered" (seconds), the max_buffered of a fixed team offset: the newest frame
+    /// that has arrived (in "input_ts_queue", else in this node's own input) is held at most the
+    /// team's delay plus fixed_max_buffered. Held longer for a second on end (a timestamp jump
+    /// placed late, a sender's burst after it reconnects), the source's timeline moves earlier
+    /// until it is held the delay plus "fixed_min_buffered" (default 0): the newest frames keep the
+    /// delay, and the frames that are overdue then are dropped as late ones are. The correction is
+    /// the source's (RealTimeTeam::SourceShift, applied at once), so its audio moves with its
+    /// pictures; set it on the source's master. The newest frame is taken to arrive now: the excess
+    /// is never overstated, and a source that stalls shows none.
+    /// Not for a team shared with another host: that host does not see the arrivals here.
+    void boundFixedBacklog(AVTS pkt_ts, AVTS now_ts) {
+        if (fixed_max_buffered_ < 0 || !is_master_) return;
+        const av::Timestamp last = input_ts_queue_ ? input_ts_queue_->lastTS() : this->edgeSource()->edge()->lastTS();
+        if (!last.isValid()) return;
+        const AVTS newest = rescaleTS(last, tb_to_rescale_ts_).timestamp();
+        // A jump in the queue ahead of the head: until the head reaches it (followSourceJump), the
+        // newest frame is on a timeline the offset does not describe yet.
+        if (newest != newest_seen_) {
+            if (newest_seen_ != AV_NOPTS_VALUE) {
+                const AVTS ahead = (newest - newest_seen_) - (now_ts - newest_changed_at_);
+                if (ahead > discontinuity_threshold_ || ahead < -discontinuity_threshold_) queue_jump_at_ = now_ts;
+            }
+            newest_seen_ = newest;
+            newest_changed_at_ = now_ts;
+        }
+        if (jump_handled_at_ == pkt_ts) queue_jump_at_ = AV_NOPTS_VALUE;
+        if (queue_jump_at_ != AV_NOPTS_VALUE) {
+            if (now_ts - queue_jump_at_ < getUserDelay() + secondsToTs(5.0f)) {
+                excess_since_ = AV_NOPTS_VALUE;
+                return;
+            }
+            queue_jump_at_ = AV_NOPTS_VALUE;   // not a jump the head ever reached: a burst
+        }
+        const AVTS excess = (newest - (team_->fixedOffset() + shift_)) - now_ts;   // held beyond the delay
+        if (excess <= secondsToTs(fixed_max_buffered_) || excess > secondsToTs(60.0f) || newest < pkt_ts) {
+            excess_since_ = AV_NOPTS_VALUE;
+            return;
+        }
+        if (excess_since_ == AV_NOPTS_VALUE) {
+            excess_since_ = now_ts;
+            excess_min_ = excess;
+            return;
+        }
+        excess_min_ = std::min(excess_min_, excess);
+        if (now_ts - excess_since_ < secondsToTs(1.0f)) return;
+        const AVTS trim = excess_min_ - secondsToTs(fixed_min_buffered_);
+        excess_since_ = AV_NOPTS_VALUE;
+        if (trim <= 0) return;
+        shift_ += trim;
+        shift_generation_ = team_->publishSourceShift(sync_source_, shift_, true);
+        ++fixed_backlog_trims_;
+        logstream << "fixed offset: the newest frame of " << sync_source_ << " was held " << printDuration(excess_min_)
+                  << " beyond the delay, over fixed_max_buffered; timeline moved earlier by " << printDuration(trim)
+                  << " (" << fixed_backlog_trims_.load() << " so far)";
     }
 
     AVTS secondsToTs(float seconds) const {
@@ -302,6 +367,7 @@ public:
                 if (fixed) {
                     if (tai_delay_ != AV_NOPTS_VALUE) followTaiClock(now_ts);
                     waiting_for_shift = followSourceJump(pkt_ts, now_ts, ticks);
+                    if (!waiting_for_shift) boundFixedBacklog(pkt_ts, now_ts);
                     offset_ = team_->fixedOffset() + shift_;
                     ready_ = true;
                     team_->watchClock();
@@ -587,6 +653,7 @@ public:
             res["offset_ts"] = offset_;
             res["offset_fixed"] = team_ && team_->hasFixedOffset();
             res["late_drops"] = fixed_late_drops_.load();
+            res["backlog_trims"] = fixed_backlog_trims_.load();
             res["clock_drift_ns"] = team_ ? team_->clockDriftNs() : 0;
             return res;
         } else if (name == "sync_trace") {
@@ -782,6 +849,12 @@ public:
         }
         if (params.count("max_buffered")) {
             r->max_buffered_ = params["max_buffered"];
+        }
+        if (params.count("fixed_max_buffered")) {
+            r->fixed_max_buffered_ = params["fixed_max_buffered"];
+        }
+        if (params.count("fixed_min_buffered")) {
+            r->fixed_min_buffered_ = params["fixed_min_buffered"];
         }
         if (params.count("min_buffered")) {
             r->min_buffered_ = params["min_buffered"];

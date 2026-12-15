@@ -100,7 +100,13 @@ private:
         int64_t fresh_ns = 0, repeat_ns = 0;
     };
     std::map<std::string, Source> sources_;
+    // Sources that send a picture only when they have a new one (a still page, an NDI graphics
+    // sender): a held picture is a static hold, never a repeat. They keep their native period, so a
+    // faster source's rate conversion is still no loss; their captures are numbered on arrival, so
+    // the allowance is one output tick's worth, not the time a hold lasted.
+    std::set<std::string> on_change_;
 public:
+    void setOnChange(std::set<std::string> names) { on_change_ = std::move(names); }
     void reset() { sources_.clear(); }
     std::map<std::string, Counts> counts() const {
         std::map<std::string, Counts> result;
@@ -113,6 +119,7 @@ public:
         for (const auto& [name, captures] : frame) {
             if (captures.empty()) continue;
             auto& s = sources_[name];
+            const bool on_change = on_change_.count(name) > 0;
             ++s.counts.frames;
             const auto newest = *std::max_element(captures.begin(), captures.end(), [](auto a, auto b) {
                 return a.epoch < b.epoch || (a.epoch == b.epoch && a.number < b.number);
@@ -130,15 +137,16 @@ public:
                 // A faster source intentionally skips pictures. Fractional conversion
                 // alternates floor/ceil advances (50 -> 30 advances by one or two).
                 // Without the sampling phase, only gaps above the ceil are provable losses.
+                const int64_t span = on_change ? std::min(pts_ns - s.fresh_ns, output_period_ns) : pts_ns - s.fresh_ns;
                 const uint64_t conversion = newest.period_ns && output_period_ns > int64_t(newest.period_ns)
-                    ? (std::max<int64_t>(1, pts_ns - s.fresh_ns) + newest.period_ns - 1) / newest.period_ns - 1 : 0;
+                    ? (std::max<int64_t>(1, span) + newest.period_ns - 1) / newest.period_ns - 1 : 0;
                 s.counts.dropped += gap > conversion ? gap - conversion : 0;
                 s.high = newest.number;
                 s.fresh_ns = s.repeat_ns = pts_ns;
             } else {
                 if (newest.number < s.high) ++s.counts.regressions;
                 // Slower native-rate sources may legitimately span multiple output ticks.
-                if (!newest.period_ns) ++s.counts.static_holds;
+                if (!newest.period_ns || on_change) ++s.counts.static_holds;
                 else if (pts_ns - s.repeat_ns + 1 >= int64_t(newest.period_ns)) {
                     ++s.counts.repeats;
                     s.repeat_ns = pts_ns;
