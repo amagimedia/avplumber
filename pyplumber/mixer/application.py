@@ -219,6 +219,40 @@ class SourceContext:
     fps: Any
 
 
+@dataclass(frozen=True)
+class SourceInputContext:
+    """A physical source before its default input chain is built.
+
+    A ``source_input`` hook receives this once per physical source (including
+    sources not in the initial scene). It may build the source's input, decode,
+    pacing and alpha chain itself, returning a :class:`SourceInputResult`; return
+    ``None`` to let the mixer build its default chain for the source.
+    """
+    avp: Any
+    api: object
+    source: mixer_config.Source
+    index: int
+    group: str
+    hwaccel: str
+    fps: Any
+    cfg: "mixer_config.MixerConfig"
+    options: MixerOptions
+
+
+@dataclass(frozen=True)
+class SourceInputResult:
+    """The video/audio edges of a ``source_input`` hook's custom chain.
+
+    ``edge`` is the paced video edge (after any alpha/fill upload), shared by
+    every scene alias and AUX view. ``audio_edge`` is the paced audio edge for a
+    ``has_audio`` source. ``alpha_node`` names the alpha upload/layer node so
+    ``mixer.alpha_status`` reports it; omit for a source with no alpha layer.
+    """
+    edge: str
+    audio_edge: str | None = None
+    alpha_node: str | None = None
+
+
 @dataclass
 class MixerApplication:
     avp: Any
@@ -1142,12 +1176,19 @@ def _application(avp, mixer, options: MixerOptions, input_edges, listener, *, re
 
 def build_application(cfg: mixer_config.MixerConfig, options: MixerOptions | None = None, *,
                       process_source: Callable[[SourceContext], str] | None = None,
+                      source_input: Callable[[SourceInputContext], SourceInputResult | None] | None = None,
                       api=None) -> MixerApplication:
     """Build a show without starting it; the caller owns ``start()`` / ``stop()``.
 
     ``process_source`` runs once per physical source, including sources not in
     the initial scene. Its returned edge is shared by every scene alias and AUX
     view. Build failures, including callback exceptions, shut down the engine.
+
+    ``source_input`` runs once per physical source before its default input is
+    built. A non-``None`` :class:`SourceInputResult` replaces the default input,
+    decode, pacing and alpha chain with the caller's own (see
+    :class:`SourceInputContext`); returning ``None`` builds the default chain.
+    Its ``edge`` is shared like ``process_source``'s.
     """
     options = options or MixerOptions()
     _refuse_overridden_options(options, cfg)
@@ -1162,13 +1203,14 @@ def build_application(cfg: mixer_config.MixerConfig, options: MixerOptions | Non
     cfg = mixer_config.with_probed_sizes(cfg)
     api = api or load_avp_api()
     with ExitStack() as on_error:
-        application = _build_from_config(options, cfg, api, on_error, process_source=process_source)
+        application = _build_from_config(options, cfg, api, on_error,
+                                         process_source=process_source, source_input=source_input)
         on_error.pop_all()
     return application
 
 
 def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", api,
-                       on_error: ExitStack, *, process_source=None) -> MixerApplication:
+                       on_error: ExitStack, *, process_source=None, source_input=None) -> MixerApplication:
     """Sources, wipes and scenes from a JSON document; one chain per source."""
     options = replace(options, fps=cfg.fps, max_compositor_layers=cfg.max_compositor_layers)
     if options.mixer_latency_ms is None and cfg.latency_ms is not None:
@@ -1220,7 +1262,19 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             continue
         group = _input_group(index)
         raw_storage = mixer_config.RAW_STORAGE.get(source.kind)   # what a raw source's frames arrive as
-        if source.id in external:
+        custom = (source_input(SourceInputContext(avp, api, source, index, group, HWACCEL, cfg.fps, cfg, options))
+                  if source_input is not None else None)
+        if custom is not None:
+            if not isinstance(custom.edge, str) or not custom.edge.strip():
+                raise ValueError(f"source_input for {source.id!r} must return a non-empty video edge")
+            edge = custom.edge
+            if custom.audio_edge:
+                audio_edges.append((source.id, custom.audio_edge))
+            if custom.alpha_node:
+                alpha_nodes[source.id] = custom.alpha_node
+            if source.kind == "ndi":
+                restarting_inputs.append(f"input_{index}")
+        elif source.id in external:
             from pyplumber.node import InternalNode
             source_type = type("CudaIpcSource", (InternalNode,), {"TYPE": "cuda_ipc_source"})
             edge = f"input_{index}_vmm"

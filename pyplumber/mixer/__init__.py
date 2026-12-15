@@ -10,12 +10,14 @@ from typing import TYPE_CHECKING
 from .models import MixerScene, MixerSource
 
 if TYPE_CHECKING:   # what __getattr__ imports when first used, named for type checkers
-    from .application import MixerApplication, MixerOptions, SourceContext, build_application, run_application
+    from .application import (MixerApplication, MixerOptions, SourceContext, SourceInputContext,
+                              SourceInputResult, build_application, run_application)
     from .graph import MixerGraphBuilder
     from .source import SourceMove, source_compositor
 
 __all__ = ["MixerGraphBuilder", "MixerScene", "MixerSource", "MixerOptions", "MixerApplication",
-           "SourceContext", "build_application", "run_application", "SourceMove", "source_compositor"]
+           "SourceContext", "SourceInputContext", "SourceInputResult", "build_application",
+           "run_application", "SourceMove", "source_compositor"]
 
 
 def __getattr__(name):
@@ -25,7 +27,8 @@ def __getattr__(name):
     if name == "MixerGraphBuilder":
         from .graph import MixerGraphBuilder
         return MixerGraphBuilder
-    if name in {"MixerOptions", "MixerApplication", "SourceContext", "build_application", "run_application"}:
+    if name in {"MixerOptions", "MixerApplication", "SourceContext", "SourceInputContext",
+                "SourceInputResult", "build_application", "run_application"}:
         from . import application
         return getattr(application, name)
     raise AttributeError(name)
