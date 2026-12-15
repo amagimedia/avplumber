@@ -735,6 +735,10 @@ PYBIND11_MODULE(_avplumber, m) {
         })
         .def_property_readonly("parameters", &NodeWrapper::parameters)
         .def("getObject", &NodeWrapper::getObject)
+        .def("tryGetObject", [](NodeWrapper &nw, const std::string &name) {
+            Parameters result;
+            return nw.getObjectTry(name, result) ? result : Parameters(nullptr);
+        }, "Return None while the node is starting, stopping or absent.")
         // These block on node threads (which may need the GIL for Python nodes
         // or callbacks); release it like NodeGroup.startNodes/stopNodes do, so a
         // slow stop cannot freeze the interpreter.

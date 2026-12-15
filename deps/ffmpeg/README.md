@@ -103,6 +103,12 @@ and AArch64 patches, and the opt-in [libmxl demuxer and muxer](#the-series)
   consumer holds keeps its producer's pool allocated until it is dropped.
   `tests/cuda/smoke_source_restart_frames.py` restarts a source under a compositor
   that holds its pictures.
+- `0032` adds a connection watchdog to `libndi_newtek`. With `disconnect_timeout`
+  set, sustained SDK disconnection fails the read with `ETIMEDOUT`. The default
+  is disabled. The device reports connection state, received and dropped video
+  counts and reconnects via the `NDIS` control message during reads, even when
+  no picture arrives. The optional `video_only` mode skips audio capture so the
+  first packet of a graphics input can supply its video parameters.
 - Upstream rejects a frame whose size differs from its link's (since
   `f2bf7a2440`). A writable copy of a decoded hardware frame comes from the
   decoder's pool, whose surfaces have the coded size (1920x1088 for 1080p
