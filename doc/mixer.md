@@ -933,6 +933,11 @@ mixer.lever {"mixer":"mixer","position":0.35,"duration_sec":0.5}
 mixer.lever {"mixer":"mixer","position":0.35,"wipe_file":"<path>/wipe.mov","span_ms":16.7}
 ```
 
+`mixer.wipe` accepts an optional `switch_at` fraction strictly between 0 and 1.
+The background and associated keys switch together here. The default is 0.5.
+For example, use 0.7 to switch on zero-based frame 42 of a 60-frame clip
+playing at its native rate. This leaves the animation speed and duration unchanged.
+
 Cut, Fade and transparent media-file Wipe are supported. Fade uses the permanent
 CUDA transition filter. The media wipe graph is predeclared. Decoding per take,
 the orchestrator starts it on the selected clip and stops it after the wipe.

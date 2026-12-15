@@ -1170,7 +1170,7 @@ public:
             if (duration_sec <= 0)
                 throw Error("mixer.wipe: duration_sec must be > 0");
             auto orch = mixerOrchestrator(mixer_name);
-            orch.wipe(scene_name, wipe_file, duration_sec);
+            orch.wipe(scene_name, wipe_file, duration_sec, req.value("switch_at", avp::mixer::kWipeSwitchAt));
         };
 
         // mixer.wipe.warmup {"mixer":"mixer","wipe_file":"/path/wipe.mov","timeout_ms":30000}:

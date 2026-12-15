@@ -116,7 +116,8 @@ private:
     /// Caller holds state_->mutex. A wipe of `wipe_file` to `scene_name` armed, on air with the
     /// clip's first overlay frame (selectWipe); `duration_sec` unset: the lever's wipe, its cached
     /// clip scrubbed by the lever.
-    void armWipe(const std::string& scene_name, const std::string& wipe_file, std::optional<double> duration_sec);
+    void armWipe(const std::string& scene_name, const std::string& wipe_file, std::optional<double> duration_sec,
+                 double switch_at = kWipeSwitchAt);
     /// A take pressed while a transition is on air acts on that transition, as a vision
     /// switcher's buttons do (Grass Valley Kayenne): CUT completes it at the next frame
     /// boundary; AUTO for its scene runs the lever's take on, or pauses or resumes a crossfade
@@ -238,7 +239,8 @@ public:
     void fade(const std::string& scene_name, double duration_sec,
               FadeCurve curve = FadeCurve::Linear, std::optional<std::array<uint8_t, 3>> dip = std::nullopt,
               avp::mixer::CutLatency::Clock::time_point received = avp::mixer::CutLatency::Clock::now());
-    void wipe(const std::string& scene_name, const std::string& wipe_file, double duration_sec);
+    void wipe(const std::string& scene_name, const std::string& wipe_file, double duration_sec,
+              double switch_at = kWipeSwitchAt);
     /// A move transition (layer_move.hpp): layers of a source in both scenes glide from Program's
     /// placement to the scene's over `duration_sec` on `curve`; the others fade, or cut at the
     /// half (`unmatched`: "fade" | "cut"). A routed source on another route, or a destination
