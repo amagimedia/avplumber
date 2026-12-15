@@ -186,7 +186,7 @@ RUN case "$ENABLE_NDI" in \
 # WebM alpha test media (demos/mixer/alpha_test_media.py). The Fedora release
 # fixes the version (Fedora 44: libvpx 1.15, libvpx.so.9), and the runtime
 # stage installs the same package's library.
-RUN dnf -y install --setopt=install_weak_deps=False libvpx-devel opus-devel \
+RUN dnf -y install --setopt=install_weak_deps=False libvpx-devel opus-devel srt-devel \
     && dnf clean all
 
 # FFmpeg's CUDA filters as fatbins with machine code for T4 (sm_75), A100 (sm_80),
@@ -225,6 +225,7 @@ RUN cd /tmp/ffmpeg \
         --enable-ffnvcodec \
         --enable-libdrm \
         --enable-libopus \
+        --enable-libsrt \
         --enable-libvpx \
         --enable-nvdec \
         --enable-nvenc \
@@ -262,6 +263,7 @@ RUN ffmpeg="/usr/local/bin/ffmpeg -hide_banner" \
     && for d in h264_cuvid libvpx libvpx-vp9; do $ffmpeg -decoders | grep -q " $d " || exit 1; done \
     && $ffmpeg -hwaccels | grep -qx cuda \
     && $ffmpeg -buildconf | grep -q -- '--enable-libdrm' \
+    && $ffmpeg -protocols | grep -q '^ *srt$' \
     && $ffmpeg -h filter=transition_cuda \
        | awk '$1 == "mode" && $3 ~ /T/ { m = 1 } $1 == "dip" { d = 1 } $1 == "color" && $3 ~ /T/ { c = 1 } \
               END { exit !(m && d && c) }'
@@ -386,6 +388,7 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         python3-pip \
         opus \
         libvpx \
+        srt-libs \
         python3-pillow \
         liberation-sans-fonts \
     && dnf clean all \

@@ -30,11 +30,19 @@ class AvpConnection:
         return self.writer is not None
 
     async def connect(self) -> None:
+        """A connection that cannot be made is a ConnectionError, whatever the reason: the system
+        reports no route, an unknown host name or its own connect timeout as other OSErrors, and a
+        caller must be able to tell them from an OSError that is not about the connection."""
         await self.disconnect()
         try:
-            # queues.json is one line and exceeds asyncio's 64 KiB default on larger mixers.
-            self.reader, self.writer = await asyncio.open_connection(
-                self.host, self.port, limit=4 * 1024 * 1024)
+            try:
+                # queues.json is one line and exceeds asyncio's 64 KiB default on larger mixers.
+                self.reader, self.writer = await asyncio.open_connection(
+                    self.host, self.port, limit=4 * 1024 * 1024)
+            except ConnectionError:
+                raise
+            except OSError as exc:
+                raise ConnectionError(f"no connection to {self.host}:{self.port}: {exc}") from exc
             code, status, _ = await self._read_response()
             if code != 100:
                 raise AvpProtocolError(f"unexpected greeting: {code} {status}")
@@ -362,6 +370,38 @@ class MixerControl:
 
     def aux_layouts(self) -> dict:
         return self._show("aux_layouts")
+
+    def aux_composition(self, bus: str, composition: dict) -> dict:
+        """Direct compositor composition for an external-mode AUX bus (pyplumber/mixer/aux.py)."""
+        return self._show("aux_composition", {"bus": bus, "composition": composition})
+
+    def sources(self) -> dict:
+        """Every show pad: id, kind, and url/loop when known (pyplumber/mixer/source_control.py)."""
+        return self._show("sources")
+
+    def source_set(self, id: str, url: str, loop: bool) -> dict:
+        """Repoint a settable pad's URL and loop (video, ndi, raw, mxl)."""
+        return self._show("source.set", {"id": id, "url": url, "loop": loop})
+
+    def source_prepare(self, id: str, url: str, loop: bool, *, cue_in_ms: int = UNSET) -> dict:
+        """Load a video URL and pause on the cue-in frame (needs playback_control)."""
+        return self._show("source.prepare", {"id": id, "url": url, "loop": loop, "cue_in_ms": cue_in_ms})
+
+    def source_media(self, id: str, action: str, *, position_ms: int = UNSET) -> dict:
+        """play / pause / seek / stop / restart on a playback-controlled video pad."""
+        return self._show("source.media", {"id": id, "action": action, "position_ms": position_ms})
+
+    def source_resume_at(self, id: str, at_ms: int) -> dict:
+        """Schedule resume of a paused video pad at the engine's wallclock *at_ms*."""
+        return self._show("source.resume_at", {"id": id, "at_ms": at_ms})
+
+    def browser_navigate(self, id: str, url: str) -> dict:
+        """Load a page in an existing browser window (pyplumber/mixer/browser_control.py)."""
+        return self._show("browser.navigate", {"id": id, "url": url})
+
+    def browser_refresh(self, id: str) -> dict:
+        """Reload the current page of a browser pad."""
+        return self._show("browser.refresh", {"id": id})
 
     def audio_gain(self, gains: dict[str, float]) -> list:
         return self._show("audio_gain", {"gains": gains})

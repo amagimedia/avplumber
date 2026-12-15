@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from pyplumber.mixer.application import infer_output_format
+from pyplumber.mixer.application import LIVE_READ_TIMEOUT_S, infer_output_format
 
 from pyplumber.mixer import config as mixer_config
 from pyplumber.mixer import config as mc
@@ -181,7 +181,8 @@ def fake_api():
         "ResampleAudioForwardChannels": "resample_audio_forward_channels",
         "ForceFPS": "force_fps", "ForceKeyFrame": "force_key_frame", "Input": "input", "InputRec": "input_rec",
         "IpcDmabufSink": "ipc_dmabuf_sink", "IpcDmabufSource": "ipc_dmabuf_source", "MixerCompositor": "mixer_compositor", "MixerKeyer": "mixer_keyer", "MixerDelivery": "mixer_delivery",
-        "Mux": "mux", "MuxNb": "mux_nb", "OutputNb": "output_nb", "OneToMany": "one_to_many", "Output": "output", "PreheatVideoRouter": "preheat_video_router",
+        "Mux": "mux", "MuxNb": "mux_nb", "OutputNb": "output_nb", "OneToMany": "one_to_many", "Output": "output",
+        "Pause": "pause", "PreheatVideoRouter": "preheat_video_router",
         "RawVideoFileCuda": "raw_video_file_cuda", "Realtime": "realtime", "RepeatLastFrame": "repeat_last_frame",
         "ResampleAudio": "resample_audio",
         "SmoothTimestamps": "smooth_timestamps", "Split": "split", "PackedToCuda": "packed_to_cuda",
@@ -1087,6 +1088,54 @@ def test_config_sources_stamp_no_frame_metadata():
     assert nodes["input_0"]["frame_metadata"] == []
 
 
+def test_playback_control_wires_pause_seek_and_frame_metadata_teams():
+    """MixerOptions.playback_control replaces studio's install_playback_control monkeypatch."""
+    doc = {"canvas": CONFIG["canvas"], "sources": [CONFIG["sources"][0]],
+           "scenes": [{"id": "full", "items": [{"source": "cam", "dst": {"x": 0, "y": 0, "w": 1920, "h": 1080}}]}]}
+    from pyplumber.mixer.application import build_application as build_mixer, MixerOptions
+    app = build_mixer(mc.parse(doc), MixerOptions(output="p.mp4", playback_control=True), api=fake_api())
+    nodes = {node.parameters["name"]: node.parameters for node in app.avp.nodes}
+    assert nodes["pause_0"]["team"] == "input_0_pause"
+    assert nodes["pause_0"]["pass_on_seek"] is False
+    assert nodes["pause_0"]["src"] == "input_0_decoded"
+    assert nodes["realtime_0"]["src"] == "input_0_paused"
+    assert nodes["realtime_0"]["team"] == "input_0_av_sync"
+    assert nodes["input_0"]["pause_team"] == "input_0_pause"
+    assert set(nodes["input_0"]["frame_metadata"]) == {"wallclock", "frame_ts"}
+    # Default demos still omit the pause chain.
+    plain, chain = _video_source_nodes()
+    assert "pause_0" not in plain and "realtime_0" in chain
+
+
+def test_source_urls_limit_what_the_mixers_source_commands_take():
+    doc = {"canvas": CONFIG["canvas"], "sources": [CONFIG["sources"][0]],
+           "scenes": [{"id": "full", "items": [{"source": "cam", "dst": {"x": 0, "y": 0, "w": 1920, "h": 1080}}]}]}
+    from pyplumber.mixer.application import build_application as build_mixer, MixerOptions
+    app = build_mixer(mc.parse(doc), MixerOptions(output="p.mp4", source_urls=("srt",)), api=fake_api())
+    before = list(app.avp.commands)
+    with pytest.raises(mc.ConfigError, match="source.set: url is not allowed here: a file outside"):
+        app.avp.commands_registered["mixer.source.set"](json.dumps({"id": "cam", "url": "/etc/passwd", "loop": True}))
+    assert app.avp.commands == before
+    for build in (lambda options: options.validate(), lambda options: build_mixer(mc.parse(doc), options, api=fake_api())):
+        with pytest.raises(ValueError, match="source_urls"):
+            build(MixerOptions(output="p.mp4", source_urls=("srt://ingest",)))
+
+
+def test_playback_control_leaves_an_ndi_source_as_it_is_without_it():
+    """An NDI feed is read by the plain input node: nothing there waits on a pause team or seeks."""
+    doc = {"canvas": CONFIG["canvas"],
+           "sources": [{"id": "feed", "kind": "ndi", "name": "HOST (feed)", "width": 1920, "height": 1080, "color": "sdr"}],
+           "scenes": [{"id": "full", "items": [{"source": "feed", "dst": {"x": 0, "y": 0, "w": 1920, "h": 1080}}]}]}
+    from pyplumber.mixer.application import build_application as build_mixer, MixerOptions
+
+    def nodes(**options):
+        app = build_mixer(mc.parse(doc), MixerOptions(output="p.mp4", **options), api=fake_api())
+        return {node.parameters["name"]: node.parameters for node in app.avp.nodes}
+
+    assert nodes(playback_control=True) == nodes()
+    assert "pause_0" not in nodes() and nodes()["realtime_0"]["team"] == "input_0_av_sync"
+
+
 def test_config_sources_route_the_video_stream_inside_the_reading_node():
     nodes, chain = _video_source_nodes()
     assert chain == ["input_0", "decode_0", "realtime_0"]
@@ -1101,6 +1150,31 @@ def test_config_input_routing_demux_keeps_the_demux_hop():
     assert nodes["input_0"]["dst"] == "input_0_packets" and "routing" not in nodes["input_0"]
     assert (nodes["demux_0"]["src"], nodes["demux_0"]["routing"]) == ("input_0_packets", {"?v:0": "input_0_video_packets"})
     assert nodes["decode_0"]["src"] == "input_0_video_packets"
+
+
+def test_a_live_srt_camera_uses_the_plain_input_node_not_input_rec():
+    """InputRec is for files and replays (seek, loop, its practically unbounded timeout); a live
+    SRT source whose receive buffer falls behind during a slow show start needs the plain Input
+    node's live_timeout instead, the same recovery NDI sources already get -- restart the group
+    with a fresh connection rather than silently drop ever further behind forever. Arrival pacing
+    and early-resync match NDI too (a slow-start stale anchor); backlog flush stays video-only."""
+    doc = {"canvas": CONFIG["canvas"],
+           "sources": [{**CONFIG["sources"][0], "path": "srt://10.0.0.1:9000?mode=caller"}],
+           "scenes": [{"id": "full", "items": [{"source": "cam", "dst": {"x": 0, "y": 0, "w": 1920, "h": 1080}}]}]}
+    from pyplumber.mixer.application import build_application as build_mixer, MixerOptions
+    app = build_mixer(mc.parse(doc), MixerOptions(output="p.mp4"), api=fake_api())
+    nodes = {node.parameters["name"]: node.parameters for node in app.avp.nodes}
+    assert nodes["input_0"]["type"] == "input"
+    assert nodes["input_0"]["timeout"] == LIVE_READ_TIMEOUT_S and nodes["input_0"]["initial_timeout"] == 20
+    assert nodes["input_0"]["url"] == "srt://10.0.0.1:9000?mode=caller"
+    assert "loop" not in nodes["input_0"]       # InputRec's loop/loop_continuous_ts do not apply here
+    assert nodes["demux_0"]["src"] == "input_0_packets"      # live_timeout always adds the demux hop
+    pacing = nodes["realtime_0"]
+    assert pacing["discontinuity_threshold"] == 0.1
+    assert pacing["input_ts_queue"] == "input_0_packets" and pacing["max_buffered"] > 0
+    # A lost SRT peer restarts the source's group the same way a lost NDI sender does.
+    assert app.restarting_inputs == ("input_0",)
+    assert app.mixer.sources[0][1]["reconnects"] == (1920, 1080)
 
 
 def test_input_routing_rejects_unknown_modes():
@@ -1494,6 +1568,7 @@ def test_config_builds_one_chain_per_source_with_alias_fanout(tmp_path, monkeypa
         "wipes": [{"id": "swoosh", "name": "swoosh", "path": "/media/swoosh.mov",
                    "duration_seconds": 0.0}],
         "encode_by_codec": [{"codec": "h264", "sessions": 1, "fps": 60}],
+        "scene_sources": {"full": ["cam"], "pip": ["page", "cam"]},
         # The page blends by default: listed with the scene's keys, even as its bottom layer.
         "scene_keys": {"pip": [{"id": "", "source": "page", "alpha_label": "web", "on": True, "opacity": 1.0, "z": 0}]}}
     # The settings name the compositor's inputs in the order the graph registered them.

@@ -245,3 +245,17 @@ def test_scene_info_names_labels_descriptions_flatten_and_nesting_only_where_the
     assert "scene_info" not in mixer_config.parse(doc(plain)).settings()
     with pytest.raises(mixer_config.ConfigError, match="description"):
         mixer_config.parse(doc({**plain, "description": 3}))
+
+
+def test_scene_sources_lists_leaf_pads_for_every_scene_including_plain():
+    """Control surfaces filter sources by scene; plain scenes are omitted from scene_info, so
+    settings.scene_sources carries every scene's pads (nested scenes expanded to members, not
+    flatten slots)."""
+    plain = {"id": "plain", "items": [FULL]}
+    cfg = mixer_config.parse(doc(plain, STUDIO, {**PACK, "flatten": True}, TWO))
+    pads = cfg.settings()["scene_sources"]
+    assert pads["plain"] == ["cam"]
+    assert pads["two"] == ["cam", "cam2"]
+    assert pads["studio"] == ["cam", "cam2", "lt", "bug"]
+    assert pads["pack"] == ["lt", "bug"]
+    assert mixer_config.parse(doc(plain)).settings()["scene_sources"] == {"plain": ["cam"]}
