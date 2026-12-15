@@ -414,7 +414,10 @@ class Source:
     # the next source of that format, instead of destroyed under the driver lock in the middle of
     # the show; the oldest beyond this many more than the show's peak go.
     park_limit: int = 0
-    capture_cadence: str = "continuous"  # browser: "on_change" permits intentional static holds
+    # "on_change": the source sends a picture only when it has a new one, so a held picture is no repeat
+    # of Program (mixer_delivery counts it as a static hold). Browser: optional. NDI: the default, as NDI
+    # is variable-rate (a graphics or screen sender sends nothing while its picture stands still).
+    capture_cadence: str = "continuous"
     has_audio: bool = False        # demux/decode an audio for video, NDI or browser inputs
     extra_ips: str = ""            # ndi: addresses (comma-separated) to find the source at besides mDNS
     # Video with an alpha channel (QuickTime Animation, ProRes 4444, PNG, VP8/VP9 WebM through
@@ -1004,9 +1007,9 @@ def _parse_source(s: Dict[str, Any], where: str, fps: int) -> Source:
             raise ConfigError(f"{where}: deinterlace needs decode_storage cuda, decoded_format (nv12 or p010le) "
                               "and no filter of its own")
         source_filter, filter_format, decoded_format = DEINTERLACE_FILTER, decoded_format, ""
-    cadence = s.get("capture_cadence", "continuous")
-    if cadence not in ("continuous", "on_change") or "capture_cadence" in s and kind != "browser":
-        raise ConfigError(f"{where}: capture_cadence must be continuous or on_change on a browser source")
+    cadence = s.get("capture_cadence", "on_change" if kind == "ndi" else "continuous")
+    if cadence not in ("continuous", "on_change") or "capture_cadence" in s and kind not in ("browser", "ndi"):
+        raise ConfigError(f"{where}: capture_cadence must be continuous or on_change on a browser or NDI source")
     hold_last_frame = s.get("hold_last_frame", True)
     if not isinstance(hold_last_frame, bool) or "hold_last_frame" in s and kind != "browser":
         raise ConfigError(f"{where}: hold_last_frame must be a boolean on a browser source")

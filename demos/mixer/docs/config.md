@@ -98,7 +98,7 @@ One source ID opens one decoder or browser window; scenes and aliases reuse it. 
 | `color` | browser, v210, nv12, p010, ndi | required color contract (`sdr`, `hlg`, `pq`); browser, NV12 and NDI sources must be `sdr`. Optional for `video`: by default the decoded frame tags decide and untagged files are treated as BT.709 SDR |
 | `url`, `width`, `height` | browser | page and the window it is rendered in (all three required) |
 | `fps` | browser | the rate its frames are numbered at, whole or exact NTSC; defaults to the canvas rate. The window paints at the next whole rate |
-| `capture_cadence` | browser | `continuous` (default) checks repeated captures on program; `on_change` records intentional static holds separately. Does not alter capture or pacing |
+| `capture_cadence` | browser, ndi | `continuous` (browser default) checks repeated captures on program; `on_change` (NDI default) records held pictures as static holds instead of repeats. Does not alter capture or pacing |
 | `hold_last_frame` | browser | default `true`: while a failed or crashed page reloads, repeat its last frame. `false` shows Chromium's empty error page (transparent or black) instead |
 | `width`, `height` | video | optional; probed with ffprobe at load when absent |
 | `loop` | both | default `true` |

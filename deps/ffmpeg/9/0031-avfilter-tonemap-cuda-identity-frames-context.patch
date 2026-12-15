@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avplumber patches <patches@local>
+Date: Tue, 8 Dec 2026 15:31:32 +0000
+Subject: [PATCH] avfilter/tonemap_cuda: identity frames keep their pool's
+ frames context alive
+
+In auto mode the filter has a frames context of its own, and puts it on the
+frames it forwards unchanged as well (the input already has the output's
+transfer, depth and chroma layout), so that every frame on the output link
+carries the link's context, which hwdownload among others insists on. It
+did so by dropping the frame's reference to the context it came with. The
+forwarded frame's buffer still belongs to the pool of that first context,
+and a frame's hw_frames_ctx reference is the only thing that keeps a pool's
+context alive while one of its buffers is out: the pool frees its buffers
+through the context (cuda_buffer_free takes it as its opaque pointer).
+
+Once the producer of such a frame let go of its frames context (a decoder
+closed while a consumer still held its last pictures), the context was freed
+with buffers of its pool still referenced. Releasing the last of them then
+ran cuda_buffer_free() on the freed context: a read of freed memory, which
+crashed in cuda_buffer_free() or jumped through a stale CUDA function table
+once that memory had been reused.
+
+Keep the link's context on forwarded frames, and have each of their buffers
+hold the original buffer together with a reference to the context it came
+with, released in that order. The data pointer and size are the original's;
+the buffer is writable only if the original was referenced by this frame
+alone. No device memory is copied.
+---
+ libavfilter/vf_tonemap_cuda.c | 75 +++++++++++++++++++++++++++++++----
+ 1 file changed, 67 insertions(+), 8 deletions(-)
+
+diff --git a/libavfilter/vf_tonemap_cuda.c b/libavfilter/vf_tonemap_cuda.c
+index 5680103..0a793e3 100644
+--- a/libavfilter/vf_tonemap_cuda.c
++++ b/libavfilter/vf_tonemap_cuda.c
+@@ -30,6 +30,7 @@
+ #include "libavutil/hwcontext.h"
+ #include "libavutil/hwcontext_cuda_internal.h"
+ #include "libavutil/internal.h"
++#include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/pixdesc.h"
+ 
+@@ -448,6 +449,68 @@ static int resolve_transfer(AVFilterContext *ctx, const AVFrame *in)
+     return transfer;
+ }
+ 
++/* What a forwarded frame's buffer becomes: the buffer itself and the frames
++ * context whose pool it belongs to, released in that order. */
++typedef struct ForwardedBuffer {
++    AVBufferRef *buf;
++    AVBufferRef *frames_ctx;
++} ForwardedBuffer;
++
++static void forwarded_buffer_free(void *opaque, uint8_t *data)
++{
++    ForwardedBuffer *fwd = opaque;
++
++    av_buffer_unref(&fwd->buf);
++    av_buffer_unref(&fwd->frames_ctx);
++    av_free(fwd);
++}
++
++/**
++ * Put the filter's frames context on a frame that is forwarded unchanged.
++ *
++ * The frame's buffers stay in the pool of the context the frame came with,
++ * and a pool frees its buffers through that context (cuda_buffer_free), so
++ * the frame must go on holding it after its producer is gone. Each buffer is
++ * replaced by one that owns the original and a reference to that context.
++ * Data pointer and size are the original's, and no device memory is copied.
++ */
++static int tonemap_cuda_forward(TonemapCUDAContext *s, AVFrame *in)
++{
++    AVBufferRef *frames_ctx;
++
++    if (!in->hw_frames_ctx || in->hw_frames_ctx->data == s->frames_ctx->data)
++        return 0;
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(in->buf) && in->buf[i]; i++) {
++        ForwardedBuffer *fwd = av_mallocz(sizeof(*fwd));
++        AVBufferRef *buf = NULL;
++
++        if (!fwd)
++            return AVERROR(ENOMEM);
++        fwd->frames_ctx = av_buffer_ref(in->hw_frames_ctx);
++        // Writable only if the original was this frame's alone: from here on
++        // it is reachable through the new buffer only.
++        if (fwd->frames_ctx)
++            buf = av_buffer_create(in->buf[i]->data, in->buf[i]->size,
++                                   forwarded_buffer_free, fwd,
++                                   av_buffer_is_writable(in->buf[i]) ? 0 : AV_BUFFER_FLAG_READONLY);
++        if (!buf) {
++            av_buffer_unref(&fwd->frames_ctx);
++            av_free(fwd);
++            return AVERROR(ENOMEM);
++        }
++        fwd->buf   = in->buf[i];
++        in->buf[i] = buf;
++    }
++
++    frames_ctx = av_buffer_ref(s->frames_ctx);
++    if (!frames_ctx)
++        return AVERROR(ENOMEM);
++    av_buffer_unref(&in->hw_frames_ctx);
++    in->hw_frames_ctx = frames_ctx;
++    return 0;
++}
++
+ static int tonemap_cuda_filter_frame(AVFilterLink *link, AVFrame *in)
+ {
+     AVFilterContext *ctx = link->dst;
+@@ -477,16 +540,12 @@ static int tonemap_cuda_filter_frame(AVFilterLink *link, AVFrame *in)
+             in->colorspace      = hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
+             in->color_range     = AVCOL_RANGE_MPEG;
+         }
+-        // Auto mode has a stable output pool even when frame transfers change.
+-        // CUDA buffers remain owned by in->buf; only the compatible pool tag
+-        // changes, so identity frames still require no device copy.
++        // Auto mode has a stable output pool even when frame transfers change:
++        // identity frames take the link's frames context without a device copy.
+         if (s->frames_ctx) {
+-            av_buffer_unref(&in->hw_frames_ctx);
+-            in->hw_frames_ctx = av_buffer_ref(s->frames_ctx);
+-            if (!in->hw_frames_ctx) {
+-                ret = AVERROR(ENOMEM);
++            ret = tonemap_cuda_forward(s, in);
++            if (ret < 0)
+                 goto fail;
+-            }
+         }
+         return ff_filter_frame(outlink, in);
+     }

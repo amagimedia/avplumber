@@ -179,6 +179,30 @@ the show like a video file's. The source never loops; when the sender is lost th
 `assume_video_format` with `ignore_eof` at the declared size before its fan-out, as for MXL, keeps that
 restart's EOF from ending a program that shows only NDI sources.
 
+NDI defaults to `"capture_cadence": "on_change"`. A single picture is enough
+to start a video-only graphic. After startup, silence can last indefinitely
+while the SDK reports a connection. After ten seconds continuously disconnected,
+the input fails so its group opens a new receiver by name. A fatal read error
+fails immediately. For a camera set `"capture_cadence": "continuous"` to
+restart after two seconds without packets, even with a connection.
+
+The input node's `ndi_status` object reports the SDK connection, video frame
+and drop totals, reconnects and monotonic sample and opening times in microseconds.
+The totals start over with each receiver. Python callers can use
+`node.tryGetObject("ndi_status")` to skip a busy node. Missing or stale samples
+return `None`. A connected sender that stops rendering looks like an idle graphic.
+
+To exercise the receiver with a local test sender, use an isolated container
+with NDI enabled, the patched FFmpeg libraries and SDK on the loader path,
+and networking disabled outside loopback. Run from the repository root.
+
+```sh
+NDI=/opt/ndi/6.4
+cc -std=gnu11 -I"$NDI/include" tests/smoke_ndi_receiver.c -o /tmp/ndi-smoke \
+  $(pkg-config --cflags --libs libavdevice libavformat libavcodec libavutil) -L"$NDI/lib" -lndi
+/tmp/ndi-smoke
+```
+
 ## Alpha inputs
 
 A source with `"alpha": true` (or an `alpha` object, see `demos/mixer/docs/config.md`) keeps its own
@@ -931,8 +955,14 @@ capture identities for that source, without retaining pixel buffers. Set
 
 Browser sources default to `capture_cadence: "continuous"`. Declare
 `"on_change"` for intentional static pages: reused captures then appear only as
-`static_holds`, while skipped new captures still count. The mixer never infers a
-static page from a stopped producer. The demo generator declares its static
+`static_holds`, while skipped new captures still count. NDI sources default to
+`"on_change"`: NDI is variable-rate, and a graphics sender sends nothing while
+its picture stands still, so the picture Program holds then is the source's, not
+a Program repeat. Declare `"continuous"` on an NDI camera whose stalls should
+count as repeats. An on-change source keeps its native period, so a faster
+source's rate conversion is still no loss, and after a hold at most one output
+tick's worth of captures may be skipped without counting. The mixer never infers
+a static page from a stopped producer. The demo generator declares its static
 preset automatically. The CUDA transition filter needs the source-metadata
 patch in the bundled FFmpeg series to preserve both inputs' identities.
 

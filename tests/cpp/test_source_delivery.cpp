@@ -37,6 +37,27 @@ int main() {
     assert(d.counts().at("static").static_holds == 1);
     d.observe(2 * period, period, {{"static", {{1, 2, 0}}}});
     assert(d.counts().at("static").dropped == 1); // Static pages can still lose real changes.
+    {   // An on-change 50p source (numbered on arrival) on a 25p program: an NDI graphics sender.
+        SourceDelivery g;
+        g.setOnChange({"gfx"});
+        const int64_t out = 2 * int64_t(period);
+        auto tick = [&](int64_t t, uint64_t number) { g.observe(t * out, out, {{"gfx", {{1, number, period}}}}); };
+        tick(0, 10); tick(1, 12); tick(2, 14);   // Every other picture by rate conversion: no loss.
+        for (int64_t t = 3; t < 9; ++t) tick(t, 14);  // The sender sends nothing: held, no repeat.
+        assert(g.counts().at("gfx").repeats == 0 && g.counts().at("gfx").static_holds == 6);
+        tick(9, 15);                              // It sends again: nothing was lost.
+        assert(g.counts().at("gfx").dropped == 0);
+        tick(10, 19);                             // Four in one tick: two beyond the conversion.
+        assert(g.counts().at("gfx").dropped == 2);
+        for (int64_t t = 11; t < 20; ++t) tick(t, 19);
+        tick(20, 21);                             // A long hold allows no more than one tick's worth.
+        assert(g.counts().at("gfx").dropped == 2);
+        tick(21, 25);
+        assert(g.counts().at("gfx").dropped == 4);
+        d.observe(0, out, {{"gfx", {{1, 0, period}}}});   // Not on change in this delivery: repeats.
+        d.observe(out, out, {{"gfx", {{1, 0, period}}}});
+        assert(d.counts().at("gfx").repeats == 1 && d.counts().at("gfx").static_holds == 0);
+    }
     d.reset();
     const int64_t output_period = 33333333;
     for (uint64_t tick = 0; tick < 30; ++tick)
