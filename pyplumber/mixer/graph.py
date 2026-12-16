@@ -555,13 +555,20 @@ class MixerGraphBuilder:
         scene: str,
         wipe_file: str,
         duration_sec: Optional[float] = None,
+        hold: Optional[Dict[str, float]] = None,
     ) -> None:
-        """Media wipe to *scene* using *wipe_file* (must have alpha channel)."""
+        """Media wipe to *scene* using *wipe_file* (must have alpha channel).
+
+        *hold* ``{"at": progress, "sec": seconds}`` holds the clip on its frame at progress
+        ``at`` (in (0, 1)) for ``sec`` and ends the take that much later; it needs the clip
+        cache and an explicit duration. None or ``sec`` 0: no hold."""
         if not self.enable_wipe:
             raise RuntimeError("Wipe subgraph not enabled (pass enable_wipe=True)")
         cmd: Dict[str, Any] = {"mixer": self.name, "scene": scene, "wipe_file": wipe_file}
         if duration_sec is not None:
             cmd["duration_sec"] = duration_sec
+        if hold is not None:
+            cmd["hold"] = {"at": float(hold["at"]), "sec": float(hold["sec"])}
         self.avp.executeCommandsFromString(f"mixer.wipe {json.dumps(cmd)}")
         self._current_pgm = scene
 

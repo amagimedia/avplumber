@@ -501,6 +501,22 @@ def test_cached_wipe_chain_runs_from_startup_parked_and_is_never_stopped(native_
     assert engine.nodes["mixer_" + clipcache.CACHE_NODE]["src"] == "mixer_" + clipcache.CACHE_INPUT_EDGE
 
 
+def test_a_held_wipe_request_reaches_the_engine_whole_and_no_hold_sends_none(native_boundary):
+    # mixer.wipe "hold" (src/avplumber.cpp): the plateau's progress and length go as given; without
+    # a hold the command is the one sent before holds existed, byte for byte.
+    app = application(native_boundary, fps=50, wipe_cache_mb=256, wipe_file="/media/wipe.mov")
+    app.start()
+    events = app.avp.events
+    app.mixer.wipe("fullscreen_1", "/media/wipe.mov", duration_sec=1.2, hold={"at": 0.35, "sec": 0.36})
+    app.mixer.wipe("fullscreen_0", "/media/wipe.mov", duration_sec=1.2)
+    held, plain = [e for e in events if e.startswith("mixer.wipe {")][-2:]
+    assert json.loads(held.partition(" ")[2]) == {
+        "mixer": "mixer", "scene": "fullscreen_1", "wipe_file": "/media/wipe.mov", "duration_sec": 1.2,
+        "hold": {"at": 0.35, "sec": 0.36}}
+    assert plain == ('mixer.wipe {"mixer": "mixer", "scene": "fullscreen_0", '
+                     '"wipe_file": "/media/wipe.mov", "duration_sec": 1.2}')
+
+
 @pytest.mark.parametrize("fps, delay_ms", [(25, 40), (30, 1000 / 30), (50, 40), (60, 1000 / 30)])
 def test_a_scrubbed_wipe_clip_is_pushed_one_frame_before_the_overlay_deadline(native_boundary, fps, delay_ms):
     # As late as the overlay can still draw it: a lever wipe follows the T-bar as soon as a mix does.

@@ -5,9 +5,14 @@
 namespace avp::mixer {
 
 void MixerOrchestrator::wipe(const std::string& scene_name, const std::string& wipe_file, double duration_sec,
-                             double switch_at) {
+                             double switch_at, std::optional<WipeHold> hold) {
     if (!std::isfinite(duration_sec) || duration_sec <= 0) throw Error("mixer: invalid wipe duration");
     if (!(switch_at > 0 && switch_at < 1)) throw Error("mixer: wipe switch_at must be between 0 and 1");
+    if (hold) {
+        if (!(hold->at > 0 && hold->at < 1)) throw Error("mixer: wipe hold.at must be between 0 and 1");
+        if (!std::isfinite(hold->sec) || hold->sec < 0) throw Error("mixer: wipe hold.sec must be >= 0");
+        if (hold->sec == 0) hold.reset();   // no hold: the wipe exactly as without one
+    }
     avp::timeline::mark("wipe pressed: " + scene_name);
     const auto check = [&] {
         if (!state_->scenes.count(scene_name)) throw Error("mixer: unknown scene: " + scene_name);
@@ -17,6 +22,10 @@ void MixerOrchestrator::wipe(const std::string& scene_name, const std::string& w
     {
         std::lock_guard<std::mutex> lock(state_->mutex);
         check();
+        // Decoding per take plays the clip at its own rate: nothing could hold it, and a wipe ending
+        // before the art it must cover does would show that art. Refused, as an uncached clip is.
+        if (hold && !state_->wipeChainStaysRunning())
+            throw Error("mixer: wipe hold needs the clip cache (mixer.init wipe_cache_store)");
         if (actOnTransitionOnAir(scene_name, MixerState::TransitionMode::Wipe)) return;
         if (!state_->wipeChainStaysRunning()) {
             // Decoding per take, the previous clip's decoder must stop first, which joins its
@@ -38,11 +47,12 @@ void MixerOrchestrator::wipe(const std::string& scene_name, const std::string& w
             nodes_->instanceData(), state_->wipe_cache_store)->unavailable(wipe_file);
         if (!why.empty()) throw Error("mixer: wipe clip unavailable: " + wipe_file + ": " + why);
     }
-    armWipe(scene_name, wipe_file, duration_sec, switch_at);
+    armWipe(scene_name, wipe_file, duration_sec, switch_at, hold);
 }
 
 void MixerOrchestrator::armWipe(const std::string& scene_name, const std::string& wipe_file,
-                                std::optional<double> duration_sec, double switch_at) {
+                                std::optional<double> duration_sec, double switch_at,
+                                std::optional<WipeHold> hold) {
     try {
         beginTake(scene_name, MixerState::TransitionMode::Wipe, /*at_staged_tick=*/false);
         state_->wipe_switch_at = switch_at;
@@ -71,8 +81,17 @@ void MixerOrchestrator::armWipe(const std::string& scene_name, const std::string
                 // The player pushes the first tick scrub_delay after it begins, long after this change.
                 FadeRequest run{state_->wipe_first_ns / 1000000, *duration_sec, !state_->pgm_is_slot_a};
                 run.time_floor_ms = run.start_ms;
-                state_->scheduleTake(run, false);
-                applyTakeSchedule();
+                // A hold's plateau and release go now, each to the player and the take alike: the
+                // take ends where the picture's exit does (selectWipe), never a hold earlier.
+                const std::vector<FadeRequest> changes = heldWipeRequests(run, hold);
+                for (const FadeRequest& change : changes) {
+                    state_->scheduleTake(change, false);
+                    applyTakeSchedule();
+                }
+                if (changes.size() == 2)
+                    state_->held_wipe = {state_->transition_generation.load(), *hold,
+                                         *changes.front().time_ceiling_ms * 1000000,
+                                         *changes.back().time_floor_ms * 1000000};
             }
         } else {
             // wipe() waited for it unlocked; at once now unless another client's wipe started it.
@@ -89,7 +108,9 @@ void MixerOrchestrator::armWipe(const std::string& scene_name, const std::string
         // never take or set state_->take_curve, which stays whatever a previous crossfade left
         // it at) -- its audio progress (selectWipe's rampAt()/linear clamp) is unrelated to
         // fade_curve.hpp's easing and is not itself eased.
-        emitTransitionStart("wipe", state_->take_duration_ns, FadeCurve::Linear, state_->take_manual,
+        // A held wipe lasts its clip's duration plus the hold; take_duration_ns stays the rate.
+        const int64_t hold_ns = state_->wipeHold() ? state_->held_wipe.release_ns - state_->held_wipe.plateau_ns : 0;
+        emitTransitionStart("wipe", state_->take_duration_ns + hold_ns, FadeCurve::Linear, state_->take_manual,
                             state_->take_received_ns);
     } catch (...) {
         abortTransition(state_->transition_generation);

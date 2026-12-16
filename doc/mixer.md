@@ -946,6 +946,14 @@ The background and associated keys switch together here. The default is 0.5.
 For example, use 0.7 to switch on zero-based frame 42 of a 60-frame clip
 playing at its native rate. This leaves the animation speed and duration unchanged.
 
+`mixer.wipe` with the clip cache also accepts an optional `"hold": {"at": 0.35, "sec": 1.2}`.
+The clip runs at its rate to progress `at` (the held frame's index over the clip's frame count),
+stays on that frame for `sec`, then plays its exit; the take ends `sec` later than without it.
+The clip player and the take follow one schedule, so the exit is never cut short, and the scene
+switches at `switch_at` progress as usual. AUTO pressed again ignores a held wipe on air; a CUT
+still completes it. Absent, null or `sec` 0: no hold. Decoding per take refuses a hold.
+`mixer.status` shows `wipe_hold` while one is on air.
+
 Cut, Fade and transparent media-file Wipe are supported. Fade uses the permanent
 CUDA transition filter. The media wipe graph is predeclared. Decoding per take,
 the orchestrator starts it on the selected clip and stops it after the wipe.

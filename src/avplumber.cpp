@@ -1157,7 +1157,8 @@ public:
                                                                        req.value("unmatched", std::string("fade")));
         };
 
-        // mixer.wipe {"mixer":"mixer","scene":"scene_name","wipe_file":"/path/with spaces.mov","duration_sec":2.0}
+        // mixer.wipe {"mixer":"mixer","scene":"scene_name","wipe_file":"/path/with spaces.mov","duration_sec":2.0,
+        //             "hold":{"at":0.4,"sec":1.2}}   (hold optional)
         commands_["mixer.wipe"] = [this, mixerOrchestrator, mixerJsonRequest](ClientStream &cs, std::string &arg) {
             json req = mixerJsonRequest("mixer.wipe", arg);
             std::string mixer_name = req.at("mixer").get<std::string>();
@@ -1170,8 +1171,17 @@ public:
                 duration_sec = probeMediaDurationSec(wipe_file);
             if (duration_sec <= 0)
                 throw Error("mixer.wipe: duration_sec must be > 0");
+            // "hold": {"at": progress of the held frame in (0, 1), "sec": its hold >= 0}; null,
+            // absent or sec 0: none (MixerOrchestrator::wipe validates it).
+            std::optional<avp::mixer::WipeHold> hold;
+            if (req.contains("hold") && !req.at("hold").is_null()) {
+                const json& h = req.at("hold");
+                if (!h.is_object() || !h.contains("at") || !h.contains("sec"))
+                    throw Error("mixer.wipe: hold must be {\"at\": <float>, \"sec\": <float>}");
+                hold = avp::mixer::WipeHold{h.at("at").get<double>(), h.at("sec").get<double>()};
+            }
             auto orch = mixerOrchestrator(mixer_name);
-            orch.wipe(scene_name, wipe_file, duration_sec, req.value("switch_at", avp::mixer::kWipeSwitchAt));
+            orch.wipe(scene_name, wipe_file, duration_sec, req.value("switch_at", avp::mixer::kWipeSwitchAt), hold);
         };
 
         // mixer.wipe.warmup {"mixer":"mixer","wipe_file":"/path/wipe.mov","timeout_ms":30000}:

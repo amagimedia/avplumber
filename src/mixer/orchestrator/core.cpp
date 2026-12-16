@@ -255,6 +255,9 @@ Parameters MixerOrchestrator::status() const {
     s["transition_manual"] = state_->take_manual;
     s["transition_progress"] = state_->take_progress;
     s["transition_duration_ms"] = state_->take_duration_ns / 1000000;
+    if (const auto* held = state_->wipeHold())
+        s["wipe_hold"] = {{"at", held->hold.at}, {"sec", held->hold.sec},
+                          {"plateau_ns", held->plateau_ns}, {"release_ns", held->release_ns}};
     s["lever"] = {{"position", state_->lever.position()}, {"origin", state_->lever.origin()},
                   {"engaged", state_->lever.engaged()}};
     // Stall counters of both slot compositors, which take turns on program. Each
