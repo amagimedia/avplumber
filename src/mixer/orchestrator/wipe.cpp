@@ -3,8 +3,10 @@
 
 namespace avp::mixer {
 
-void MixerOrchestrator::wipe(const std::string& scene_name, const std::string& wipe_file, double duration_sec) {
+void MixerOrchestrator::wipe(const std::string& scene_name, const std::string& wipe_file, double duration_sec,
+                             double switch_at) {
     if (!std::isfinite(duration_sec) || duration_sec <= 0) throw Error("mixer: invalid wipe duration");
+    if (!(switch_at > 0 && switch_at < 1)) throw Error("mixer: wipe switch_at must be between 0 and 1");
     avp::timeline::mark("wipe pressed: " + scene_name);
     const auto check = [&] {
         if (!state_->scenes.count(scene_name)) throw Error("mixer: unknown scene: " + scene_name);
@@ -28,13 +30,14 @@ void MixerOrchestrator::wipe(const std::string& scene_name, const std::string& w
     std::lock_guard<std::mutex> lock(state_->mutex);
     check();   // another client may have changed the show meanwhile
     if (actOnTransitionOnAir(scene_name, MixerState::TransitionMode::Wipe)) return;
-    armWipe(scene_name, wipe_file, duration_sec);
+    armWipe(scene_name, wipe_file, duration_sec, switch_at);
 }
 
 void MixerOrchestrator::armWipe(const std::string& scene_name, const std::string& wipe_file,
-                                std::optional<double> duration_sec) {
+                                std::optional<double> duration_sec, double switch_at) {
     try {
         beginTake(scene_name, MixerState::TransitionMode::Wipe, /*at_staged_tick=*/false);
+        state_->wipe_switch_at = switch_at;
         state_->take_received_ns = monotonicNs();
         state_->take_duration_ns = int64_t(duration_sec.value_or(0) * 1000000000);
         state_->take_deadline_ns = monotonicNs() + kWipeReadyTimeoutMs * 1000000;
@@ -105,7 +108,7 @@ int MixerOrchestrator::selectWipe(const std::vector<const av::VideoFrame*>& fram
                 // The keys going with the lever's wipe switch where its background does, both ways.
                 // Its clip followed the lever below the switch point (leverTo) and goes on to the
                 // lever's position from a tick the program selector has not decided yet.
-                startTakeClock(overlay, state_->take_duration_ns, FadeCurve::Linear, kWipeSwitchAt);
+                startTakeClock(overlay, state_->take_duration_ns, FadeCurve::Linear, state_->wipe_switch_at);
                 if (state_->take_manual && state_->take_lever > kLeverWipeArmedAt) moveLever(state_->take_lever, std::nullopt);
                 else clampTakeClock();
             }

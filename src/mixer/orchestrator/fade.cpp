@@ -383,7 +383,8 @@ int MixerOrchestrator::selectProgram(const std::vector<const av::VideoFrame*>& f
         // of a tick, whichever slot's comes first; the keys follow on the same schedule (TakeClock).
         const int program = state_->pgmSourceSwitcherIndex();
         const auto background = wipeBackground(state_->take_schedule, state_->wipe_switched, pts(program),
-                                               target_pts, destinationReady(frames[target]), last_ns);
+                                               target_pts, destinationReady(frames[target]), last_ns,
+                                               state_->wipe_switch_at);
         if (background.preview != state_->wipe_switched) {
             state_->wipe_switched = background.preview;
             applySceneControls(background.preview ? state_->scenes.at(state_->transition_scene_name)
@@ -394,7 +395,7 @@ int MixerOrchestrator::selectProgram(const std::vector<const av::VideoFrame*>& f
     } else if (mode == MixerState::TransitionMode::Wipe &&
                state_->take_phase == MixerState::TakePhase::Wipe && !state_->wipe_switched &&
                destinationReady(frames[target]) && target_pts >= last_ns &&
-               target_pts >= state_->take_start_ns + state_->take_duration_ns / 2) {
+               target_pts >= state_->take_start_ns + std::llround(state_->take_duration_ns * state_->wipe_switch_at)) {
         state_->wipe_switched = true;
         // The keys going with a wipe clip switch where the background does, under the clip.
         startTakeClock(target_pts == last_ns

@@ -270,6 +270,7 @@ struct MixerState : public InstanceShared<MixerState> {
     int64_t take_start_ns = 0;
     int64_t take_duration_ns = 0;
     int64_t wipe_first_ns = 0;
+    double wipe_switch_at = kWipeSwitchAt;
     bool wipe_switched = false;
     bool destination_ready = false;
     FadeCurve take_curve = FadeCurve::Linear;

@@ -60,11 +60,12 @@ struct WipeBackground {
     bool emit;      // its slot's head goes out
 };
 inline WipeBackground wipeBackground(const RampHistory& schedule, bool preview, int64_t program_ns,
-                                     int64_t preview_ns, bool preview_ready, int64_t last_ns) {
+                                     int64_t preview_ns, bool preview_ready, int64_t last_ns,
+                                     double switch_at = kWipeSwitchAt) {
     const auto current = [&](int64_t pts_ns) { return pts_ns >= last_ns ? pts_ns : int64_t(0); };
     const int64_t tick_ns = std::max(current(program_ns), current(preview_ns));
     if (tick_ns == 0) return {preview, false};
-    const auto past = [&](int64_t pts_ns) { return rampAt(schedule, pts_ns) >= kWipeSwitchAt; };
+    const auto past = [&](int64_t pts_ns) { return rampAt(schedule, pts_ns) >= switch_at; };
     const bool wanted = past(tick_ns);
     if (wanted != preview && (!wanted || (preview_ready && preview_ns >= last_ns))) preview = wanted;
     const int64_t head_ns = preview ? preview_ns : program_ns;

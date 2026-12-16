@@ -578,9 +578,32 @@ void movedWhileLanding() {
     }
 }
 
+void timedWipeSwitch() {
+    const TickGrid grid{av::Rational(50, 1)};
+    const auto offsets = clipOffsets(50, 60);
+    constexpr int64_t start = 1000000000, tick = 20000000, length = 60 * tick;
+    for (int first : {30, 42}) {
+        const double point = first / 60.0;
+        const auto clock = TakeClock{}.next(start, length, FadeCurve::Linear, point);
+        bool preview = false;
+        for (int i = 0; i < 60; ++i) {
+            const auto t = start + i * tick;
+            assert(frameAt(offsets, length, rampAt(clock.schedule, t), grid) == size_t(i));
+            const auto bg = wipeBackground(clock.schedule, preview, t, t, true, t - tick, point);
+            assert(bg.emit && bg.preview == (i >= first));
+            assert(clock.progress(t) == (bg.preview ? 1.0 : 0.0));
+            preview = bg.preview;
+        }
+        const auto t = start + first * tick;
+        assert(!wipeBackground(clock.schedule, false, t, t, false, t - tick, point).preview);
+        assert(!wipeBackground(clock.schedule, true, t, t, true, t, point).emit);
+    }
+}
+
 }  // namespace
 
 int main() {
+    timedWipeSwitch();
     frameMath();
     anchors();
     background();
