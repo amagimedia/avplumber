@@ -1,5 +1,6 @@
 #include <chrono>
 #include "node_common.hpp"
+#include "udp_output.hpp"
 #include <atomic>
 #include <fstream>
 #include "../ClockOrigin.hpp"
@@ -137,6 +138,7 @@ protected:
                 // the whole show four times. Any other protocol's ENOMEM is an error like the rest.
                 const auto *code = dynamic_cast<const std::system_error *>(&e);
                 if (udp_ && code && code->code().value() == AVERROR(ENOMEM)) {
+                    if (octx_.raw()) avp::resumeUdpAfterOverflow(octx_.raw()->pb);
                     ++queue_full_drops_;
                     const auto now = std::chrono::steady_clock::now();
                     if (now - queue_full_logged_ >= std::chrono::seconds(1)) {
