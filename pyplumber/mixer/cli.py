@@ -292,7 +292,8 @@ def parse_args(argv: list[str] | None = None) -> GraphOptions:
         help="What a wipe becomes when a frame cannot be compressed: raw frames (default), or none: "
              "the clip is unavailable (reported, a take of it refused) and the show starts without it")
     add("--wipe-cache-headroom-mb", type=float, default=GraphOptions.wipe_cache_headroom_mb,
-        help="Free GPU memory the wipe cache must leave when it allocates (default: none)")
+        help="Free GPU memory the wipe cache must leave when it allocates (default: none; "
+             "1024 with --wipe-cache-fallback none, whose budget is the library's own size)")
     add("--wipe-cache-mb", type=float, default=GraphOptions.wipe_cache_mb,
         help="GPU wipe cache budget in MiB (default: 640; 0 decodes on each take)")
     add("--webui-url", default="", help="Register the graph with an AVPlumber web UI, e.g. http://127.0.0.1:22222")

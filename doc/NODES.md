@@ -216,8 +216,11 @@ Both storage formats preserve every tick, including fully transparent frames.
     `cache_format=nvjpeg`): the clip fails whole at that frame. It holds no
     frames and no memory, nothing is ever kept raw, no other clip is
     evicted to make room (a clip over `budget_mb` fails instead), and a
-    take of it is refused with the reason
-    (`mixer.wipe` and the lever: `mixer: wipe clip unavailable: <path>: <reason>`).
+    take of it is refused before it begins, with the reason: `mixer.wipe`
+    fails with `mixer: wipe clip unavailable: <path>: <reason>`, the lever
+    with `mixer: the lever wipes only cached clips, not <path>: <reason>`.
+    The reason is `failed to cache at frame <n>: <error>`, `not cached` or
+    `still loading`.
 -   `vram_headroom_mb` (default 0): free device memory a new allocation of
     the cache must leave; a clip that would take it fails (`none`) or is
     not cached (`raw`).

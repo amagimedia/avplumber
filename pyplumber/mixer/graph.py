@@ -1040,7 +1040,10 @@ class MixerGraphBuilder:
             self.avp.addNode(ClipCache(clipcache.cache_node(
                 name=self._n("wipe_cache"), src=self._e("wipe_rt_out"),
                 dst=self._e("wipe_cached"), group=wipe_group, fps=fps_str,
-                budget_mb=self.cache_wipes_mb, cache_format=self.wipe_cache_format,
+                # Under fallback "none" the budget is the library's own size, bounded by the
+                # free VRAM the cache must leave (wipe_cache_headroom_mb); nothing is evicted.
+                budget_mb=0 if self.wipe_cache_fallback == "none" else self.cache_wipes_mb,
+                cache_format=self.wipe_cache_format,
                 fallback=self.wipe_cache_fallback, vram_headroom_mb=self.wipe_cache_headroom_mb,
                 scrub_delay_ms=max(0.0, self.latency_ms - 1000 * self.fps_den / self.fps_num))))
             clip_edge = self._e("wipe_cached")

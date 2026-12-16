@@ -1809,6 +1809,12 @@ def test_wipe_cache_fallback_defaults_to_raw_and_none_needs_nvjpeg():
         clipcache.cache_node(**params, fallback="none")
     with pytest.raises(ValueError, match="fallback"):
         clipcache.cache_node(**params, cache_format="nvjpeg", fallback="jpeg")
+    with pytest.raises(ValueError, match="budget of 0"):
+        clipcache.cache_node(**params, budget_mb=0)
+    assert clipcache.cache_node(**params, cache_format="nvjpeg", fallback="none", budget_mb=0)["budget_mb"] == 0
+    build_application(parse_args([*args, "--wipe-cache-format", "nvjpeg", "--wipe-cache-fallback", "none"]),
+                      api=fake_api())
+    assert FakeMixer.instances[-1].parameters["wipe_cache_headroom_mb"] == 1024
     with pytest.raises(ValueError, match="wipe-cache-fallback none requires"):
         GraphOptions(inputs=("a.mp4",), output="p.mp4", wipe_cache_fallback="none").validate()
 

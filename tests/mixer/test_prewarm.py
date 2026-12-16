@@ -516,6 +516,22 @@ def test_a_wipe_evicted_by_a_later_wipe_fails_the_start(native_boundary):
     assert app.avp.loaded_clips == ["/media/wipe.mov", "/media/second.mov"] and not app.avp.ready
 
 
+def test_a_strict_wipe_cache_starts_without_a_failed_clip_and_names_it(native_boundary):
+    app = application(native_boundary, wipe_cache_mb=256, wipe_file="/media/wipe.mov",
+                      wipe_cache_format="nvjpeg", wipe_cache_fallback="none")
+    node = app.avp.nodes["mixer_wipe_cache"]
+    # The budget is the library's own size, bounded by the free VRAM the cache must leave.
+    assert (node["fallback"], node["budget_mb"], node["vram_headroom_mb"]) == ("none", 0, 1024)
+    app.wipe_files = ("/media/second.mov",)
+    app.avp.wipes.script = [{"decoded": 120, "cached": 120},
+                            {"decoded": 120, "cached": 0,
+                             "failed": {"frame": 7, "error": "nvJPEG rejected the cached bitstream, status 3"}}]
+    app.start()
+    assert app.avp.ready
+    assert app.avp.loaded_clips == ["/media/wipe.mov", "/media/second.mov"]   # never loaded twice
+    assert app.wipe_cache_unavailable == {"/media/second.mov": "frame 7: nvJPEG rejected the cached bitstream, status 3"}
+
+
 @pytest.mark.parametrize("cache_mb, store", [(0, None), (256, "clips")])
 def test_mixer_init_names_the_wipe_cache_store_only_when_caching(native_boundary, cache_mb, store):
     # mixer.status reports the store it is given; without one it has no wipe_cache.

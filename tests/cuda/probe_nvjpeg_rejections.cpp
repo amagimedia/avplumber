@@ -13,12 +13,17 @@
 //   CLIP_FRAMES  frames per clip: the slab arena restarts as on a new load
 //   HELD         stored frames kept alive at once (device memory churn)
 // Prints one JSON line per 500 frames and a final line with "done".
+// Environment: PROBE_PRIMARY_CTX=1 uses the device's primary context (FFmpeg's
+// primary_ctx; the engine creates its own); PROBE_BG=1 adds 8 MiB copies and
+// memsets on another stream of the same context, every 5 ms.
 #ifdef PROBE_CONTROL_HEADER
 #include PROBE_CONTROL_HEADER
 #else
 #include "NvjpegCache.hpp"
 #endif
+#include <atomic>
 #include <deque>
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <sys/mman.h>
@@ -49,7 +54,35 @@ int main(int argc, char** argv) {
 
     if (cuInit_drvapi(0, __CUDA_API_VERSION) != CUDA_SUCCESS) { std::cerr << "cuInit failed\n"; return 2; }
     AVBufferRef* device = nullptr;
-    if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, "0", nullptr, 0) < 0) return 2;
+    AVDictionary* options = nullptr;
+    const bool primary = getenv("PROBE_PRIMARY_CTX") && std::string(getenv("PROBE_PRIMARY_CTX")) == "1";
+    if (primary) av_dict_set(&options, "primary_ctx", "1", 0);
+    if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, "0", options, 0) < 0) return 2;
+    av_dict_free(&options);
+    const CUcontext cuda = static_cast<AVCUDADeviceContext*>(
+        reinterpret_cast<AVHWDeviceContext*>(device->data)->hwctx)->cuda_ctx;
+    std::atomic<bool> stop{false};
+    std::thread background;
+    const bool bg = getenv("PROBE_BG") && std::string(getenv("PROBE_BG")) == "1";
+    if (bg) background = std::thread([&] {
+        cuCtxPushCurrent(cuda);
+        CUstream s;
+        CUdeviceptr a, b;
+        cuStreamCreate(&s, 1);
+        cuMemAlloc(&a, 8u << 20);
+        cuMemAlloc(&b, 8u << 20);
+        while (!stop) {
+            cuMemcpyDtoDAsync(b, a, 8u << 20, s);
+            cuMemsetD2D32Async(a, 4096, 7, 1024, 512, s);
+            cuStreamSynchronize(s);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        cuMemFree(a);
+        cuMemFree(b);
+        cuStreamDestroy(s);
+        CUcontext old;
+        cuCtxPopCurrent(&old);
+    });
     AVBufferRef* pool = av_hwframe_ctx_alloc(device);
     auto* ctx = reinterpret_cast<AVHWFramesContext*>(pool->data);
     ctx->width = width;
@@ -72,7 +105,7 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     auto report = [&](bool done) {
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::cout << "{\"arm\":\"" << arm << "\",\"frames\":" << stored + rejected + other
+        std::cout << "{\"arm\":\"" << arm << "\",\"primary_ctx\":" << primary << ",\"bg\":" << bg << ",\"frames\":" << stored + rejected + other
                   << ",\"stored\":" << stored << ",\"rejected\":" << rejected << ",\"host_check\":" << host_check
                   << ",\"other_errors\":" << other << ",\"transparent\":" << transparent
                   << ",\"secs\":" << secs << (done ? ",\"done\":true" : "")
@@ -120,6 +153,8 @@ int main(int argc, char** argv) {
         if ((n + 1) % 500 == 0) report(false);
     }
     report(true);
+    stop = true;
+    if (background.joinable()) background.join();
     held.clear();
     codec.reset();
     av_buffer_unref(&pool);

@@ -46,6 +46,9 @@ if TYPE_CHECKING:
     from .aux import AuxBuses
 
 log = logging.getLogger("mixer")
+# Free VRAM a strict (fallback "none") wipe cache leaves for the show: its budget is the
+# library's own size, so this is what keeps a large library from taking the device.
+STRICT_WIPE_HEADROOM_MB = 1024.0
 DEFAULT_FPS = 30
 # Frame keys pause/seek need on each decoded frame (wallclock for resume-at; frame_ts for seek).
 PLAYBACK_FRAME_METADATA = ("wallclock", "frame_ts")
@@ -188,7 +191,9 @@ class MixerOptions:
     cuda_ipc_slots: int = 12
     wipe_cache_format: str = "raw"
     wipe_cache_fallback: str = "raw"        # "none": a clip not held whole compressed is unavailable, never raw
-    wipe_cache_headroom_mb: float | None = None   # free VRAM the wipe cache must leave (node default 0)
+    # Free VRAM the wipe cache must leave when it allocates. None: 0, or STRICT_WIPE_HEADROOM_MB
+    # under fallback "none", where the budget is the library's own size and only this bounds it.
+    wipe_cache_headroom_mb: float | None = None
 
     def __post_init__(self):
         if self.browser_frame_queue is None:
@@ -379,6 +384,10 @@ class MixerApplication:
         self.wipe_cache_unavailable = clipcache.require_cached(self.avp, MIXER_NAME, clips, strict=strict)
         for clip, why in self.wipe_cache_unavailable.items():
             log.error("WIPE UNAVAILABLE: %s: %s", clip, why)
+        if strict:
+            status = self.avp.node(f"{MIXER_NAME}_{clipcache.CACHE_NODE}").getObject("status")
+            print(f"wipe library: {len(clips) - len(self.wipe_cache_unavailable)} of {len(clips)} clips held, "
+                  f"{status['bytes'] / 1048576:.1f} MiB of VRAM, {status['rejections']} rejected frame(s)", flush=True)
 
     def _deferred_sources(self) -> tuple[str, ...]:
         """The edges of the sources start_sources_last holds back until the show runs."""
@@ -1040,7 +1049,9 @@ def _make_builder(avp, api, options, *, canvas, fps, working_format, color: Colo
         keyframe_node=JANUS_KEYFRAME_NODE if options.janus_output else None,
         audio_router_node=options.audio_router_node or None,
         cache_wipes_mb=options.wipe_cache_mb or None, wipe_cache_format=options.wipe_cache_format,
-        wipe_cache_fallback=options.wipe_cache_fallback, wipe_cache_headroom_mb=options.wipe_cache_headroom_mb,
+        wipe_cache_fallback=options.wipe_cache_fallback,
+        wipe_cache_headroom_mb=(options.wipe_cache_headroom_mb if options.wipe_cache_headroom_mb is not None else
+                                STRICT_WIPE_HEADROOM_MB if options.wipe_cache_fallback == "none" else None),
         working_format=working_format, color=color,
         wipe_color=options.wipe_color or wipe_color)
 

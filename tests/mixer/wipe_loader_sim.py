@@ -86,7 +86,7 @@ class WipeLoaderSim:
         return self if name == self.loader else None
 
     def status(self, _key="status"):
-        return {"loading": self.loading, "bytes": sum(self.clips.values()) << 20,
+        return {"loading": self.loading, "bytes": sum(self.clips.values()) << 20, "rejections": 0,
                 "budget_bytes": self.budget_frames << 20,
                 "clips": [{"path": path, "frames": frames, "bytes": frames << 20, "complete": True,
                            "raw_frames": self.raw.get(path, 0),

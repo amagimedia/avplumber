@@ -62,7 +62,8 @@ def cache_node(*, name: str, src: str, dst: str, group: str, fps: str,
     a tick begins a lever's scrub pushes that tick's frame (the node's default 0).
     ``fallback``: see FALLBACKS; "none" needs ``cache_format`` "nvjpeg".
     ``vram_headroom_mb``: free device memory the cache must leave when it allocates
-    (the node's default 0).
+    (the node's default 0). ``budget_mb`` 0 (fallback "none" only): no fixed budget,
+    the library takes what it needs within that headroom.
     """
     node: Dict[str, Any] = {"name": name, "src": src, "dst": dst, "group": group,
                             "fps": fps, "cache": store, "url": url}
@@ -76,6 +77,8 @@ def cache_node(*, name: str, src: str, dst: str, group: str, fps: str,
         if cache_format != "nvjpeg":
             raise ValueError("wipe cache fallback 'none' requires the nvjpeg cache format")
         node["fallback"] = fallback
+    elif budget_mb == 0:
+        raise ValueError("a wipe cache budget of 0 (the library's own size) requires fallback 'none'")
     if vram_headroom_mb is not None:
         node["vram_headroom_mb"] = vram_headroom_mb
     if budget_mb is not None:

@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -377,8 +378,16 @@ public:
         const double scrub_delay_ms = params.value("scrub_delay_ms", 0.0);
         if (!(scrub_delay_ms >= 0)) throw Error("clip_cache: scrub_delay_ms must be >= 0");
         r->scrub_delay_ns_ = int64_t(scrub_delay_ms * 1e6);
-        if (params.count("budget_mb"))
-            r->cache_->setBudget((size_t)params["budget_mb"].get<double>() * 1024u * 1024u);
+        if (params.count("budget_mb")) {
+            const double budget_mb = params["budget_mb"].get<double>();
+            if (!(budget_mb >= 0)) throw Error("clip_cache: budget_mb must be >= 0");
+            // 0 under fallback none: no fixed budget. The library takes what it needs and every
+            // allocation must leave vram_headroom_mb of the device free, or its clip fails.
+            if (budget_mb == 0 && r->fallback_ != avp::clipcache::Fallback::None)
+                throw Error("clip_cache: budget_mb 0 (the library's own size) requires fallback none");
+            r->cache_->setBudget(budget_mb == 0 ? std::numeric_limits<size_t>::max()
+                                                : size_t(budget_mb * 1024.0 * 1024.0));
+        }
         // End-of-stream markers from the decode chain are clip boundaries, not this
         // node's end; forwarding one would end the compositor's clip input.
         r->auto_eof_ = false;
