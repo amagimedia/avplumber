@@ -1155,6 +1155,8 @@ std::shared_ptr<MixerCompositor> MixerCompositor::create(NodeCreationInfo &nci) 
     node->control_wait_ = std::make_unique<MultiEventWait>(controls);
     node->playout_ = std::make_unique<avp::mixer::Playout<av::VideoFrame>>(
         config.inputs, avp::mixer::TickGrid(node->frame_rate_), latency_ms, avp::mixer::TimestampMode::Presentation);
+    if (params.contains("same_tick_input"))
+        node->playout_->setSameTickInput(params.at("same_tick_input").get<size_t>());
     // Sources restart and change while the show runs: their last frames must not cost a tick.
     using Retirements = InstanceSharedObjects<avp::mixer::Retirement>;
     Retirements::emplace(nci.instance, "frame_retirement", Retirements::PolicyIfExists::Ignore);

@@ -66,6 +66,7 @@ private:
     std::optional<int64_t> index_;
     std::optional<Decision> pending_;
     std::optional<int64_t> waiting_deadline_;
+    std::optional<size_t> same_tick_input_;
     std::optional<size_t> held_back_by_;   // see heldBackBy()
     std::vector<size_t> consume_;
     bool started_ = false;
@@ -125,6 +126,14 @@ public:
             latency_ns_ + rate_.time(ticks) > rate_.time(kQueueCapacity - 2))
             throw std::invalid_argument("mixer latency plus input offset exceeds the six-frame buffer budget");
         inputs_.at(input).offset_ticks = ticks;
+    }
+
+    // A renderer upstream may be working to exactly this compositor's
+    // deadline. Give it a bounded chance to deliver the matching picture.
+    void setSameTickInput(size_t input) {
+        if (timestamp_mode_ != TimestampMode::Presentation || input >= inputs_.size())
+            throw std::invalid_argument("same_tick_input requires a presentation input");
+        same_tick_input_ = input;
     }
 
     void push(size_t input, Frame frame, int64_t timestamp_ns) {
@@ -201,6 +210,19 @@ public:
             }
             waiting_deadline_ = rate_.time(scheduled) + latency_ns_;
             if (now_ns < *waiting_deadline_) return nullptr;
+        }
+        if (same_tick_input_) {
+            const auto &base = inputs_[*same_tick_input_];
+            if (base.active && !base.ended && !base.released && !base.silent && base.held_index &&
+                *base.held_index < scheduled && (base.queue.empty() || base.queue.back().index < scheduled)) {
+                // A fixed limit relative to this tick, never extended by wakeups.
+                const auto until = rate_.time(scheduled) + latency_ns_ +
+                                   std::min<int64_t>(5000000, rate_.time(1) / 4);
+                if (now_ns < until) {
+                    waiting_deadline_ = until;
+                    return nullptr;
+                }
+            }
         }
         pending_ = Decision{scheduled, {}};
         pending_->frames.reserve(inputs_.size());

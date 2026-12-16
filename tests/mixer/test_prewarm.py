@@ -447,6 +447,7 @@ def test_media_wipe_path_is_registered_without_starting_an_empty_clip(native_bou
     assert engine.nodes["mixer_wipe_rt_fps"]["group"] == "mixer_wipe"
     assert engine.nodes["mixer_wipe_overlay"]["src"] == ["mixer_final_wipe_in", "mixer_wipe_rt_fps_out"]
     assert engine.nodes["mixer_wipe_overlay"]["active_inputs"] == 3
+    assert "same_tick_input" not in engine.nodes["mixer_wipe_overlay"]
     pacer = engine.nodes["mixer_wipe_rt"]   # stamps the clip as it plays; a marker would end the compositor's input
     assert pacer["set_pts"] is True and not pacer.get("forward_eof")
     assert "mixer_wipe" not in engine.started and "mixer_wipe_load" not in engine.started
@@ -476,6 +477,7 @@ def test_cached_wipe_chain_runs_from_startup_parked_and_is_never_stopped(native_
     assert engine.nodes["mixer_wipe_cache"]["group"] == "mixer_wipe"
     assert engine.nodes["mixer_wipe_overlay"]["src"] == ["mixer_final_wipe_in", "mixer_wipe_cached"]
     assert engine.nodes["mixer_wipe_overlay"]["active_inputs"] == 0
+    assert engine.nodes["mixer_wipe_overlay"]["same_tick_input"] == 0
     # Started with the mixer's own groups; the preload only starts the decode chain and
     # tells the running player which clip it delivers.
     player = events.index("start mixer_wipe")

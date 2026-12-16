@@ -1062,6 +1062,9 @@ class MixerGraphBuilder:
             # Resident: parked with no active input, so it composes nothing until a take
             # arms it. Per take: created active, with the group.
             "active_inputs": 0 if cached else 3,
+            # The cached clip is ready early. Program is composed at this
+            # same deadline, so the overlay must allow for its delivery.
+            **({"same_tick_input": 0} if cached else {}),
             "latency_ms": self.latency_ms,
             "group": wipe_group,
         }))
