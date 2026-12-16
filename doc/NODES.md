@@ -204,19 +204,40 @@ Both storage formats preserve every tick, including fully transparent frames.
     `HAVE_CUDA=1 HAVE_NVCC=1 HAVE_NVJPEG=1`, and hardware JPEG decoding.
     On load the device encodes RGB as lossy quality 95 JPEG with 4:4:4
     chroma and keeps alpha losslessly. Fully transparent frames need only
-    metadata. An opaque frame needs only JPEG. The loader verifies each
-    encoded frame with the playback decoder. The decoder retries a rejected
-    or incomplete bitstream once after a reset. If the retry fails during
-    preload, only that frame stays raw. Other conversion failures leave
-    the rest of that clip raw. Compression resumes with the next clip.
-    An unrecoverable playback error requests a transparent frame at the
+    metadata. An opaque frame needs only JPEG. Each bitstream is retrieved
+    to pinned host memory, checked (SOI first, EOI last, three 4:4:4
+    components of the frame's size) and uploaded on the codec's own
+    stream; the loader then decodes every stored frame once with the
+    playback decoder. A rejection is never retried.
+-   `fallback` says what a clip becomes when a frame cannot be compressed.
+    `raw` (default): a rejected frame alone stays raw, at its index and
+    PTS; any other codec failure leaves the rest of that clip raw;
+    compression resumes with the next clip. `none` (requires
+    `cache_format=nvjpeg`): the clip fails whole at that frame. It holds no
+    frames and no memory, nothing is ever kept raw, no other clip is
+    evicted to make room (a clip over `budget_mb` fails instead), and a
+    take of it is refused with the reason
+    (`mixer.wipe` and the lever: `mixer: wipe clip unavailable: <path>: <reason>`).
+-   `vram_headroom_mb` (default 0): free device memory a new allocation of
+    the cache must leave; a clip that would take it fails (`none`) or is
+    not cached (`raw`).
+-   An unrecoverable playback error requests a transparent frame at the
     original tick and increments `decode_errors`.
 
-The `status` object shows `requested_format`, actual `cache_format`
-(`raw`, `nvjpeg` or `mixed`), `decode_errors`, cached payload `bytes` and
-the corresponding `raw_bytes`. These sizes exclude reusable codec buffers,
-frame pools, allocator overhead and metadata. Each entry in `clips` also
-reports its `format`, sizes and frame count.
+Compressed frames are packed into slabs (one granule, 2 MiB, growing to
+8 MiB), separate for bitstreams and alpha planes, that one clip owns; a
+clip's `bytes` is the device memory of its slabs, which is what the
+driver takes for them. A raw frame counts its picture size.
+
+The `status` object shows `requested_format`, `fallback`, actual
+`cache_format` (`raw`, `nvjpeg` or `mixed`), `bytes` (what the budget
+counts), `payload_bytes`, `raw_bytes` (the decoded size of what is held),
+`raw_frames`, `rejections` (frames the playback decoder or the bitstream
+check refused while loading), `decode_errors`, and `failed_clips`: one
+`{"path", "frame", "error"}` per clip that failed under `fallback=none`,
+until it is loaded again or forgotten. Each entry in `clips` reports its
+`format`, `bytes`, `payload_bytes`, `raw_bytes`, `raw_frames`, frame count
+and `complete`. Codec buffers, frame pools and metadata are not counted.
 
 ### `demux`
 

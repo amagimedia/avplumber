@@ -49,10 +49,12 @@ class ClipCacheNode : public NodeSISO<av::VideoFrame, av::VideoFrame>,
                       public IFrameRateSource, public ITimeBaseSource {
 protected:
     std::shared_ptr<avp::clipcache::ClipCache> cache_;
+    avp::clipcache::Fallback fallback_ = avp::clipcache::Fallback::Raw;
+    bool raw_for_clip_ = false;
 #if HAVE_CLIP_NVJPEG
     bool compress_ = false;
-    bool raw_for_clip_ = false;
     std::shared_ptr<avp::clipcache::NvjpegCache> codec_;
+    avp::clipcache::NvjpegCache::Arena arena_;   // slabs of the clip being loaded
 #endif
     av::Rational fps_{60, 1};
     avp::mixer::TickGrid grid_{av::Rational(60, 1)};
@@ -104,12 +106,20 @@ protected:
         return rescaleTS(addTS(current, negateTS(first)), {1, 1000000000}).timestamp();
     }
 
+    /// Caller holds mutex_. The load of loading_key_ is over, whole or not.
+    void endLoad() {
+        loading_key_.clear();
+        loaded_frames_ = 0;
+#if HAVE_CLIP_NVJPEG
+        arena_.reset();   // its frames hold their slabs; nothing else may
+#endif
+    }
+
     /// Caller holds mutex_.
     void finishLoad() {
         cache_->finish(loading_key_);
         logstream << "clip_cache: cached " << loaded_frames_ << " frame(s) of " << loading_key_;
-        loading_key_.clear();
-        loaded_frames_ = 0;
+        endLoad();
     }
 
     void load(const std::string& key) {
@@ -118,12 +128,10 @@ protected:
             return;
         }
         std::lock_guard<std::mutex> lock(mutex_);
+        endLoad();
         loading_key_ = key;
-        loaded_frames_ = 0;
         logged_first_ = 0;
-#if HAVE_CLIP_NVJPEG
         raw_for_clip_ = false;
-#endif
         cache_->begin(key);
         logstream << "clip_cache: loading " << key;
         wake_.signal();
@@ -133,7 +141,7 @@ protected:
     /// on, or (`scrub` set) at the frame that schedule shows on each tick.
     void arm(const std::string& clip, std::optional<avp::mixer::RampNs> scrub) {
         std::vector<avp::clipcache::Frame> frames = cache_->take(clip);
-        if (frames.empty()) throw Error("clip_cache: not cached: " + clip);
+        if (frames.empty()) throw Error("clip_cache: cannot replay " + clip + ": " + cache_->unavailable(clip));
         std::lock_guard<std::mutex> lock(mutex_);
         playback_ = std::move(frames);
         key_ = clip;
@@ -251,28 +259,25 @@ public:
                       << " -> " << (picture ? "picture" : "ignored");
         }
         if (!picture) return;
-        avp::clipcache::Frame::Packed packed;
+        auto pack = [&]() -> avp::clipcache::Frame::Packed {
 #if HAVE_CLIP_NVJPEG
-        if (compress_ && !raw_for_clip_) {
-            try {
-                packed = avp::clipcache::NvjpegCache::pack(codec_, in);
-            } catch (const avp::clipcache::NvjpegCache::InvalidBitstream& e) {
-                // The decoder has been reset. Keep only the rejected picture
-                // raw, at its original index and PTS.
-                logstream << "clip_cache: storing raw frame " << loaded_frames_ << " of "
-                          << loading_key_ << ": " << e.what();
-            } catch (const std::exception& e) {
-                logstream << "clip_cache: storing raw from frame " << loaded_frames_ << " through end of "
-                          << loading_key_ << ": " << e.what();
-                codec_.reset();
-                raw_for_clip_ = true;
-            }
-        }
+            if (compress_) return avp::clipcache::NvjpegCache::pack(codec_, in, arena_);
 #endif
-        if (!cache_->append(loading_key_, in, frameBytes(in), packed)) {
-            logstream << "clip_cache: " << loading_key_ << " does not fit the budget; not cached";
-            loading_key_.clear();
-            loaded_frames_ = 0;
+            return {};
+        };
+        const auto result = avp::clipcache::storePicture(*cache_, loading_key_, loaded_frames_, in, frameBytes(in),
+                                                         fallback_, raw_for_clip_, pack);
+#if HAVE_CLIP_NVJPEG
+        if (result.codec_failed) codec_.reset();
+#endif
+        if (!result.note.empty()) logstream << "clip_cache: " << loading_key_ << ": " << result.note;
+        if (result.stored != avp::clipcache::Stored::Appended) {
+            // Failed: the clip holds nothing and a take of it is refused with the reason
+            // (status failed_clips). Dropped: it is not cached. Either way the rest of the
+            // clip passes by, and the end marker finds no load.
+            logstream << "clip_cache: " << (result.stored == avp::clipcache::Stored::Failed ? "FAILED " : "dropped ")
+                      << loading_key_ << " after " << loaded_frames_ << " frame(s)";
+            endLoad();
             return;
         }
         ++loaded_frames_;
@@ -314,10 +319,7 @@ public:
         } else if (key == "forget") {
             const std::string clip = value.get<std::string>();
             std::lock_guard<std::mutex> lock(mutex_);
-            if (loading_key_ == clip) {
-                loading_key_.clear();
-                loaded_frames_ = 0;
-            }
+            if (loading_key_ == clip) endLoad();
             cache_->forget(clip);
             logstream << "clip_cache: forgot " << clip;
         } else {
@@ -356,9 +358,18 @@ public:
         if (format != "raw" && format != "nvjpeg")
             throw Error("clip_cache: cache_format must be raw or nvjpeg");
         r->cache_->requestFormat(format);
+        // "none": a clip that cannot be held compressed fails whole (status failed_clips) and
+        // is refused at its take; nothing is ever kept raw and no clip is evicted for another.
+        r->fallback_ = avp::clipcache::parseFallback(params.value("fallback", std::string("raw")));
+        if (r->fallback_ == avp::clipcache::Fallback::None && format != "nvjpeg")
+            throw Error("clip_cache: fallback none requires cache_format nvjpeg");
+        r->cache_->setFallback(r->fallback_);
 #if HAVE_CLIP_NVJPEG
         r->compress_ = format == "nvjpeg";
+        r->arena_.headroom_bytes = size_t(params.value("vram_headroom_mb", 0.0) * 1048576.0);
 #else
+        if (format == "nvjpeg" && r->fallback_ == avp::clipcache::Fallback::None)
+            throw Error("clip_cache: fallback none requires a build with nvJPEG support");
         if (format == "nvjpeg") logstream << "clip_cache: built without nvJPEG support, using raw";
 #endif
         if (params.count("fps")) r->fps_ = parseRatio(params["fps"]);

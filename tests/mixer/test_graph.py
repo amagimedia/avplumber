@@ -1791,6 +1791,28 @@ def test_wipe_cache_format_defaults_to_raw_and_reaches_the_player():
         GraphOptions(inputs=("a.mp4",), output="p.mp4", wipe_cache_format="jpeg").validate()
 
 
+def test_wipe_cache_fallback_defaults_to_raw_and_none_needs_nvjpeg():
+    from pyplumber.mixer import clipcache
+
+    args = ["--input", "a.mp4", "--janus-output"]
+    assert parse_args(args).wipe_cache_fallback == "raw"
+    options = parse_args([*args, "--wipe-cache-format", "nvjpeg", "--wipe-cache-fallback", "none",
+                          "--wipe-cache-headroom-mb", "512"])
+    build_application(options, api=fake_api())
+    assert FakeMixer.instances[-1].parameters["wipe_cache_fallback"] == "none"
+    assert FakeMixer.instances[-1].parameters["wipe_cache_headroom_mb"] == 512
+    params = dict(name="n", src="a", dst="b", group="g", fps="50/1")
+    assert "fallback" not in clipcache.cache_node(**params, cache_format="nvjpeg")
+    node = clipcache.cache_node(**params, cache_format="nvjpeg", fallback="none", vram_headroom_mb=512)
+    assert (node["fallback"], node["vram_headroom_mb"]) == ("none", 512)
+    with pytest.raises(ValueError, match="requires the nvjpeg"):
+        clipcache.cache_node(**params, fallback="none")
+    with pytest.raises(ValueError, match="fallback"):
+        clipcache.cache_node(**params, cache_format="nvjpeg", fallback="jpeg")
+    with pytest.raises(ValueError, match="wipe-cache-fallback none requires"):
+        GraphOptions(inputs=("a.mp4",), output="p.mp4", wipe_cache_fallback="none").validate()
+
+
 def test_clip_cache_node_parameters_name_the_clip_by_url():
     from pyplumber.mixer import clipcache
 

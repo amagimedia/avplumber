@@ -2,7 +2,10 @@
 
 Stands in for the loader chain (its group, nodes and edges) and for the clip
 cache's ``load``/``forget``/``status``. Each load plays the next entry of
-``script``; without one the clip arrives whole.
+``script``; without one the clip arrives whole. An entry with ``failed``
+({"frame", "error"}) ends as clip_cache does under fallback "none" when a frame
+cannot be compressed: the load ends, nothing is held and the clip is listed
+under ``failed_clips``. ``raw`` holds the clip with that many raw frames.
 """
 import json
 from types import SimpleNamespace
@@ -28,6 +31,8 @@ class WipeLoaderSim:
         self.outcome = WHOLE
         self.decoded_total = 0
         self.clips = {}
+        self.raw = {}        # clip -> raw frames among those held
+        self.failed = {}     # clip -> {"frame", "error"}
         self.budget_frames = 1 << 20   # the cache budget; a frame takes 1 MiB
         self.loading = ""
         self.alive = 0        # looks until the stopped chain's nodes are gone
@@ -45,19 +50,25 @@ class WipeLoaderSim:
             self.events.append(f"{parts[2]} {clip}")
             if parts[2] == "forget":
                 self.clips.pop(clip, None)
+                self.failed.pop(clip, None)
             elif parts[2] == "load":
                 assert clip not in self.clips, "the node ignores a load of a clip it holds: no end would follow"
                 if self.alive or self.backlog or any(self.held.values()):
                     self.dirty_loads.append(clip)
                 self.loads.append(clip)
                 self.loading = clip
+                self.failed.pop(clip, None)
                 self.outcome = self.script.pop(0) if self.script else WHOLE
 
     def startNodes(self):
         self.events.append("start")
         self.alive = -1   # running
         self.decoded_total += self.outcome["decoded"] + 1   # the decoder's end marker is an item too
-        if self.outcome.get("ends", True):
+        if "failed" in self.outcome:
+            self.failed[self.loading] = dict(self.outcome["failed"])
+            self.loading = ""   # the node ends a failed load at once
+        elif self.outcome.get("ends", True):
+            self.raw[self.loading] = self.outcome.get("raw", 0)
             if self.outcome["cached"]:
                 self.clips[self.loading] = self.outcome["cached"]
                 while sum(self.clips.values()) > self.budget_frames and len(self.clips) > 1:
@@ -77,8 +88,12 @@ class WipeLoaderSim:
     def status(self, _key="status"):
         return {"loading": self.loading, "bytes": sum(self.clips.values()) << 20,
                 "budget_bytes": self.budget_frames << 20,
-                "clips": [{"path": path, "frames": frames, "bytes": frames << 20, "complete": True}
-                          for path, frames in self.clips.items()]}
+                "clips": [{"path": path, "frames": frames, "bytes": frames << 20, "complete": True,
+                           "raw_frames": self.raw.get(path, 0),
+                           "format": "nvjpeg" if not self.raw.get(path) else
+                                     "raw" if self.raw[path] == frames else "mixed"}
+                          for path, frames in self.clips.items()],
+                "failed_clips": [{"path": path, **failure} for path, failure in self.failed.items()]}
 
     def node(self, name):
         if name == self.cache:

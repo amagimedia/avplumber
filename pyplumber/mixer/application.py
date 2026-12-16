@@ -187,6 +187,8 @@ class MixerOptions:
     local_aux_previews: bool = False
     cuda_ipc_slots: int = 12
     wipe_cache_format: str = "raw"
+    wipe_cache_fallback: str = "raw"        # "none": a clip not held whole compressed is unavailable, never raw
+    wipe_cache_headroom_mb: float | None = None   # free VRAM the wipe cache must leave (node default 0)
 
     def __post_init__(self):
         if self.browser_frame_queue is None:
@@ -197,6 +199,10 @@ class MixerOptions:
             raise ValueError(f"--working-format must be one of {mixer_config.WORKING_FORMATS}")
         if self.wipe_cache_format not in clipcache.FORMATS:
             raise ValueError(f"--wipe-cache-format must be one of {clipcache.FORMATS}")
+        if self.wipe_cache_fallback not in clipcache.FALLBACKS:
+            raise ValueError(f"--wipe-cache-fallback must be one of {clipcache.FALLBACKS}")
+        if self.wipe_cache_fallback == "none" and self.wipe_cache_format != "nvjpeg":
+            raise ValueError("--wipe-cache-fallback none requires --wipe-cache-format nvjpeg")
         if self.wipe_color not in ("", "sdr"):
             raise ValueError("--wipe-color supports sdr only; HDR alpha wipes are unsupported")
         if not self.codec.endswith("_nvenc"):
@@ -265,6 +271,10 @@ class MixerApplication:
     dmabuf_rest: str = ""
     aux_buses: AuxBuses | None = None                # pyplumber.mixer.aux.AuxBuses, with a config that has buses
     wipe_cache_mb: float = 640.0            # hold decoded wipes in GPU memory
+    wipe_cache_fallback: str = "raw"        # "none": failed clips are reported, the show starts without them
+    # Clips the cache could not hold whole, with the reason (fallback "none" only): a take of one
+    # is refused by the engine. Filled by the preload; also in mixer.status wipe_cache.failed_clips.
+    wipe_cache_unavailable: dict = field(default_factory=dict)
     cut_latency_encoder: str = ""
     prewarm_cut_scenes: tuple[str, ...] = ()
     # (source.id, decoded/resampled audio edge) for every source with has_audio
@@ -346,17 +356,29 @@ class MixerApplication:
 
         The loader group is started only here. The player group runs already
         (mixer.start_groups); a take arms it to replay what this left behind.
-        A clip that is not cached whole, or that a later clip evicted, fails the start.
+        A clip that is not cached whole, or that a later clip evicted, fails the start --
+        except with fallback "none", where a clip the cache failed is reported (an error log
+        line per clip, wipe_cache_unavailable) and the show starts without that wipe.
         """
         self._wait_for_node(f"{MIXER_NAME}_{clipcache.CACHE_NODE}")   # its group starts asynchronously with the mixer's
         clips = tuple(dict.fromkeys(c for c in (self.wipe_file, *self.wipe_files) if c))
+        strict = self.wipe_cache_fallback == "none"
         for clip in clips:
             started = time.monotonic()
-            held = clipcache.preload(self.avp, MIXER_NAME, clip, timeout_sec=self.preheat_timeout_sec,
-                                     poll_sec=PREHEAT_POLL_INTERVAL_SEC, check=self._check_startup)
+            try:
+                held = clipcache.preload(self.avp, MIXER_NAME, clip, timeout_sec=self.preheat_timeout_sec,
+                                         poll_sec=PREHEAT_POLL_INTERVAL_SEC, check=self._check_startup,
+                                         strict=strict)
+            except clipcache.ClipFailed as failed:
+                if not strict:
+                    raise
+                log.error("WIPE UNAVAILABLE: %s", failed)
+                continue
             print(f"wipe cached: {clip} {held['frames']} frames, {held['bytes'] / 1048576:.1f} MiB, "
                   f"{(time.monotonic() - started) * 1000:.0f} ms", flush=True)
-        clipcache.require_cached(self.avp, MIXER_NAME, clips)
+        self.wipe_cache_unavailable = clipcache.require_cached(self.avp, MIXER_NAME, clips, strict=strict)
+        for clip, why in self.wipe_cache_unavailable.items():
+            log.error("WIPE UNAVAILABLE: %s: %s", clip, why)
 
     def _deferred_sources(self) -> tuple[str, ...]:
         """The edges of the sources start_sources_last holds back until the show runs."""
@@ -1018,6 +1040,7 @@ def _make_builder(avp, api, options, *, canvas, fps, working_format, color: Colo
         keyframe_node=JANUS_KEYFRAME_NODE if options.janus_output else None,
         audio_router_node=options.audio_router_node or None,
         cache_wipes_mb=options.wipe_cache_mb or None, wipe_cache_format=options.wipe_cache_format,
+        wipe_cache_fallback=options.wipe_cache_fallback, wipe_cache_headroom_mb=options.wipe_cache_headroom_mb,
         working_format=working_format, color=color,
         wipe_color=options.wipe_color or wipe_color)
 
@@ -1270,6 +1293,7 @@ def _application(avp, mixer, options: MixerOptions, input_edges, listener, *, re
         input_groups=tuple(_input_group(index) for index in range(len(input_edges))),
         rtcp_feedback_listener=listener, preheat_timeout_sec=options.preheat_timeout_sec,
         wipe_file=options.wipe_file, dmabuf_rest=options.dmabuf_rest, wipe_cache_mb=options.wipe_cache_mb,
+        wipe_cache_fallback=options.wipe_cache_fallback,
         cut_latency_encoder=options.cut_latency_encoder, prewarm_cut_scenes=options.prewarm_cut_scenes,
         start_stable_sec=options.start_stable_sec, start_stable_timeout_sec=options.start_stable_timeout_sec,
         control_port=options.remote_control_port, **extra)

@@ -118,6 +118,8 @@ class MixerGraphBuilder:
         input_poll_ms: Optional[int] = None,   # None: the program compositors wake for every source frame
         vmm_slots: int = 0,
         wipe_cache_format: str = "raw",
+        wipe_cache_fallback: str = "raw",
+        wipe_cache_headroom_mb: Optional[float] = None,
     ):
         self.avp = avp
         self.name = name
@@ -135,6 +137,8 @@ class MixerGraphBuilder:
         # and a take replays them instead of opening and decoding the file again.
         self.cache_wipes_mb = cache_wipes_mb
         self.wipe_cache_format = wipe_cache_format
+        self.wipe_cache_fallback = wipe_cache_fallback
+        self.wipe_cache_headroom_mb = wipe_cache_headroom_mb
         self.defer_initial_routes = defer_initial_routes
         self.latency_ms = latency_ms if latency_ms is not None else default_latency_ms(self.fps_num / self.fps_den)
         self.max_compositor_layers = max_compositor_layers
@@ -1037,6 +1041,7 @@ class MixerGraphBuilder:
                 name=self._n("wipe_cache"), src=self._e("wipe_rt_out"),
                 dst=self._e("wipe_cached"), group=wipe_group, fps=fps_str,
                 budget_mb=self.cache_wipes_mb, cache_format=self.wipe_cache_format,
+                fallback=self.wipe_cache_fallback, vram_headroom_mb=self.wipe_cache_headroom_mb,
                 scrub_delay_ms=max(0.0, self.latency_ms - 1000 * self.fps_den / self.fps_num))))
             clip_edge = self._e("wipe_cached")
         else:

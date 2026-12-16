@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "../primitives/ClipScrub.hpp"
+#include "../../nodes/clip_cache/ClipCache.hpp"
 
 namespace avp::mixer {
 
@@ -30,6 +31,13 @@ void MixerOrchestrator::wipe(const std::string& scene_name, const std::string& w
     std::lock_guard<std::mutex> lock(state_->mutex);
     check();   // another client may have changed the show meanwhile
     if (actOnTransitionOnAir(scene_name, MixerState::TransitionMode::Wipe)) return;
+    // A clip the cache does not hold (never loaded, or failed to load whole) is refused
+    // before the take begins: Program, Preview and the wipe chain stay as they are.
+    if (state_->wipeChainStaysRunning()) {
+        const std::string why = InstanceSharedObjects<avp::clipcache::ClipCache>::get(
+            nodes_->instanceData(), state_->wipe_cache_store)->unavailable(wipe_file);
+        if (!why.empty()) throw Error("mixer: wipe clip unavailable: " + wipe_file + ": " + why);
+    }
     armWipe(scene_name, wipe_file, duration_sec, switch_at);
 }
 
