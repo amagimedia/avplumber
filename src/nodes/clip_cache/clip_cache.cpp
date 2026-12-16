@@ -51,6 +51,7 @@ protected:
     std::shared_ptr<avp::clipcache::ClipCache> cache_;
 #if HAVE_CLIP_NVJPEG
     bool compress_ = false;
+    bool raw_for_clip_ = false;
     std::shared_ptr<avp::clipcache::NvjpegCache> codec_;
 #endif
     av::Rational fps_{60, 1};
@@ -120,6 +121,9 @@ protected:
         loading_key_ = key;
         loaded_frames_ = 0;
         logged_first_ = 0;
+#if HAVE_CLIP_NVJPEG
+        raw_for_clip_ = false;
+#endif
         cache_->begin(key);
         logstream << "clip_cache: loading " << key;
         wake_.signal();
@@ -249,13 +253,19 @@ public:
         if (!picture) return;
         avp::clipcache::Frame::Packed packed;
 #if HAVE_CLIP_NVJPEG
-        if (compress_) {
+        if (compress_ && !raw_for_clip_) {
             try {
                 packed = avp::clipcache::NvjpegCache::pack(codec_, in);
+            } catch (const avp::clipcache::NvjpegCache::InvalidBitstream& e) {
+                // The decoder has been reset. Keep only the rejected picture
+                // raw, at its original index and PTS.
+                logstream << "clip_cache: storing raw frame " << loaded_frames_ << " of "
+                          << loading_key_ << ": " << e.what();
             } catch (const std::exception& e) {
-                logstream << "clip_cache: using raw frames from here: " << e.what();
+                logstream << "clip_cache: storing raw from frame " << loaded_frames_ << " through end of "
+                          << loading_key_ << ": " << e.what();
                 codec_.reset();
-                compress_ = false;
+                raw_for_clip_ = true;
             }
         }
 #endif

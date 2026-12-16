@@ -133,6 +133,24 @@ class NvjpegCache {
 
     void sync() { check(cuStreamSynchronize(stream_), "stream completion"); }
 
+    void decodeRgb(const Picture& picture) {
+        const auto* bitstream = reinterpret_cast<const uint8_t*>(picture.data);
+        // A hardware batch can reject a valid bitstream intermittently. Drain
+        // outstanding work and reinitialize before one retry of the same bytes.
+        // Never assemble a frame from scratch RGB after a rejected decode.
+        for (int attempt = 0; ; ++attempt) {
+            const auto status = nvjpegDecodeBatched(decoder_, state_, &bitstream, &picture.jpeg, &image_, stream_);
+            if (status != NVJPEG_STATUS_BAD_JPEG && status != NVJPEG_STATUS_INCOMPLETE_BITSTREAM) {
+                check(status, "decode");
+                return;
+            }
+            if (attempt) throw InvalidBitstream("nvJPEG rejected the cached bitstream twice, status " +
+                                               std::to_string(status));
+            sync();
+            resetDecoder();
+        }
+    }
+
     av::VideoFrame decode(const Picture& picture, bool transparent) {
         std::lock_guard<std::mutex> lock(mutex_);
         Context current(context_);
@@ -143,10 +161,7 @@ class NvjpegCache {
         out.setTimeBase(picture.pts.timebase());
         const bool visible = !transparent && picture.jpeg;
         try {
-            if (visible) {
-                const auto* bitstream = reinterpret_cast<const uint8_t*>(picture.data);
-                check(nvjpegDecodeBatched(decoder_, state_, &bitstream, &picture.jpeg, &image_, stream_), "decode");
-            }
+            if (visible) decodeRgb(picture);
             convert(merge_, out.raw(), visible ? rgb_ : 0,
                     picture.bytes > picture.jpeg ? picture.data + picture.jpeg : 0);
             sync();
@@ -159,6 +174,10 @@ class NvjpegCache {
     }
 
 public:
+    struct InvalidBitstream : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+
     NvjpegCache() = default;
     NvjpegCache(const NvjpegCache&) = delete;
     NvjpegCache& operator=(const NvjpegCache&) = delete;
