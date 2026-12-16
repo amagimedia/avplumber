@@ -58,8 +58,10 @@ public:
     static constexpr size_t kMaxSlab = 8u << 20;   // bounds the unused tail of a clip's last slab
     static constexpr size_t kAlign = 256;
 
-    /// One device allocation that frames of one clip are packed into.
+    /// One device allocation that frames of one clip are packed into. It
+    /// holds its device, so the CUDA context outlives it whoever lets go last.
     struct Slab {
+        AVBufferRef* device = nullptr;
         CUcontext context = nullptr;
         CUdeviceptr base = 0;
         size_t capacity = 0;
@@ -70,6 +72,7 @@ public:
                 CUcontext old;
                 cuCtxPopCurrent(&old);
             }
+            av_buffer_unref(&device);
         }
     };
 
@@ -119,6 +122,7 @@ private:
     std::mutex mutex_;
     int width_ = 0, height_ = 0;
     CUcontext context_ = nullptr;
+    AVBufferRef* device_ = nullptr;
     AVBufferRef* pool_ = nullptr;
     CUstream stream_ = nullptr;
     CUevent ready_ = nullptr;
@@ -181,6 +185,8 @@ private:
         width_ = width;
         height_ = height;
         context_ = cuda->cuda_ctx;
+        device_ = av_buffer_ref(src->device_ref);
+        if (!device_) throw Error("clip_cache: referencing the CUDA device");
         granule_ = deviceGranule();
         pool_ = av_hwframe_ctx_alloc(src->device_ref);
         if (!pool_) throw Error("clip_cache: allocating playback pool");
@@ -279,6 +285,8 @@ private:
                          " MiB needed, " + std::to_string(free >> 20) + " MiB free, " +
                          std::to_string(headroom >> 20) + " MiB to be left");
         auto next = std::make_shared<Slab>();
+        next->device = av_buffer_ref(device_);
+        if (!next->device) throw Error("clip_cache: referencing the CUDA device");
         next->context = context_;
         const CUresult r = cuMemAlloc(&next->base, capacity);
         if (r == CUDA_ERROR_OUT_OF_MEMORY)
@@ -346,6 +354,7 @@ public:
             cuCtxPopCurrent(&old);
         }
         av_buffer_unref(&pool_);
+        av_buffer_unref(&device_);
     }
 
     /// Compresses *in* into *arena*'s slabs and decodes it once with the
