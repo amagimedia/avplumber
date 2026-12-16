@@ -224,6 +224,12 @@ Both storage formats preserve every tick, including fully transparent frames.
 -   `vram_headroom_mb` (default 0): free device memory a new allocation of
     the cache must leave; a clip that would take it fails (`none`) or is
     not cached (`raw`).
+-   `budget_mb=0` (only with `fallback=none`): no fixed budget. The library
+    takes what it needs and `vram_headroom_mb` alone bounds it; `status`
+    then reports `budget_bytes` as 2^64-1. pyplumber's mixer builder passes
+    0 under `--wipe-cache-fallback none` (any `--wipe-cache-mb` other than 0
+    only turns the cache on) with `--wipe-cache-headroom-mb` defaulting to
+    1024 there.
 -   An unrecoverable playback error requests a transparent frame at the
     original tick and increments `decode_errors`.
 
