@@ -1775,6 +1775,22 @@ def test_wipe_cache_is_on_by_default_and_splits_the_chain(tmp_path):
     assert clipcache.loader_group("mixer") == "mixer_wipe_load"
 
 
+def test_wipe_cache_format_defaults_to_raw_and_reaches_the_player():
+    from pyplumber.mixer import clipcache
+
+    args = ["--input", "a.mp4", "--janus-output"]
+    assert parse_args(args).wipe_cache_format == "raw"
+    options = parse_args([*args, "--wipe-cache-format", "nvjpeg"])
+    build_application(options, api=fake_api())
+    assert FakeMixer.instances[-1].parameters["wipe_cache_format"] == "nvjpeg"
+    params = dict(name="n", src="a", dst="b", group="g", fps="50/1")
+    assert clipcache.cache_node(**params, cache_format="nvjpeg")["cache_format"] == "nvjpeg"
+    with pytest.raises(ValueError, match="cache format"):
+        clipcache.cache_node(**params, cache_format="jpeg")
+    with pytest.raises(ValueError, match="wipe-cache-format"):
+        GraphOptions(inputs=("a.mp4",), output="p.mp4", wipe_cache_format="jpeg").validate()
+
+
 def test_clip_cache_node_parameters_name_the_clip_by_url():
     from pyplumber.mixer import clipcache
 

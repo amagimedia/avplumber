@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from pyplumber.jsonlog import configure_logging
+from pyplumber.mixer import clipcache
 from pyplumber.mixer.application import (
     DEFAULT_FPS, HWACCEL, OUTPUT_GROUP, ROUTER_GROUP, JANUS_DEFAULT_HOST, JANUS_DEFAULT_VIDEO_PORT, JANUS_DEFAULT_VIDEO_PT,
     JANUS_DEFAULT_VIDEO_SSRC, JANUS_DEFAULT_VIDEO_BITRATE_KBPS,
@@ -285,6 +286,8 @@ def parse_args(argv: list[str] | None = None) -> GraphOptions:
              f"(default: {GraphOptions.start_stable_timeout_sec:g})")
     add("--wipe-file", help="Alpha wipe clip to warm the media-wipe chain up with at start "
                             "(the TUI still selects the clip for each wipe)")
+    add("--wipe-cache-format", choices=clipcache.FORMATS, default=GraphOptions.wipe_cache_format,
+        help="Precache wipes as raw frames (default) or nvJPEG color with lossless alpha")
     add("--wipe-cache-mb", type=float, default=GraphOptions.wipe_cache_mb,
         help="GPU wipe cache budget in MiB (default: 640; 0 decodes on each take)")
     add("--webui-url", default="", help="Register the graph with an AVPlumber web UI, e.g. http://127.0.0.1:22222")

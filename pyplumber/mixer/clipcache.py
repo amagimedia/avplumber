@@ -29,6 +29,7 @@ LOADER_EDGES = ("wipe_raw_pkt", "wipe_v_pkt", "wipe_dec_out", "wipe_fmt_out")
 DECODED_EDGE = "wipe_dec_out"
 CACHE_INPUT_EDGE = "wipe_rt_out"
 CACHE_NODE = "wipe_cache"
+FORMATS = ("raw", "nvjpeg")
 
 
 def loader_group(mixer_name: str) -> str:
@@ -38,7 +39,7 @@ def loader_group(mixer_name: str) -> str:
 
 def cache_node(*, name: str, src: str, dst: str, group: str, fps: str,
                store: str = STORE, budget_mb: float | None = None,
-               url: str = "", scrub_delay_ms: float | None = None) -> Dict[str, Any]:
+               url: str = "", scrub_delay_ms: float | None = None, cache_format: str = "raw") -> Dict[str, Any]:
     """Parameters for the clip_cache node.
 
     ``url`` names the clip the decode chain delivers when both groups start
@@ -49,6 +50,10 @@ def cache_node(*, name: str, src: str, dst: str, group: str, fps: str,
     """
     node: Dict[str, Any] = {"name": name, "src": src, "dst": dst, "group": group,
                             "fps": fps, "cache": store, "url": url}
+    if cache_format not in FORMATS:
+        raise ValueError(f"Unknown wipe cache format {cache_format!r}")
+    if cache_format != "raw":
+        node["cache_format"] = cache_format
     if budget_mb is not None:
         node["budget_mb"] = budget_mb
     if scrub_delay_ms is not None:

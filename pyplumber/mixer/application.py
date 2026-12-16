@@ -186,6 +186,7 @@ class MixerOptions:
     # For a show watched in the desktop app; a browser cannot play such a bus.
     local_aux_previews: bool = False
     cuda_ipc_slots: int = 12
+    wipe_cache_format: str = "raw"
 
     def __post_init__(self):
         if self.browser_frame_queue is None:
@@ -194,6 +195,8 @@ class MixerOptions:
     def validate(self) -> None:
         if self.working_format not in mixer_config.WORKING_FORMATS:
             raise ValueError(f"--working-format must be one of {mixer_config.WORKING_FORMATS}")
+        if self.wipe_cache_format not in clipcache.FORMATS:
+            raise ValueError(f"--wipe-cache-format must be one of {clipcache.FORMATS}")
         if self.wipe_color not in ("", "sdr"):
             raise ValueError("--wipe-color supports sdr only; HDR alpha wipes are unsupported")
         if not self.codec.endswith("_nvenc"):
@@ -1014,7 +1017,8 @@ def _make_builder(avp, api, options, *, canvas, fps, working_format, color: Colo
         defer_initial_routes=True, defer_output=True,
         keyframe_node=JANUS_KEYFRAME_NODE if options.janus_output else None,
         audio_router_node=options.audio_router_node or None,
-        cache_wipes_mb=options.wipe_cache_mb or None, working_format=working_format, color=color,
+        cache_wipes_mb=options.wipe_cache_mb or None, wipe_cache_format=options.wipe_cache_format,
+        working_format=working_format, color=color,
         wipe_color=options.wipe_color or wipe_color)
 
 
