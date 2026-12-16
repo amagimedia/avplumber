@@ -1424,8 +1424,61 @@ void discarding_superseded_frames_never_changes_what_is_drawn() {
     CHECK(most_plain == 8 && most_lean < 8);
 }
 
+// The clip arrives a tick early. Program is drawn by another compositor
+// with the same deadline, so it only arrives just after that deadline.
+static void wipe_waits_for_program_of_its_own_tick() {
+    using namespace avp::mixer;
+    const TickGrid grid({50, 1});
+    for (bool paired : {false, true}) {
+        Playout<int> overlay(2, grid, 40., TimestampMode::Presentation);
+        if (paired) overlay.setSameTickInput(0);
+        for (int n = 0; n < 60; ++n) {
+            const auto deadline = grid.time(n) + overlay.latencyNs();
+            overlay.push(1, n, grid.time(n));
+            auto *d = overlay.prepare(deadline, true);
+            if (!n || paired) {
+                CHECK(!d);
+                if (n) CHECK(overlay.nextDeadline() == deadline + 5000000);
+                overlay.push(0, n, grid.time(n));
+                d = overlay.prepare(deadline + 900000, true);
+            }
+            CHECK(d && d->index == n && *d->frames[1] == n);
+            CHECK(*d->frames[0] == (paired || !n ? n : n - 1));
+            overlay.commit();
+            if (n && !paired) overlay.push(0, n, grid.time(n));
+        }
+        CHECK(overlay.stats(0).repeats == (paired ? 0u : 1u));
+        CHECK(overlay.missedDeadlines() == 0);
+    }
+}
+
+static void missing_program_has_a_bounded_wait() {
+    using namespace avp::mixer;
+    const TickGrid grid({50, 1});
+    Playout<int> overlay(2, grid, 40., TimestampMode::Presentation);
+    overlay.setSameTickInput(0);
+    overlay.push(0, 0, grid.time(0));
+    overlay.push(1, 0, grid.time(0));
+    CHECK(overlay.prepare(40000000, true));
+    overlay.commit();
+    overlay.push(1, 1, grid.time(1));
+    CHECK(!overlay.prepare(60000000, true));
+    CHECK(!overlay.prepare(64999999, true));
+    const auto *held = overlay.prepare(65000000, true);
+    CHECK(held && *held->frames[0] == 0 && *held->frames[1] == 1);
+    overlay.commit();
+    overlay.push(0, 2, grid.time(2));
+    overlay.push(1, 2, grid.time(2));
+    const auto *fresh = overlay.prepare(80000000, true);
+    CHECK(fresh && *fresh->frames[0] == 2 && *fresh->frames[1] == 2);
+    overlay.commit();
+    CHECK(overlay.stats(0).repeats == 1 && overlay.missedDeadlines() == 0);
+}
+
 int main(int argc, char **argv) {
     const std::pair<const char *, void (*)()> cases[] = {
+        {"wipe_waits_for_program_of_its_own_tick", wipe_waits_for_program_of_its_own_tick},
+        {"missing_program_has_a_bounded_wait", missing_program_has_a_bounded_wait},
         {"decisions_borrow_frames_until_commit_including_repeats", decisions_borrow_frames_until_commit_including_repeats},
         {"prewarm_activation_keeps_the_reset_threshold", prewarm_activation_keeps_the_reset_threshold},
         {"input_offset_selects_a_late_source_one_tick_later", input_offset_selects_a_late_source_one_tick_later},

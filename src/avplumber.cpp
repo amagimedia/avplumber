@@ -1104,7 +1104,8 @@ public:
         };
 
         // mixer.move {"mixer":"mixer","scene":"scene_name","duration_sec":1.0,"curve":"ease-in-out",
-        //             "unmatched":"fade"}: layers of a source in both scenes glide from Program's
+        //             "unmatched":"fade","split":false}: split shares the two boxes' divider.
+        //             Layers of a source in both scenes glide from Program's
         //             placement to the scene's; the others fade (default) or cut at the half. It
         //             fades when it cannot glide; mixer.status "move" says why.
         commands_["mixer.move"] = [this, mixerOrchestrator, mixerJsonRequest](ClientStream &cs, std::string &arg) {
@@ -1118,7 +1119,7 @@ public:
                 ? std::optional<int64_t>(req.at("at_show_tick").get<int64_t>()) : std::nullopt,
                 InstanceSharedObjects<avp::ShowSync>::getIfExists(manager_->instanceData(), "show_sync").get());
             orch.move(req.at("scene").get<std::string>(), duration_sec, curve, req.value("unmatched", std::string("fade")),
-                      CommandTiming::received());
+                      CommandTiming::received(), req.value("split", false));
         };
 
         // mixer.lever {"mixer":"mixer","position":0.4,"duration_sec":1.0,"curve":"linear","color":null,

@@ -105,6 +105,14 @@ Do not attach a move request to EOF. Once finished, remove the metadata key and
 supply the destination through the ordinary layer metadata. Shot-cut policy,
 layout stabilisation and selection of endpoints belong to the caller.
 
+For a desk take between two stacked, full-width camera shots, send
+`mixer.move` with `"split":true`. Both cameras follow the same horizontal
+divider on each frame. The upper camera can also expand to fill the output
+or shrink from full height. Keep the same input and move ID for each camera.
+The compositor reads each frame's source picture before calculating its crop
+and rounds the shared divider to the output chroma grid. Other layouts and
+commands that omit this option use ordinary MOVE interpolation.
+
 Continuous moves preserve exact source coordinates even at integral odd pixels;
 they never briefly revert to chroma-aligned integer placement. A caller supplying
 its own continuous crop trajectory (for example an L1 viewport node) should set

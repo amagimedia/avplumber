@@ -8,18 +8,18 @@
 namespace avp::mixer {
 
 void MixerOrchestrator::move(const std::string& scene_name, double duration_sec, FadeCurve curve,
-                             const std::string& unmatched, CutLatency::Clock::time_point received) {
+                             const std::string& unmatched, CutLatency::Clock::time_point received, bool split) {
     if (!std::isfinite(duration_sec) || duration_sec <= 0) throw Error("mixer: invalid move duration");
     if (unmatched != "fade" && unmatched != "cut") throw Error("mixer: a move's unmatched sources fade or cut");
     avp::timeline::mark("move pressed: " + scene_name);
     std::lock_guard<std::mutex> lock(state_->mutex);
     if (!state_->scenes.count(scene_name)) throw Error("mixer: unknown scene: " + scene_name);
     if (actOnTransitionOnAir(scene_name, MixerState::TransitionMode::Move)) return;
-    beginMove(scene_name, duration_sec, curve, unmatched, monotonicNs(received), /*manual=*/false);
+    beginMove(scene_name, duration_sec, curve, unmatched, monotonicNs(received), /*manual=*/false, split);
 }
 
 void MixerOrchestrator::beginMove(const std::string& scene_name, double duration_sec, FadeCurve curve,
-                                  const std::string& unmatched, int64_t received_ns, bool manual) {
+                                  const std::string& unmatched, int64_t received_ns, bool manual, bool split) {
     const auto fadeInstead = [&](const std::string& why) {
         state_->last_move = {{"scene", scene_name}, {"result", "fade"}, {"reason", why}};
         logstream << "mixer: move to " << scene_name << " fades: " << why;
@@ -32,6 +32,7 @@ void MixerOrchestrator::beginMove(const std::string& scene_name, double duration
     std::string why;
     Parameters spec = planMove(*state_, state_->pgmScene(), state_->scenes.at(scene_name), generation, unmatched, why);
     if (spec.is_null()) return fadeInstead(why);
+    if (split) spec["split"] = true;
     state_->pending_move = std::move(spec);
     state_->pvw_slot_scene.clear();   // a preloaded Preview has no move in its composition
     try {

@@ -18,6 +18,8 @@
 // slot reads progress from the take clock and calls moveLayers per tick.
 #include "TakeClock.hpp"
 #include "layer_zoom.hpp"
+#include "source_picture.hpp"
+#include "split_move.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -35,6 +37,7 @@ struct MoveSpec {
     std::vector<LayerSpec> from;    // scene A's layers
     Parameters from_json;           // as received: the round trip without a LayerSpec serializer
     std::string unmatched = "fade"; // "fade" | "cut"
+    bool split = false;
     std::map<int, SourcePicture> pictures;   // by input: sources that are face sheets of one picture
 };
 
@@ -50,6 +53,7 @@ inline MoveSpec parseMoveSpec(const Parameters &p, ScaleFilter default_filter = 
     m.generation = p.value("generation", uint64_t(0));
     m.from_json = p.at("from");
     m.from = parseLayersArray(m.from_json, default_filter);
+    m.split = p.value("split", false);
     m.unmatched = p.value("unmatched", std::string("fade"));
     if (m.unmatched != "fade" && m.unmatched != "cut") throw Error("move: unmatched must be fade or cut");
     if (p.contains("pictures"))
@@ -64,6 +68,7 @@ inline MoveSpec parseMoveSpec(const Parameters &p, ScaleFilter default_filter = 
 
 inline Parameters moveSpecJson(const MoveSpec &m) {
     Parameters out{{"generation", m.generation}, {"from", m.from_json}, {"unmatched", m.unmatched}};
+    if (m.split) out["split"] = true;
     if (!m.pictures.empty()) {
         Parameters list = Parameters::array();
         for (const auto &[input, pic] : m.pictures) {
@@ -316,7 +321,9 @@ struct SlotMove {
     /// Rewrites `layers` (scene B's) for the tick at `pts_ns`; false, with them unchanged, when no
     /// move runs. `clock`: the mixer's published take clock, nullptr before the first take.
     bool apply(std::vector<LayerSpec> &layers, const TakeClock *clock, int64_t pts_ns,
-               const std::vector<const av::VideoFrame *> &sources, AVPixelFormat fmt) {
+               const std::vector<const av::VideoFrame *> &sources, AVPixelFormat fmt,
+               bool *resolved = nullptr) {
+        if (resolved) *resolved = false;
         if (!spec) return false;
         double s = 0;
         if (clock && clock->generation > spec->generation) {
@@ -331,6 +338,18 @@ struct SlotMove {
             s = clock->progress(pts_ns);
         }
         drawn = s;
+        if (spec->split && s > 0 && s < 1) {
+            // Virtual sports tiles sit outside the physical AVFrame. Resolve
+            // both ends before placement, exactly once for this frame.
+            auto a = spec->from, b = layers;
+            applySourcePictures(a, sources);
+            applySourcePictures(b, sources);
+            if (alignSplit(a, b, s, sources, fmt)) {
+                layers = moveLayers(a, b, s, sources, fmt, spec->unmatched);
+                if (resolved) *resolved = true;
+                return true;
+            }
+        }
         for (const auto &[input, pic] : pictures.declared) {
             const av::VideoFrame *f = input >= 0 && size_t(input) < sources.size() ? sources[size_t(input)] : nullptr;
             const AVDictionaryEntry *e = f && f->raw() ? av_dict_get(f->raw()->metadata, pic.metadata_key.c_str(), nullptr, 0) : nullptr;
