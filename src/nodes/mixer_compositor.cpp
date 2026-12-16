@@ -496,10 +496,11 @@ public:
             }
         }
         adjustZoom(layers, pts_ns, sources);
-        if (move_.spec) adjustMove(layers, pts_ns, sources);
+        const bool resolved = move_.spec && adjustMove(layers, pts_ns, sources);
         if (move_.spec && move_from) move_.spec->from = std::move(*move_from);
-        avp::mixer::applySourcePictures(layers, sources,
-            zoom_.spec && zoom_.error.empty() ? zoom_.spec->input : -1);
+        if (!resolved)
+            avp::mixer::applySourcePictures(layers, sources,
+                zoom_.spec && zoom_.error.empty() ? zoom_.spec->input : -1);
         // A layer at level 0 is not drawn; its input stays subscribed, so it can fade in on the
         // next tick. The others keep their inputs, which the legacy order takes from the position.
         if (std::any_of(layers.begin(), layers.end(), [](const LayerSpec &l) { return !(l.opacity > 0.f); })) {
@@ -510,12 +511,13 @@ public:
     }
 
     /// The move's layers for this tick; a failure draws the scene's own layers and drops the move.
-    void adjustMove(std::vector<LayerSpec> &layers, int64_t pts_ns, const std::vector<const av::VideoFrame *> &sources) {
+    bool adjustMove(std::vector<LayerSpec> &layers, int64_t pts_ns, const std::vector<const av::VideoFrame *> &sources) {
         const uint64_t generation = move_.spec->generation;
         const auto clock = mixer_ ? mixer_->clock() : nullptr;
         std::string error;
+        bool resolved = false;
         try {
-            move_.apply(layers, clock.get(), pts_ns, sources, draw_.canvas().sw_fmt);
+            move_.apply(layers, clock.get(), pts_ns, sources, draw_.canvas().sw_fmt, &resolved);
         } catch (const std::exception &e) {
             error = e.what();
             move_.set(std::nullopt);
@@ -524,6 +526,7 @@ public:
         std::lock_guard<std::mutex> lock(layers_mutex_);
         move_status_ = {{"generation", generation}, {"progress", move_.spec ? move_.drawn : 1.},
                         {"running", bool(move_.spec)}, {"error", error}, {"tick_ns", pts_ns}};
+        return resolved;
     }
 
     void adjustZoom(std::vector<LayerSpec> &layers, int64_t pts_ns, const std::vector<const av::VideoFrame *> &sources) {

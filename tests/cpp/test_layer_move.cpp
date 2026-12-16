@@ -287,6 +287,66 @@ static void tiles_glide_in_the_camera_picture() {
     }
 }
 
+// Logical crops for portrait and replay live outside this physical 1920x1080
+// frame. Both must resolve before placement, including the off-centre crop.
+static void shared_split_tracks_one_edge() {
+    av::VideoFrame hd(AV_PIX_FMT_NV12, 1920, 1080), cam(AV_PIX_FMT_NV12, 1920, 1080);
+    av_dict_set(&hd.raw()->metadata, "mixer_source_picture_v1",
+        R"({"reference":{"x":0,"y":0,"w":1920,"h":1080},"metadata_key":"view","mapped":[0,1,2]})", 0);
+    av_dict_set(&hd.raw()->metadata, "view", R"({"layers":[
+        {"input":0,"crop":{"x":0,"y":0,"w":1920,"h":1080},"dst_w":1920,"dst_h":1080},
+        {"input":1,"crop":{"x":1112,"y":0,"w":608,"h":1080},"dst_x":1920,"dst_w":608,"dst_h":1080},
+        {"input":2,"crop":{"x":704,"y":0,"w":1216,"h":1080},"dst_x":2528,"dst_w":1216,"dst_h":1080}]})", 0);
+    const auto full = layers(R"([{"input":0,"crop":{"x":1920,"y":0,"w":608,"h":1080},"dst_w":1080,"dst_h":1920}])");
+    const auto two = layers(R"([
+        {"input":0,"crop":{"x":2528,"y":34,"w":1216,"h":1012},"dst_w":1080,"dst_h":898},
+        {"input":1,"crop":{"x":392,"y":4,"w":1136,"h":1076},"dst_y":898,"dst_w":1080,"dst_h":1022}])");
+    const auto wide = layers(R"([
+        {"input":0,"crop":{"x":0,"y":0,"w":1920,"h":1080},"dst_w":1080,"dst_h":608,"fit":"contain"},
+        {"input":1,"crop":{"x":518,"y":4,"w":884,"h":1076},"dst_y":608,"dst_w":1080,"dst_h":1312}])");
+    const std::vector<const av::VideoFrame *> frames{&hd, &cam};
+    const TakeClock on = clockAt(1, 0, 500000000);
+    for (const auto *other : {&full, &two}) {
+        std::vector<int> path;
+        for (bool reverse : {false, true}) {
+            SlotMove motion;
+            MoveSpec spec;
+            spec.generation = 1;
+            spec.split = true;
+            spec.from = reverse ? wide : *other;
+            motion.set(spec);
+            int last = spec.from[0].dst_h;
+            for (int tick = 0; tick <= 25; ++tick) {
+                auto draw = reverse ? *other : wide;
+                bool resolved = false;
+                motion.apply(draw, &on, tick * 20000000LL, frames, AV_PIX_FMT_NV12, &resolved);
+                if (!resolved) applySourcePictures(draw, frames);
+                assert(resolved == (tick > 0 && tick < 25));
+                assert(draw.size() == ((tick == (reverse ? 25 : 0) && other == &full) ? 1u : 2u));
+                const auto &top = *byInput(draw, 0);
+                assert(top.opacity == 1 && top.dst_x == 0 && top.dst_y == 0 && top.dst_w == 1080);
+                const auto r = crop(top);
+                assert(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1920.0001 && r.y + r.h <= 1080.0001);
+                const int edge = top.dst_h;
+                assert(edge % 2 == 0 && (reverse ? edge >= last : edge <= last));
+                if (reverse) assert(path[25-tick] == edge);
+                else path.push_back(edge);
+                last = edge;
+                if (draw.size() == 2) {
+                    const auto &low = *byInput(draw, 1);
+                    assert(low.opacity == 1 && low.dst_y == edge && low.dst_y + low.dst_h == 1920);
+                    assert(low.dst_w == 1080 && low.crop_y >= 4);
+                }
+            }
+        }
+    }
+    auto spec = parseMoveSpec(Parameters::parse(R"({"generation":1,"from":[],"split":true})"));
+    assert(parseMoveSpec(moveSpecJson(spec)).split);
+    auto a = two, b = wide;
+    b[1].input = 3;
+    assert(!alignSplit(a, b, .5, frames, AV_PIX_FMT_NV12));
+}
+
 int main() {
     const Sources src;
     endpoints_verbatim(src);
@@ -301,6 +361,7 @@ int main() {
     unmatched_keeps_its_place(src);
     content_moves_as_one_picture(src);
     tiles_glide_in_the_camera_picture();
+    shared_split_tracks_one_edge();
     json_round_trip();
     slot_move_follows_the_take_clock(src);
     slot_move_drops_on_cancel_and_later_takes(src);

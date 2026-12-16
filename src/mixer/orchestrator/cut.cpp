@@ -221,6 +221,8 @@ void MixerOrchestrator::replacePreset(const std::string& scene_name, bool keep_m
         state_->pending_move = planMove(*state_, state_->pgmScene(), state_->scenes.at(scene_name),
                                         state_->take_move.at("generation").get<uint64_t>(),
                                         state_->take_move.at("unmatched").get<std::string>(), why);
+        if (!state_->pending_move.is_null() && state_->take_move.value("split", false))
+            state_->pending_move["split"] = true;
         if (!why.empty()) state_->last_move = {{"scene", scene_name}, {"result", "preset"}, {"reason", why}};
     }
     try {

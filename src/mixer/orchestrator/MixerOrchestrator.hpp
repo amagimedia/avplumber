@@ -133,7 +133,7 @@ private:
     /// Caller holds state_->mutex. A move take to `scene_name` (orchestrator/move.cpp), or a
     /// crossfade when the move cannot run (last_move says why).
     void beginMove(const std::string& scene_name, double duration_sec, FadeCurve curve, const std::string& unmatched,
-                   int64_t received_ns, bool manual);
+                   int64_t received_ns, bool manual, bool split = false);
     /// selectProgram's branch for a move: the destination slot's direct frames, on air from its
     /// first ready frame, the take clock started there.
     int selectMove(const std::vector<const av::VideoFrame*>& frames, int target, int64_t last_ns);
@@ -247,7 +247,8 @@ public:
     /// refusing the layers, makes it a fade; mixer.status `move` says why.
     void move(const std::string& scene_name, double duration_sec, FadeCurve curve = FadeCurve::Linear,
               const std::string& unmatched = "fade",
-              avp::mixer::CutLatency::Clock::time_point received = avp::mixer::CutLatency::Clock::now());
+              avp::mixer::CutLatency::Clock::time_point received = avp::mixer::CutLatency::Clock::now(),
+              bool split = false);
     /// The lever arm (T-bar) at `position` in [0, 1] (mixer.lever). From its rest it starts a
     /// manual mix to Preview with AUTO's `duration_sec`, `curve` and `dip`, or with a `wipe_file`
     /// a wipe of that cached clip, whose frame follows the lever; held at the lever's progress,
