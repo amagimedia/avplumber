@@ -291,6 +291,10 @@ endif
 ifeq ($(HAVE_CUDA)$(HAVE_NVJPEG),11)
 ifneq (,$(wildcard $(SRCDIR)/nodes/nvjpeg_enc.cpp))
 override LIBS_FLAGS += -lnvjpeg -lcudart
+ifeq ($(HAVE_NVCC),1)
+objs/src/nodes/clip_cache/clip_cache.o: override CXXFLAGS += -DHAVE_CLIP_NVJPEG=1
+$(eval $(call ptx_kernel,$(SRCDIR)/nodes/clip_cache/rgba.cu,avpl_clip_rgba,objs/src/nodes/clip_cache/clip_cache.o))
+endif
 endif
 else
 NODES_SRC := $(filter-out $(SRCDIR)/nodes/nvjpeg_enc.cpp,$(NODES_SRC))

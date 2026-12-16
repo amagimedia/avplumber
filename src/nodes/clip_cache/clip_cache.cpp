@@ -1,5 +1,8 @@
 #include "../node_common.hpp"
 #include "ClipCache.hpp"
+#if HAVE_CLIP_NVJPEG
+#include "NvjpegCache.hpp"
+#endif
 #include "../../MultiEventWait.hpp"
 #include "../../mixer/primitives/ClipScrub.hpp"
 #include "../../mixer/primitives/MonotonicClock.hpp"
@@ -46,6 +49,10 @@ class ClipCacheNode : public NodeSISO<av::VideoFrame, av::VideoFrame>,
                       public IFrameRateSource, public ITimeBaseSource {
 protected:
     std::shared_ptr<avp::clipcache::ClipCache> cache_;
+#if HAVE_CLIP_NVJPEG
+    bool compress_ = false;
+    std::shared_ptr<avp::clipcache::NvjpegCache> codec_;
+#endif
     av::Rational fps_{60, 1};
     avp::mixer::TickGrid grid_{av::Rational(60, 1)};
     Event wake_;                               // a play or load request
@@ -60,7 +67,7 @@ protected:
     size_t loaded_frames_ = 0;
     int logged_first_ = 0;
     std::string key_;                          // clip being replayed
-    std::vector<av::VideoFrame> playback_;
+    std::vector<avp::clipcache::Frame> playback_;
     std::vector<int64_t> offsets_;             // each frame's elapsedNs()
     int64_t length_ns_ = 0;
     size_t index_ = 0;
@@ -121,7 +128,7 @@ protected:
     /// Replays cached `clip` from the first tick still ahead: from its first frame
     /// on, or (`scrub` set) at the frame that schedule shows on each tick.
     void arm(const std::string& clip, std::optional<avp::mixer::RampNs> scrub) {
-        std::vector<av::VideoFrame> frames = cache_->take(clip);
+        std::vector<avp::clipcache::Frame> frames = cache_->take(clip);
         if (frames.empty()) throw Error("clip_cache: not cached: " + clip);
         std::lock_guard<std::mutex> lock(mutex_);
         playback_ = std::move(frames);
@@ -164,13 +171,13 @@ protected:
         const size_t frame = scrub_ ? avp::mixer::frameAt(offsets_, length_ns_,
                                           avp::mixer::rampAt(schedule_, grid_.time(tick)), grid_)
                                     : index_;
-        av::VideoFrame out = playback_[frame];
-        out.setTimeBase(timeBase());
-        out.setPts(av::Timestamp(tick, timeBase()));
-        out.setComplete(true);
-        // Never blocks under the mutex: a full queue means the consumer is not
-        // keeping up, and one frame late is no better than one frame less.
-        this->sink_->put(out, true);
+        if (auto out = picture(frame)) {
+            out->setTimeBase(timeBase());
+            out->setPts(av::Timestamp(tick, timeBase()));
+            out->setComplete(true);
+            // Never block a stop behind a full consumer queue.
+            this->sink_->put(*out, true);
+        }
         if (scrub_) {
             scrub_late_ += uint64_t(tick - next_tick_);
             next_tick_ = tick + 1;
@@ -179,6 +186,27 @@ protected:
             ++index_;
         }
         return true;
+    }
+
+    std::optional<av::VideoFrame> picture(size_t frame) {
+        const auto& stored = playback_[frame];
+        auto* packed = std::get_if<avp::clipcache::Frame::Packed>(&stored.data);
+        if (!packed) return stored.picture();
+        try {
+            return (*packed)->decode();
+        } catch (const std::exception& e) {
+            ++cache_->decode_errors;
+            logstream << "clip_cache: " << key_ << " frame " << frame << " failed: " << e.what();
+        }
+        // Never repeat a stale graphic or hold the clock on a decode error.
+        // Generate a transparent image with this tick's properties. If the
+        // CUDA context itself failed, let the compositor miss this tick.
+        try {
+            return (*packed)->decode(true);
+        } catch (const std::exception& e) {
+            logstream << "clip_cache: transparent fallback failed: " << e.what();
+            return std::nullopt;
+        }
     }
 
     static avp::mixer::RampNs schedule(const Parameters& value) {
@@ -219,7 +247,19 @@ public:
                       << " -> " << (picture ? "picture" : "ignored");
         }
         if (!picture) return;
-        if (!cache_->append(loading_key_, in, frameBytes(in))) {
+        avp::clipcache::Frame::Packed packed;
+#if HAVE_CLIP_NVJPEG
+        if (compress_) {
+            try {
+                packed = avp::clipcache::NvjpegCache::pack(codec_, in);
+            } catch (const std::exception& e) {
+                logstream << "clip_cache: using raw frames from here: " << e.what();
+                codec_.reset();
+                compress_ = false;
+            }
+        }
+#endif
+        if (!cache_->append(loading_key_, in, frameBytes(in), packed)) {
             logstream << "clip_cache: " << loading_key_ << " does not fit the budget; not cached";
             loading_key_.clear();
             loaded_frames_ = 0;
@@ -302,6 +342,15 @@ public:
         auto r = NodeSISO<av::VideoFrame, av::VideoFrame>::createCommon<ClipCacheNode>(nci.edges, params);
         r->cache_ = InstanceSharedObjects<avp::clipcache::ClipCache>::get(
             nci.instance, params.value("cache", std::string("clips")));
+        const std::string format = params.value("cache_format", "raw");
+        if (format != "raw" && format != "nvjpeg")
+            throw Error("clip_cache: cache_format must be raw or nvjpeg");
+        r->cache_->requestFormat(format);
+#if HAVE_CLIP_NVJPEG
+        r->compress_ = format == "nvjpeg";
+#else
+        if (format == "nvjpeg") logstream << "clip_cache: built without nvJPEG support, using raw";
+#endif
         if (params.count("fps")) r->fps_ = parseRatio(params["fps"]);
         r->grid_ = avp::mixer::TickGrid(r->fps_);
         const double scrub_delay_ms = params.value("scrub_delay_ms", 0.0);

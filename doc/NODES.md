@@ -191,6 +191,31 @@ Recommended options for displaying live video:
 -   negative\_time\_tolerance: 0.001 - 0.02 depending on clock precision of your system
 -   jitter\_margin: 0.1 or some more
 
+### `clip_cache`
+
+Keep short clips on the GPU for replay or scrubbing. Set `cache` to the shared
+store name, `budget_mb` to the payload budget in MiB, and `fps` to the output
+tick rate. Send `load` with the clip path, then feed frames with their original
+PTS followed by an end marker. Send `play` with the same path for a take.
+Both storage formats preserve every tick, including fully transparent frames.
+
+-   `cache_format=raw` (default) retains the decoded frames.
+-   `cache_format=nvjpeg` requires a CUDA RGBA input, a build with
+    `HAVE_CUDA=1 HAVE_NVCC=1 HAVE_NVJPEG=1`, and hardware JPEG decoding.
+    On load the device encodes RGB as lossy quality 95 JPEG with 4:4:4
+    chroma and keeps alpha losslessly. Fully transparent frames need only
+    metadata. An opaque frame needs only JPEG. The loader verifies each
+    encoded frame with the playback decoder. Unsupported inputs or a failed
+    load conversion switch subsequent storage to raw, including the failing
+    frame. A playback decode error requests a transparent frame at the
+    original tick.
+
+The `status` object shows `requested_format`, actual `cache_format`
+(`raw`, `nvjpeg` or `mixed`), `decode_errors`, cached payload `bytes` and
+the corresponding `raw_bytes`. These sizes exclude reusable codec buffers,
+frame pools, allocator overhead and metadata. Each entry in `clips` also
+reports its `format`, sizes and frame count.
+
 ### `demux`
 
 1 input, many outputs: `av::Packet`

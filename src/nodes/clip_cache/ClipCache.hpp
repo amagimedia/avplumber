@@ -3,26 +3,48 @@
 #include "../../instance_shared.hpp"
 #include "../../avutils.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace avp::clipcache {
 
-/// Decoded clips held in GPU memory, keyed by the path they were loaded from.
-///
-/// A media wipe is a short clip replayed on demand. Decoding it again for every
-/// take costs a file open, a decoder and a set of node threads at the exact
-/// moment the picture has to stay smooth. This store keeps the frames from the
-/// first pass so later takes are pure playback.
-///
-/// Frames are reference-counted AVFrames, so a cached clip costs its decoded
-/// size once no matter how many nodes replay it.
-struct Clip {
-    std::vector<av::VideoFrame> frames;
+/// A compressed frame keeps its original timestamp even when it needs no
+/// payload (a transparent frame). The decoder and its pool outlive eviction
+/// while another node still holds the clip for replay.
+struct CompressedFrame {
+    virtual ~CompressedFrame() = default;
+    virtual av::VideoFrame decode(bool transparent = false) const = 0;
+    av::Timestamp pts;
     size_t bytes = 0;
+    explicit CompressedFrame(av::Timestamp timestamp): pts(timestamp) {}
+};
+
+struct Frame {
+    using Packed = std::shared_ptr<const CompressedFrame>;
+    std::variant<av::VideoFrame, Packed> data;
+    av::Timestamp pts() const {
+        if (auto* p = std::get_if<Packed>(&data)) return (*p)->pts;
+        return std::get<av::VideoFrame>(data).pts();
+    }
+    av::VideoFrame picture() const {
+        if (auto* p = std::get_if<Packed>(&data)) return (*p)->decode();
+        return std::get<av::VideoFrame>(data);
+    }
+};
+
+/// Clips in device memory, keyed by source path. A take shares the stored
+/// frames and only unpacks the image due on the current tick.
+struct Clip {
+    std::vector<Frame> frames;
+    size_t bytes = 0;
+    size_t raw_bytes = 0;
+    size_t packed = 0;
     bool complete = false;
     int64_t last_used_ms = 0;
 };
@@ -32,6 +54,7 @@ class ClipCache : public InstanceShared<ClipCache> {
     std::map<std::string, Clip> clips_;
     size_t budget_bytes_ = 1024u * 1024u * 1024u;   // a wipe library, not a video server
     size_t bytes_ = 0;
+    std::string requested_ = "raw";
 
     static int64_t nowMs() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -60,13 +83,20 @@ class ClipCache : public InstanceShared<ClipCache> {
     }
 
 public:
+    std::atomic<uint64_t> decode_errors{0};
+
+    void requestFormat(const std::string& format) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        requested_ = format;
+    }
+
     void setBudget(size_t bytes) {
         std::lock_guard<std::mutex> lock(mutex_);
         budget_bytes_ = bytes;
     }
 
     /// The cached frames for *key*, or an empty vector when it is not cached yet.
-    std::vector<av::VideoFrame> take(const std::string& key) {
+    std::vector<Frame> take(const std::string& key) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = clips_.find(key);
         if (it == clips_.end() || !it->second.complete) return {};
@@ -91,7 +121,9 @@ public:
 
     /// Returns false when the clip would not fit even after eviction; the
     /// caller then keeps passing frames through without caching them.
-    bool append(const std::string& key, const av::VideoFrame& frame, size_t bytes) {
+    bool append(const std::string& key, const av::VideoFrame& frame, size_t raw_bytes,
+                const Frame::Packed& packed) {
+        const size_t bytes = packed ? packed->bytes : raw_bytes;
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = clips_.find(key);
         if (it == clips_.end()) return false;
@@ -100,7 +132,9 @@ public:
             drop(it);
             return false;
         }
-        it->second.frames.push_back(frame);
+        it->second.frames.push_back(packed ? Frame{packed} : Frame{frame});
+        it->second.packed += bool(packed);
+        it->second.raw_bytes += raw_bytes;
         it->second.bytes += bytes;
         bytes_ += bytes;
         return true;
@@ -122,10 +156,23 @@ public:
     Parameters status() {
         std::lock_guard<std::mutex> lock(mutex_);
         Parameters clips = Parameters::array();
-        for (const auto& [key, clip] : clips_)
+        size_t count = 0, packed = 0, raw_bytes = 0;
+        auto format = [&](size_t n, size_t compressed) -> std::string {
+            if (!n) return requested_;
+            return !compressed ? "raw" : compressed == n ? "nvjpeg" : "mixed";
+        };
+        for (const auto& [key, clip] : clips_) {
+            count += clip.frames.size();
+            packed += clip.packed;
+            raw_bytes += clip.raw_bytes;
             clips.push_back(Parameters({{"path", key}, {"frames", clip.frames.size()},
-                                        {"bytes", clip.bytes}, {"complete", clip.complete}}));
-        return Parameters({{"clips", clips}, {"bytes", bytes_}, {"budget_bytes", budget_bytes_}});
+                                        {"bytes", clip.bytes}, {"complete", clip.complete},
+                                        {"raw_bytes", clip.raw_bytes},
+                                        {"format", format(clip.frames.size(), clip.packed)}}));
+        }
+        return Parameters({{"clips", clips}, {"bytes", bytes_}, {"budget_bytes", budget_bytes_},
+                           {"raw_bytes", raw_bytes}, {"requested_format", requested_},
+                           {"cache_format", format(count, packed)}, {"decode_errors", decode_errors.load()}});
     }
 };
 
