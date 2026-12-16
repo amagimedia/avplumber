@@ -205,10 +205,12 @@ Both storage formats preserve every tick, including fully transparent frames.
     On load the device encodes RGB as lossy quality 95 JPEG with 4:4:4
     chroma and keeps alpha losslessly. Fully transparent frames need only
     metadata. An opaque frame needs only JPEG. The loader verifies each
-    encoded frame with the playback decoder. Unsupported inputs or a failed
-    load conversion switch subsequent storage to raw, including the failing
-    frame. A playback decode error requests a transparent frame at the
-    original tick.
+    encoded frame with the playback decoder. The decoder retries a rejected
+    or incomplete bitstream once after a reset. If the retry fails during
+    preload, only that frame stays raw. Other conversion failures leave
+    the rest of that clip raw. Compression resumes with the next clip.
+    An unrecoverable playback error requests a transparent frame at the
+    original tick and increments `decode_errors`.
 
 The `status` object shows `requested_format`, actual `cache_format`
 (`raw`, `nvjpeg` or `mixed`), `decode_errors`, cached payload `bytes` and
