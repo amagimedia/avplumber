@@ -107,6 +107,22 @@ const {launch, openPage, bigShow} = require('./page_fixture.cjs');
     await page.evaluate(() => { const clips = state.status.wipe_cache.clips; state.status.wipe_cache.clips = []; renderWipeCache();
       window.noClips = document.querySelector('#wipe-cache-tip td').textContent; state.status.wipe_cache.clips = clips; renderWipeCache(); });
     assert.equal(await page.evaluate(() => window.noClips), 'none yet');
+    // No fixed budget (clip_cache budget_mb 0): budget_bytes is null, never a number to divide by. The strip
+    // shows the bytes held, with the room left beside them when the engine reports it, and the tip says
+    // how much of the GPU the library must leave free.
+    const wipes = (cache) => page.evaluate((cache) => { const fixed = state.status.wipe_cache;
+      state.status.wipe_cache = {...fixed, ...cache}; renderWipeCache(); const m = document.querySelector('#wipe-cache');
+      const shown = [m.querySelector(':scope > b').textContent, m.querySelector('.bar i').style.getPropertyValue('--p'),
+        [...document.querySelectorAll('#wipe-cache-tip tr')].slice(1, 2).map((r) => [...r.cells].map((c) => c.textContent))[0]];
+      state.status.wipe_cache = fixed; renderWipeCache(); return shown; }, cache);
+    const library = {bytes: 1.4 * 2 ** 30, budget: 'library', budget_bytes: null, headroom_bytes: 2 ** 30};
+    assert.deepEqual(await wipes(library), ['1.4 GB', '0%', ['No fixed budget', 'must leave 1.0 GB of the GPU free']]);
+    assert.deepEqual(await wipes({...library, available_bytes: 5.6 * 2 ** 30}),
+      ['1.4 GB · 5.6 free', '20%', ['No fixed budget', 'must leave 1.0 GB of the GPU free']]);
+    assert.deepEqual(await wipes({budget: 'library', budget_bytes: null}).then((shown) => shown[2]),
+      ['No fixed budget', 'the library takes what it needs']);
+    assert.deepEqual(await wipes({budget: 'fixed', headroom_bytes: 0}), ['0.2/0.6 GB', '33%', ['diagonal_sweep.mov', '32 frames · 95 MB']]);
+    assert.equal(await page.locator('#wipe-cache > b').textContent(), '0.2/0.6 GB');
     assert.equal(await tipTitle('cpu'), 'CPU efficiency');
     assert.deepEqual(await values('cpu'), ['6.00', '32.0']);
     // THREAD shows the busiest thread. Its tip is one table of the mixer's threads by kind, the
