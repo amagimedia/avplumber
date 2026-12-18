@@ -33,7 +33,8 @@ class WipeLoaderSim:
         self.clips = {}
         self.raw = {}        # clip -> raw frames among those held
         self.failed = {}     # clip -> {"frame", "error"}
-        self.budget_frames = 1 << 20   # the cache budget; a frame takes 1 MiB
+        self.budget_frames = 1 << 20   # the cache budget; a frame takes 1 MiB. None: no fixed budget
+        self.headroom_mb = 0
         self.loading = ""
         self.alive = 0        # looks until the stopped chain's nodes are gone
         self.backlog = 0      # late frames the cache still has to discard
@@ -71,7 +72,8 @@ class WipeLoaderSim:
             self.raw[self.loading] = self.outcome.get("raw", 0)
             if self.outcome["cached"]:
                 self.clips[self.loading] = self.outcome["cached"]
-                while sum(self.clips.values()) > self.budget_frames and len(self.clips) > 1:
+                while self.budget_frames is not None and sum(self.clips.values()) > self.budget_frames \
+                        and len(self.clips) > 1:
                     del self.clips[next(iter(self.clips))]   # least recently used: the oldest load
             self.loading = ""
 
@@ -87,7 +89,10 @@ class WipeLoaderSim:
 
     def status(self, _key="status"):
         return {"loading": self.loading, "bytes": sum(self.clips.values()) << 20, "rejections": 0,
-                "budget_bytes": self.budget_frames << 20,
+                # As ClipCache::status: budget_bytes is null without a fixed budget, never a number.
+                "budget": "library" if self.budget_frames is None else "fixed",
+                "budget_bytes": None if self.budget_frames is None else self.budget_frames << 20,
+                "headroom_bytes": self.headroom_mb << 20,
                 "clips": [{"path": path, "frames": frames, "bytes": frames << 20, "complete": True,
                            "raw_frames": self.raw.get(path, 0),
                            "format": "nvjpeg" if not self.raw.get(path) else

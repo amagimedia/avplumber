@@ -226,8 +226,10 @@ Both storage formats preserve every tick, including fully transparent frames.
     not cached (`raw`).
 -   `budget_mb=0` (only with `fallback=none`): no fixed budget. The library
     takes what it needs and `vram_headroom_mb` alone bounds it; `status`
-    then reports `budget_bytes` as 2^64-1. pyplumber's mixer builder passes
-    0 under `--wipe-cache-fallback none` (any `--wipe-cache-mb` other than 0
+    then reports `budget` `library` and `budget_bytes` null (with a fixed
+    budget: `budget` `fixed` and `budget_bytes` the cap), and always
+    `headroom_bytes`, the `vram_headroom_mb` of an `nvjpeg` cache.
+    pyplumber's mixer builder passes 0 under `--wipe-cache-fallback none` (any `--wipe-cache-mb` other than 0
     only turns the cache on) with `--wipe-cache-headroom-mb` defaulting to
     1024 there.
 -   An unrecoverable playback error requests a transparent frame at the

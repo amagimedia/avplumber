@@ -1,4 +1,7 @@
 #include "node_common.hpp"
+#include <algorithm>
+#include <array>
+#include <deque>
 #include "../instance_shared.hpp"
 #include "../EventLoop.hpp"
 #include "../RealTimeTeam.hpp"
@@ -92,8 +95,43 @@ protected:
     uint64_t shift_generation_ = 0;
     AVTS fixed_seen_ = AV_NOPTS_VALUE;       // the team's fixed offset the state below belongs to
     AVTS fixed_prev_pkt_ts_ = AV_NOPTS_VALUE;
-    AVTS fixed_step_ = 0;                    // the last ordinary step between two frames
-    AVTS jump_handled_at_ = AV_NOPTS_VALUE;  // the frame whose jump is already handled
+    // The source's last ordinary steps between two frames; a followed jump continues one step after
+    // the previous frame by their low median (nominalStep), so one odd step (a stall, a jump the
+    // follower saw as ordinary) does not move the next jump.
+    static constexpr int kStepsKept = 15;
+    std::array<AVTS, kStepsKept> steps_{};
+    int steps_count_ = 0;
+    int steps_next_ = 0;
+    AVTS step_counted_at_ = AV_NOPTS_VALUE;  // the head frame whose step is in steps_ (looked at once per wait)
+    // The head frame whose jump is already handled. Cleared when that frame is consumed, so a later
+    // jump to the same timestamp (a sender that restarts at the same base again) is followed too.
+    AVTS jump_handled_at_ = AV_NOPTS_VALUE;
+    // Pinned here only (pinnedHere): a break seen at the queue's tail, where frames arrive. "from" is
+    // the newest frame before it and when it was first seen; "to" the newest after it and when;
+    // "ahead" how much further the timestamps moved than the clock (0 for a stall, the jump for a
+    // jump). The head uses it when it reaches the frame after "from".
+    struct TailBreak {
+        AVTS from = AV_NOPTS_VALUE;
+        AVTS from_at = 0;
+        AVTS to = AV_NOPTS_VALUE;
+        AVTS at = 0;
+        AVTS ahead = 0;
+    };
+    std::deque<TailBreak> tail_breaks_;      // oldest first, at most kTailBreaksKept: the head may be a delay behind
+    static constexpr size_t kTailBreaksKept = 8;
+    AVTS last_tail_look_ = AV_NOPTS_VALUE;   // when watchTail last looked
+    // The residual (RealTimeTeam::SourceShift) as measured: the largest in the current 2 s window.
+    AVTS residual_window_at_ = AV_NOPTS_VALUE;
+    AVTS residual_max_ = AV_NOPTS_VALUE;
+    // This node's first frame under a pin set before it existed (a group restart after the input
+    // reconnected): it may come on another timeline.
+    bool born_into_pin_ = false;
+    AVTS pin_at_create_ = AV_NOPTS_VALUE;    // the team's fixed offset when this node was created
+    AVTS adopt_pending_since_ = AV_NOPTS_VALUE; // a follower: the master's new correction seen, not yet taken
+    std::atomic<uint64_t> placed_at_arrival_{0};
+    bool tail_input_wait_ = false;           // the input was empty: the next frame is seen as it comes
+    std::atomic<uint64_t> jumps_followed_{0};
+    std::atomic<int64_t> source_shift_seen_{0};
     AVTS shift_wait_since_ = AV_NOPTS_VALUE;
     // "tai_delay": the source's timestamps are TAI times. Each frame is released this long after its
     // own: the team's offset is CLOCK_TAI - CLOCK_MONOTONIC (sampled now) minus it. Team units.
@@ -115,16 +153,143 @@ protected:
         fixTaiOffset();
     }
 
+    /// Arrival-pinned on this host alone: a fixed offset set from when frames arrived (the Jio
+    /// anchor's realtime.team.set_offset), with "fixed_max_buffered". A followed jump keeps the hold
+    /// the source had. A team shared with another host (a sync tick) or on TAI time keeps the
+    /// whole-second placement both hosts agree on.
+    bool pinnedHere() const {
+        return fixed_max_buffered_ >= 0 && team_ && team_->syncTick() <= 0 && tai_delay_ == AV_NOPTS_VALUE;
+    }
+    void addStep(AVTS step) {
+        steps_[steps_next_] = step;
+        steps_next_ = (steps_next_ + 1) % kStepsKept;
+        if (steps_count_ < kStepsKept) ++steps_count_;
+    }
+    AVTS nominalStep() const {
+        if (steps_count_ == 0) return 0;
+        std::array<AVTS, kStepsKept> sorted = steps_;
+        std::sort(sorted.begin(), sorted.begin() + steps_count_);
+        return sorted[(steps_count_ - 1) / 2];
+    }
+    /// Pinned here, on the master: watch the newest frame that has arrived (in "input_ts_queue",
+    /// else in this node's own input). A stall (no new frame for a while) or a jump (the timestamps
+    /// moved further than the clock, either way) is kept in tail_breaks_; a jump also holds the
+    /// backlog bound until the head has followed it. A newest timestamp a little below the last
+    /// (a packet queue's B-frame reorder) is not a break.
+    /// The tail is seen only when this node looks: every frame while frames flow, at once when the
+    /// input was empty. After a longer look-away (a pin's first wait of the whole delay, a full
+    /// sink) the frames that came meanwhile are taken to have come in real time and no break is
+    /// judged from it.
+    void watchTail(AVTS now_ts) {
+        if (!pinnedHere() || !is_master_) return;
+        const av::Timestamp last = input_ts_queue_ ? input_ts_queue_->lastTS() : this->edgeSource()->edge()->lastTS();
+        if (!last.isValid()) return;
+        const AVTS newest = rescaleTS(last, tb_to_rescale_ts_).timestamp();
+        const AVTS watch = std::max(secondsToTs(0.1f), 3 * nominalStep());
+        const bool watched = tail_input_wait_ ||
+                             (last_tail_look_ != AV_NOPTS_VALUE && now_ts - last_tail_look_ <= watch);
+        last_tail_look_ = now_ts;
+        tail_input_wait_ = false;
+        if (newest_seen_ == AV_NOPTS_VALUE) {
+            newest_seen_ = newest;
+            newest_changed_at_ = now_ts;
+            return;
+        }
+        if (newest == newest_seen_) return;
+        if (!watched) {
+            newest_changed_at_ = std::min(now_ts, newest_changed_at_ + std::max<AVTS>(0, newest - newest_seen_));
+            newest_seen_ = newest;
+            return;
+        }
+        const AVTS arrival_jump = secondsToTs(0.5f);
+        const AVTS idle = now_ts - newest_changed_at_;
+        const bool stalled = idle > watch;
+        if (!stalled && newest < newest_seen_ && newest_seen_ - newest < arrival_jump) return;
+        const AVTS ahead = (newest - newest_seen_) - idle;
+        if (ahead > arrival_jump || ahead < -arrival_jump || stalled) {
+            tail_breaks_.push_back({newest_seen_, newest_changed_at_, newest, now_ts, ahead});
+            if (tail_breaks_.size() > kTailBreaksKept) tail_breaks_.pop_front();
+        }
+        if (ahead > arrival_jump || ahead < -arrival_jump) queue_jump_at_ = now_ts;
+        newest_seen_ = newest;
+        newest_changed_at_ = now_ts;
+        // Seen as it came: its release before the delay less its arrival. Not across a break.
+        if (!stalled && ahead <= arrival_jump && ahead >= -arrival_jump) {
+            const AVTS residual = (newest - (team_->fixedOffset() + shift_)) - now_ts;
+            if (residual_max_ == AV_NOPTS_VALUE || residual > residual_max_) residual_max_ = residual;
+            if (residual_window_at_ == AV_NOPTS_VALUE) residual_window_at_ = now_ts;
+            if (now_ts - residual_window_at_ >= secondsToTs(2.0f)) {
+                team_->setSourceResidual(sync_source_, residual_max_);
+                residual_window_at_ = now_ts;
+                residual_max_ = AV_NOPTS_VALUE;
+            }
+        }
+    }
+
+    /// The first frame of a node created under a pin set before it (pinned here): the input came
+    /// back after a group restart. On the source's timeline as it was (a network break) it is due
+    /// within the delay and nothing changes. On another timeline (the sender restarted) it is
+    /// placed where it arrived, held as the source's frames were held before (the residual its
+    /// last master published), and the source's audio is moved with it. Returns true while a
+    /// follower waits for that placement.
+    bool placeBornFrame(AVTS pkt_ts, AVTS now_ts, bool ticks) {
+        const AVTS fixed = team_->fixedOffset();
+        const AVTS delay = getUserDelay();
+        const AVTS due = pkt_ts - (fixed + shift_) + delay - now_ts;
+        if (due >= negative_time_tolerance_ && due <= delay + secondsToTs(1.0f)) {
+            born_into_pin_ = false;
+            return false;
+        }
+        if (!is_master_) {
+            const auto published = team_->sourceShift(sync_source_);
+            if (published.manual && published.generation != shift_generation_) {
+                shift_ = published.shift;
+                shift_generation_ = published.generation;
+                born_into_pin_ = false;
+                shift_wait_since_ = AV_NOPTS_VALUE;
+                return false;
+            }
+            if (shift_wait_since_ == AV_NOPTS_VALUE) shift_wait_since_ = now_ts;
+            if (now_ts - shift_wait_since_ < secondsToTs(1.0f)) {
+                if (!ticks || tick_period_ == 0) this->scheduleProcess(av::Timestamp(now_ts + secondsToTs(0.01f), timebase_));
+                return true;
+            }
+            logstream << "fixed offset: no placement from the master of " << sync_source_ << " within 1 s, placing alone";
+        }
+        const AVTS residual = team_->sourceShift(sync_source_).residual;
+        shift_ = pkt_ts - fixed - (now_ts + (residual == AV_NOPTS_VALUE ? 0 : residual));
+        born_into_pin_ = false;
+        shift_wait_since_ = AV_NOPTS_VALUE;
+        ++placed_at_arrival_;
+        if (is_master_) shift_generation_ = team_->publishSourceShift(sync_source_, shift_, true);
+        logstream << "fixed offset: " << sync_source_ << " came back on another timeline (due in " << printDuration(due)
+                  << "), placed where it arrived, correction " << printDuration(shift_) << ", residual "
+                  << printDuration(residual == AV_NOPTS_VALUE ? 0 : residual);
+        return false;
+    }
+
     /// Follow a jump in this source's timestamps under a fixed team offset. Returns true while a
     /// follower (an audio node) waits for its master's correction for the same jump.
     bool followSourceJump(AVTS pkt_ts, AVTS now_ts, bool ticks) {
         const AVTS fixed = team_->fixedOffset();
         if (fixed != fixed_seen_) {   // synced anew: corrections start over
+            const bool born = fixed_seen_ == AV_NOPTS_VALUE && fixed == pin_at_create_;
             fixed_seen_ = fixed;
             shift_ = 0;
             shift_generation_ = 0;
             fixed_prev_pkt_ts_ = AV_NOPTS_VALUE;
             jump_handled_at_ = AV_NOPTS_VALUE;
+            steps_count_ = 0;
+            steps_next_ = 0;
+            tail_breaks_.clear();
+            adopt_pending_since_ = AV_NOPTS_VALUE;
+            // Created under this pin: the source's correction so far still holds for its timeline.
+            born_into_pin_ = born && pinnedHere();
+            if (born_into_pin_) {
+                const auto published = team_->sourceShift(sync_source_);
+                shift_ = published.shift;
+                shift_generation_ = published.generation;
+            }
         }
         const auto published = team_->sourceShift(sync_source_);
         // A correction set by command (a host that started after the jump) applies at once.
@@ -132,21 +297,73 @@ protected:
             shift_ = published.shift;
             shift_generation_ = published.generation;
         }
-        if (fixed_prev_pkt_ts_ == AV_NOPTS_VALUE) return false;
+        if (fixed_prev_pkt_ts_ == AV_NOPTS_VALUE) return born_into_pin_ ? placeBornFrame(pkt_ts, now_ts, ticks) : false;
+        // Handled already (the frame waited for its release, or for room downstream): nothing
+        // about it may count again, its step least of all.
+        if (jump_handled_at_ == pkt_ts) return false;
         const AVTS step = pkt_ts - fixed_prev_pkt_ts_;
+        const AVTS nominal = nominalStep();
+        const bool pinned = pinnedHere();
+        // The tail saw this frame come after a stall or a jump (pinned here, master only): the
+        // previous frame is the newest the tail saw before the break, or came a few frames after it
+        // between two looks. The closest such break is this frame's.
+        auto tail_it = tail_breaks_.end();
+        if (pinned && is_master_) {
+            for (auto it = tail_breaks_.begin(); it != tail_breaks_.end(); ++it) {
+                if (fixed_prev_pkt_ts_ >= it->from && fixed_prev_pkt_ts_ - it->from <= 4 * std::max<AVTS>(nominal, 1) &&
+                    (tail_it == tail_breaks_.end() || it->from >= tail_it->from)) tail_it = it;
+            }
+        }
+        const bool tail_break = tail_it != tail_breaks_.end();
+        TailBreak brk = tail_break ? *tail_it : TailBreak();
+        // The frame before the break may itself have come only at the end of a stall: an MPEG-TS
+        // demuxer gives a video frame (its PES has no length) when the next one starts, so after
+        // lost packets the last frame before the gap comes with the first after it. Measured from
+        // that frame, an honest gap of G reads as a jump G ahead and the camera would play G early
+        // for good. Measured from the last frame before the stall it is a stall again, and a real
+        // jump keeps its size with the stall counted as lateness (the hold stays).
+        if (tail_break && tail_it != tail_breaks_.begin()) {
+            const TailBreak &stall = *std::prev(tail_it);
+            if (stall.ahead < 0 && stall.to <= brk.from && brk.from - stall.to <= 4 * std::max<AVTS>(nominal, 1))
+                brk = TailBreak{stall.from, stall.from_at, brk.to, brk.at, stall.ahead + brk.ahead};
+        }
         // From the source's own timestamps, never from lateness: a network stall on one host must
         // not move that host alone. A step back is always a jump. A step forward is one only when
         // the frame lies far in the future under the current correction: after lost packets or a
         // stall the next frame is due now or overdue (the timeline did not move; late frames are
         // dropped as before), after a jump ahead it is due about the jump later.
+        // Pinned here, a follower takes its master's correction for a jump at its own frame where
+        // the timestamps leave their ordinary step (either way), or after 1 s: a jump ahead shorter
+        // than the threshold is no jump to it alone.
+        if (pinned && !is_master_ && !published.manual && published.generation != shift_generation_) {
+            const bool irregular = step <= 0 || (nominal > 0 && 2 * step > 3 * nominal);
+            if (adopt_pending_since_ == AV_NOPTS_VALUE) adopt_pending_since_ = now_ts;
+            if (irregular || now_ts - adopt_pending_since_ >= secondsToTs(1.0f)) {
+                shift_ = published.shift;
+                shift_generation_ = published.generation;
+                jump_handled_at_ = pkt_ts;
+                adopt_pending_since_ = AV_NOPTS_VALUE;
+                shift_wait_since_ = AV_NOPTS_VALUE;
+                ++jumps_followed_;
+                logstream << "fixed offset: timestamps of " << sync_source_ << " stepped " << printDuration(step)
+                          << ", took the source's correction " << printDuration(shift_);
+                return false;
+            }
+        }
+        // With the delay left out, a frame timed honestly is due between -delay and 0 here.
         const AVTS due_in = (pkt_ts - (fixed + shift_)) - now_ts;
-        const bool jumped = step < 0 || (step > discontinuity_threshold_ && due_in > discontinuity_threshold_);
+        // Pinned here the tail tells a jump ahead from a stall: the timestamps moved further than
+        // the clock did. The head alone cannot (both come after a long step).
+        const bool jumped = step < 0 || (step > discontinuity_threshold_ && due_in > discontinuity_threshold_) ||
+                            (tail_break && brk.ahead > secondsToTs(0.5f) && step - nominal > secondsToTs(0.25f));
         if (!jumped) {
-            if (step > 0) fixed_step_ = step;
+            if (step > 0 && step_counted_at_ != pkt_ts) {
+                addStep(step);
+                step_counted_at_ = pkt_ts;
+            }
             shift_wait_since_ = AV_NOPTS_VALUE;
             return false;
         }
-        if (jump_handled_at_ == pkt_ts) return false;
         if (!is_master_) {
             if (published.generation != shift_generation_) {   // the master's correction for this jump
                 shift_ = published.shift;
@@ -165,24 +382,55 @@ protected:
             logstream << "fixed offset: no correction from the source's master within 1 s, following the jump alone";
         }
         // Continue one ordinary step after the previous frame: exact when no time passed (a wrap,
-        // a loop). Frames that arrive later than that (a restart takes seconds) are moved later by
-        // whole seconds of show frames; that part depends on when they arrived here, so two hosts
-        // agree unless their arrivals straddle a second. Published for the other host either way.
-        AVTS shift = shift_ + step - fixed_step_;
-        const AVTS margin = secondsToTs(0.1f);
-        const AVTS release = pkt_ts - (fixed + shift);
-        if (release < now_ts + margin) {
-            const AVTS tick = team_->syncTick() > 0 ? team_->syncTick() : 1;
-            const AVTS quantum = std::max<AVTS>(1, (secondsToTs(1.0f) + tick / 2) / tick) * tick;
-            const AVTS behind = now_ts + margin - release;
-            shift -= (behind + quantum - 1) / quantum * quantum;
+        // a loop).
+        AVTS shift = shift_ + step - nominal;
+        AVTS came_late = 0;
+        AVTS made_due = 0;
+        if (pinned) {
+            // Pinned here: keep the hold the source had. Frames that came later than one step after
+            // the last one (a restart takes seconds) move later by just that, measured where they
+            // arrived (the first new frame taken to arrive in real time up to the newest), so the
+            // camera stays with the others. Frames that came sooner keep the continuation; the
+            // backlog bound trims a burst. Then the head is never placed overdue.
+            if (tail_break) {
+                // Both ends taken to arrive in real time from where the tail saw them.
+                const AVTS prev_at = std::min(brk.at, brk.from_at + (fixed_prev_pkt_ts_ - brk.from));
+                const AVTS arrived = std::min(brk.at, std::max(prev_at, brk.at - (brk.to - pkt_ts)));
+                const AVTS late = arrived - prev_at - nominal;
+                if (late > std::max(secondsToTs(0.1f), 3 * nominal)) {
+                    came_late = late;
+                    shift -= late;
+                }
+            }
+            const AVTS due = pkt_ts - (fixed + shift) + getUserDelay() - now_ts;
+            if (due < negative_time_tolerance_) {
+                made_due = -due;
+                shift += due;
+            }
+        } else {
+            // Shared with another host: frames that arrive later than that are moved later by
+            // whole seconds of show frames; that part depends on when they arrived here, so two
+            // hosts agree unless their arrivals straddle a second.
+            const AVTS margin = secondsToTs(0.1f);
+            const AVTS release = pkt_ts - (fixed + shift);
+            if (release < now_ts + margin) {
+                const AVTS tick = team_->syncTick() > 0 ? team_->syncTick() : 1;
+                const AVTS quantum = std::max<AVTS>(1, (secondsToTs(1.0f) + tick / 2) / tick) * tick;
+                const AVTS behind = now_ts + margin - release;
+                shift -= (behind + quantum - 1) / quantum * quantum;
+            }
         }
         shift_ = shift;
         jump_handled_at_ = pkt_ts;
         shift_wait_since_ = AV_NOPTS_VALUE;
+        if (tail_break) tail_breaks_.erase(tail_breaks_.begin(), tail_it + 1);   // it and the breaks the head has passed
+        ++jumps_followed_;
         if (is_master_) shift_generation_ = team_->publishSourceShift(sync_source_, shift);
         logstream << "fixed offset: timestamps of " << sync_source_ << " jumped by " << printDuration(step)
-                  << ", correction " << printDuration(shift) << " (realtime.team.source_shift gives it to the other host)";
+                  << ", correction " << printDuration(shift) << " (step " << printDuration(nominal)
+                  << (came_late ? ", came late by " + printDuration(came_late) : std::string())
+                  << (made_due ? ", made due now, " + printDuration(made_due) + " later" : std::string())
+                  << ", " << jumps_followed_.load() << " followed; realtime.team.source_shift gives it to the other host)";
         return false;
     }
 
@@ -202,8 +450,9 @@ protected:
         if (!last.isValid()) return;
         const AVTS newest = rescaleTS(last, tb_to_rescale_ts_).timestamp();
         // A jump in the queue ahead of the head: until the head reaches it (followSourceJump), the
-        // newest frame is on a timeline the offset does not describe yet.
-        if (newest != newest_seen_) {
+        // newest frame is on a timeline the offset does not describe yet. Pinned here, watchTail
+        // has looked already.
+        if (!pinnedHere() && newest != newest_seen_) {
             if (newest_seen_ != AV_NOPTS_VALUE) {
                 const AVTS ahead = (newest - newest_seen_) - (now_ts - newest_changed_at_);
                 if (ahead > discontinuity_threshold_ || ahead < -discontinuity_threshold_) queue_jump_at_ = now_ts;
@@ -319,6 +568,7 @@ public:
             T* dataptr = this->source_->peek(0);
             if (dataptr==nullptr) {
                 woken_too_late_ = false;
+                tail_input_wait_ = true;
                 if (!ticks) {
                     // retry when we have packet in source queue
                     this->processWhenSignalled(this->edgeSource()->edge()->producedEvent());
@@ -366,9 +616,11 @@ public:
                 bool waiting_for_shift = false;
                 if (fixed) {
                     if (tai_delay_ != AV_NOPTS_VALUE) followTaiClock(now_ts);
+                    watchTail(now_ts);
                     waiting_for_shift = followSourceJump(pkt_ts, now_ts, ticks);
                     if (!waiting_for_shift) boundFixedBacklog(pkt_ts, now_ts);
                     offset_ = team_->fixedOffset() + shift_;
+                    source_shift_seen_.store(shift_, std::memory_order_relaxed);
                     ready_ = true;
                     team_->watchClock();
                 } else if (emit && team_) {
@@ -412,7 +664,7 @@ public:
                         // offset stays, so the source is back in step with the next frame in time.
                         ++fixed_late_drops_;
                         if (fixed_last_report_ == AV_NOPTS_VALUE || now_ts - fixed_last_report_ >= secondsToTs(1.0f)) {
-                            logstream << "fixed offset: frame late by " << printDuration(-diff) << ", dropped ("
+                            logstream << "fixed offset: frame of " << sync_source_ << " late by " << printDuration(-diff) << ", dropped ("
                                       << fixed_late_drops_.load() << " so far)";
                             fixed_last_report_ = now_ts;
                         }
@@ -443,9 +695,12 @@ public:
                                 emit = false;
                                 consume = false;
                                 woken_too_late_ = false;
-                                // retry after waiting – schedule even if called from a tick when no internal tick clock is used
+                                // retry after waiting – schedule even if called from a tick when no internal tick clock is used.
+                                // Pinned here, look again at least every 0.1 s: a correction for the head
+                                // (its master's, a trim) and the tail are seen while it waits.
                                 if (!ticks || (tick_period_ == 0)) {
-                                    this->scheduleProcess(av::Timestamp(now_ts + diff, timebase_));
+                                    const AVTS wait = (fixed && pinnedHere()) ? std::min(diff, secondsToTs(0.1f)) : diff;
+                                    this->scheduleProcess(av::Timestamp(now_ts + wait, timebase_));
                                 }
                             } else {
                                 new_pts += diff;
@@ -549,8 +804,10 @@ public:
                         catchup_prev_pkt_ts_ = AV_NOPTS_VALUE;
                     }
                 }
-                if (team_ && team_->hasFixedOffset() && pkt_ts != AV_NOPTS_VALUE && pkt_ts != (AV_NOPTS_VALUE + 1))
+                if (team_ && team_->hasFixedOffset() && pkt_ts != AV_NOPTS_VALUE && pkt_ts != (AV_NOPTS_VALUE + 1)) {
                     fixed_prev_pkt_ts_ = pkt_ts;
+                    jump_handled_at_ = AV_NOPTS_VALUE;   // the marker is the head's alone
+                }
                 this->source_->pop();
 
                 // check whether there is next packet in the input queue 
@@ -654,6 +911,9 @@ public:
             res["offset_fixed"] = team_ && team_->hasFixedOffset();
             res["late_drops"] = fixed_late_drops_.load();
             res["backlog_trims"] = fixed_backlog_trims_.load();
+            res["jumps_followed"] = jumps_followed_.load();
+            res["placed_at_arrival"] = placed_at_arrival_.load();
+            res["source_shift_ts"] = source_shift_seen_.load(std::memory_order_relaxed);
             res["clock_drift_ns"] = team_ ? team_->clockDriftNs() : 0;
             return res;
         } else if (name == "sync_trace") {
@@ -795,6 +1055,7 @@ public:
         }
         if (params.count("team")) {
             r->team_ = InstanceSharedObjects<RealTimeTeam>::get(nci.instance, params["team"]);
+            if (r->team_->hasFixedOffset()) r->pin_at_create_ = r->team_->fixedOffset();
             r->team_->checkTimeBase(timebase);
             r->team_->addSeekTarget(r);
             // "sync": {"fps": "30000/1001", "offset": <shared offset>}: the same as realtime.team.sync
