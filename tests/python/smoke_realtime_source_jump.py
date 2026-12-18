@@ -43,7 +43,7 @@ def command(avp, line):
     return run(line)
 
 
-def run(events, *, before=9.0, after=8.0):
+def run(events, *, before=9.0, after=12.0):
     """Feed one source: *before* s steady (pinned after 1 s; the events come after the pin's
     first wait of the whole delay, as on a show that has been on air), then each event in turn:
     ("gap", seconds, step_ms) is a pause after which the next frame's timestamp is step_ms after
@@ -225,11 +225,14 @@ def main(names):
                  f", jumps {r['jumps']}, trims {r['trims']}, late-drop lines {r['late_lines']}, lost {r['lost']}, " \
                  f"longest release gap {r['max_release_gap']:.3f} s, audio-video up to {r['av'] * 1000:.0f} ms, " \
                  f"placed at arrival {r['placed']}"
+        # The hold after the last event, from the delay plus 2 s on, within two frames of the hold
+        # before it (the show's limit: 1-2 frames between a camera and its pair).
         ok = (len(r["jumps"]) == want["jumps"] and r["trims"] == 0 and r["late_lines"] == 0
+              and (a is not None or not events)
               and (r["lost"] == 0 or want.get("reconnect")) and r["placed"] == want.get("placed", 0)
               and b is not None and abs(b - DELAY) <= 0.06 and r["av"] <= 0.05)
         if a is not None:
-            ok = ok and abs(a - b) <= 0.1 and max(r["after"]) - min(r["after"]) <= 0.1
+            ok = ok and abs(a - b) <= 2 * STEP_MS / 1000 and max(r["after"]) - min(r["after"]) <= 2 * STEP_MS / 1000
         if "correction" in want:
             ok = ok and r["jumps"] and r["jumps"][0][1] == want["correction"]
         if want.get("cadence"):
