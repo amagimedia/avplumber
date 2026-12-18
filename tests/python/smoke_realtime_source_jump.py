@@ -43,8 +43,9 @@ def command(avp, line):
     return run(line)
 
 
-def run(events, *, before=3.0, after=8.0):
-    """Feed one source: *before* s steady (pinned after 1 s), then each event in turn:
+def run(events, *, before=9.0, after=8.0):
+    """Feed one source: *before* s steady (pinned after 1 s; the events come after the pin's
+    first wait of the whole delay, as on a show that has been on air), then each event in turn:
     ("gap", seconds, step_ms) is a pause after which the next frame's timestamp is step_ms after
     the last one (one frame plus the time lost for an honest stall, anything for a jump);
     ("to", seconds, pts_ms) the same with the next timestamp given; ("run", seconds) steady frames. Returns the frames {pts_key: (arrival, video release,
@@ -141,19 +142,16 @@ def summarize(frames, marks, lines, settle=DELAY + 2.0):
     first_event = marks[1][1] if len(marks) > 1 else None
     last_event = marks[-1][1] if len(marks) > 1 else None
     start_arrival = frames[seqs[0]][0]
-    # Steady part: from 2 s after the pin to the first event.
+    # Steady part: from 1 s after the pin to the first event.
     before = [frames[k][1] - frames[k][0] for k in seqs
-              if frames[k][1] is not None and frames[k][0] - start_arrival >= 3.0 - 0.0
+              if frames[k][1] is not None and frames[k][0] - start_arrival >= 2.0
               and (first_event is None or k < first_event)]
-    if first_event is None:
-        before = [frames[k][1] - frames[k][0] for k in seqs
-                  if frames[k][1] is not None and frames[k][0] - start_arrival >= 3.0]
     after = []
     if last_event is not None:
         t0 = frames[last_event][0]
         after = [frames[k][1] - frames[k][0] for k in seqs if k >= last_event and frames[k][1] is not None
                  and frames[k][0] - t0 >= settle]
-    released = sorted(frames[k][1] for k in seqs if frames[k][1] is not None and frames[k][0] - start_arrival >= 3.0)
+    released = sorted(frames[k][1] for k in seqs if frames[k][1] is not None and frames[k][0] - start_arrival >= 2.0)
     gaps = [b - a for a, b in zip(released, released[1:])]
     av = [abs(frames[k][2] - frames[k][1]) for k in seqs if frames[k][1] is not None and frames[k][2] is not None]
     lost = sum(1 for k in seqs if frames[k][1] is None and frames[k][0] - start_arrival >= 1.0)

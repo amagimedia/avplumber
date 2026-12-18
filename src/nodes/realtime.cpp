@@ -117,6 +117,8 @@ protected:
         AVTS ahead = 0;
     };
     TailBreak tail_break_;
+    AVTS last_tail_look_ = AV_NOPTS_VALUE;   // when watchTail last looked
+    bool tail_input_wait_ = false;           // the input was empty: the next frame is seen as it comes
     std::atomic<uint64_t> jumps_followed_{0};
     std::atomic<int64_t> source_shift_seen_{0};
     AVTS shift_wait_since_ = AV_NOPTS_VALUE;
@@ -163,20 +165,34 @@ protected:
     /// moved further than the clock, either way) is kept as tail_break_; a jump also holds the
     /// backlog bound until the head has followed it. A newest timestamp a little below the last
     /// (a packet queue's B-frame reorder) is not a break.
+    /// The tail is seen only when this node looks: every frame while frames flow, at once when the
+    /// input was empty. After a longer look-away (a pin's first wait of the whole delay, a full
+    /// sink) the frames that came meanwhile are taken to have come in real time and no break is
+    /// judged from it.
     void watchTail(AVTS now_ts) {
         if (!pinnedHere() || !is_master_) return;
         const av::Timestamp last = input_ts_queue_ ? input_ts_queue_->lastTS() : this->edgeSource()->edge()->lastTS();
         if (!last.isValid()) return;
         const AVTS newest = rescaleTS(last, tb_to_rescale_ts_).timestamp();
+        const AVTS watch = std::max(secondsToTs(0.1f), 3 * nominalStep());
+        const bool watched = tail_input_wait_ ||
+                             (last_tail_look_ != AV_NOPTS_VALUE && now_ts - last_tail_look_ <= watch);
+        last_tail_look_ = now_ts;
+        tail_input_wait_ = false;
         if (newest_seen_ == AV_NOPTS_VALUE) {
             newest_seen_ = newest;
             newest_changed_at_ = now_ts;
             return;
         }
         if (newest == newest_seen_) return;
+        if (!watched) {
+            newest_changed_at_ = std::min(now_ts, newest_changed_at_ + std::max<AVTS>(0, newest - newest_seen_));
+            newest_seen_ = newest;
+            return;
+        }
         const AVTS arrival_jump = secondsToTs(0.5f);
         const AVTS idle = now_ts - newest_changed_at_;
-        const bool stalled = idle > std::max(secondsToTs(0.1f), 3 * nominalStep());
+        const bool stalled = idle > watch;
         if (!stalled && newest < newest_seen_ && newest_seen_ - newest < arrival_jump) return;
         const AVTS ahead = (newest - newest_seen_) - idle;
         if (ahead > arrival_jump || ahead < -arrival_jump || stalled) {
@@ -443,6 +459,7 @@ public:
             T* dataptr = this->source_->peek(0);
             if (dataptr==nullptr) {
                 woken_too_late_ = false;
+                tail_input_wait_ = true;
                 if (!ticks) {
                     // retry when we have packet in source queue
                     this->processWhenSignalled(this->edgeSource()->edge()->producedEvent());
