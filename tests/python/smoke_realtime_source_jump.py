@@ -182,6 +182,9 @@ def summarize(frames, marks, lines, settle=DELAY + 2.0):
     released = sorted(frames[k][1] for k in seqs if frames[k][1] is not None and frames[k][0] - start_arrival >= 2.0)
     gaps = [b - a for a, b in zip(released, released[1:])]
     av = [abs(frames[k][2] - frames[k][1]) for k in seqs if frames[k][1] is not None and frames[k][2] is not None]
+    worst = max(((abs(frames[k][2] - frames[k][1]), k) for k in seqs if frames[k][1] is not None and frames[k][2] is not None), default=(0, None))
+    if worst[0] > 0.05:
+        print(f"  audio-video {worst[0] * 1000:.0f} ms at frame {worst[1]}, {frames[worst[1]][0] - start_arrival:.2f} s after the start")
     lost = sum(1 for k in seqs if frames[k][1] is None and frames[k][0] - start_arrival >= 1.0)
     jumps = [(int(a), int(b)) for a, b in JUMP_LINE.findall("\n".join(lines))]
     trims = sum("timeline moved earlier" in line for line in lines)
