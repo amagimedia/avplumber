@@ -315,7 +315,18 @@ protected:
             }
         }
         const bool tail_break = tail_it != tail_breaks_.end();
-        const TailBreak brk = tail_break ? *tail_it : TailBreak();
+        TailBreak brk = tail_break ? *tail_it : TailBreak();
+        // The frame before the break may itself have come only at the end of a stall: an MPEG-TS
+        // demuxer gives a video frame (its PES has no length) when the next one starts, so after
+        // lost packets the last frame before the gap comes with the first after it. Measured from
+        // that frame, an honest gap of G reads as a jump G ahead and the camera would play G early
+        // for good. Measured from the last frame before the stall it is a stall again, and a real
+        // jump keeps its size with the stall counted as lateness (the hold stays).
+        if (tail_break && tail_it != tail_breaks_.begin()) {
+            const TailBreak &stall = *std::prev(tail_it);
+            if (stall.ahead < 0 && stall.to <= brk.from && brk.from - stall.to <= 4 * std::max<AVTS>(nominal, 1))
+                brk = TailBreak{stall.from, stall.from_at, brk.to, brk.at, stall.ahead + brk.ahead};
+        }
         // From the source's own timestamps, never from lateness: a network stall on one host must
         // not move that host alone. A step back is always a jump. A step forward is one only when
         // the frame lies far in the future under the current correction: after lost packets or a

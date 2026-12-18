@@ -139,6 +139,19 @@ def run(events, *, before=9.0, after=12.0):
             clock[0] += seconds
             pts = value if event[0] == "to" else last[0] + value
             marks.append((f"{event[0]} {seconds}s {value:+d}ms", seq[0]))
+        elif event[0] == "held":
+            # An honest gap of *seconds* with its frames lost, as an SRT input shows it: MPEG-TS
+            # video PES carry no length, so the demuxer gives the last frame before the gap only
+            # when the next one starts, one step before the next frame (G seconds on).
+            seconds = event[1]
+            value = event[2] if len(event) > 2 else STEP_MS + round(seconds * 1000)
+            clock[0] += seconds
+            time.sleep(max(0.0, clock[0] - time.monotonic()))
+            put(last[0] + STEP_MS)
+            last[0] += STEP_MS
+            marks.append((f"held {seconds}s", seq[0] - 1))
+            clock[0] += STEP_MS / 1000
+            pts = last[0] + value
         else:
             steady(event[1])
     steady(after)
@@ -189,6 +202,14 @@ SCENARIOS = {
     "stall 1.5 s": ([stall(1.5)], dict(jumps=0)),
     "stall 3 s": ([stall(3.0)], dict(jumps=0)),
     "stall 8 s": ([stall(8.0)], dict(jumps=0)),
+    # The reviewer's case (18 Dec): an honest gap whose last frame comes out only when the stream
+    # resumes is a freeze, not a jump: the camera must keep its hold, not run the gap early.
+    "held gap 0.5 s": ([("held", 0.5)], dict(jumps=0)),
+    "held gap 1 s": ([("held", 1.0)], dict(jumps=0)),
+    "held gap 2 s": ([("held", 2.0)], dict(jumps=0)),
+    # The same frame held at a sender restart: the jump is followed and the pause kept as a freeze.
+    "held restart 3 s, back -3600 s": ([("held", 3.0, -3_600_000)], dict(jumps=1)),
+    "held restart 1 s, ahead +300 s": ([("held", 1.0, 300_000)], dict(jumps=1)),
     "wrap -0.1 s": ([("gap", 0.0, -100)], dict(jumps=1, correction=-14400, cadence=True)),
     "back -3600 s, no gap": ([("gap", 0.0, -3_600_000)], dict(jumps=1, cadence=True)),
     "ahead +3 s, no gap": ([("gap", 0.0, 3000)], dict(jumps=1, cadence=True)),
