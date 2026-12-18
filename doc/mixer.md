@@ -1068,7 +1068,9 @@ An AUX bus shows each preview change as described in
 and under `playout` each slot’s (`A`, `B`) node name in `compositor` and its
 running `frames`, `repeats` and `missed_deadlines` counters, published every 60 output frames. When `mixer.init`
 names a `wipe_cache_store`, `wipe_cache` holds that clip cache's `bytes`,
-`budget_bytes` and `clips` (`path`, `frames`, `bytes`, `complete`).
+`budget` (`fixed`, or `library`: no fixed budget), `budget_bytes` (null under `library`),
+`headroom_bytes` (the free device memory every new allocation must leave) and `clips`
+(`path`, `frames`, `bytes`, `complete`).
 `mixer.scenes <name>` lists registered scenes.
 
 The application exposes `node.object.get mixer_delivery per_source` for source

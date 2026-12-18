@@ -115,6 +115,17 @@ def test_strict_require_reports_failed_and_missing_clips_without_raising():
         clipcache.require_cached(sim, "mixer", [CLIP, other])   # not strict: as before
 
 
+def test_a_missing_clip_without_a_fixed_budget_is_named_not_divided_by_null():
+    # budget_mb 0 (fallback none): status reports budget "library" and budget_bytes null.
+    sim = WipeLoaderSim()
+    sim.budget_frames, sim.headroom_mb = None, 1024
+    sim.clips[CLIP] = 120
+    status = sim.status()
+    assert (status["budget"], status["budget_bytes"], status["headroom_bytes"]) == ("library", None, 1 << 30)
+    with pytest.raises(RuntimeError, match=r"other\.mov evicted to make room; 120 MiB cached, no fixed budget$"):
+        clipcache.require_cached(sim, "mixer", [CLIP, "/media/media_wipes/other.mov"])
+
+
 def test_strict_never_keeps_a_clip_with_raw_frames():
     sim = WipeLoaderSim()
     sim.script = [{"decoded": 120, "cached": 120, "raw": 1}]

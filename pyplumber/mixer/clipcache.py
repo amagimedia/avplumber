@@ -140,9 +140,11 @@ def require_cached(avp, mixer_name: str, clips: Iterable[str], *, strict: bool =
         return unavailable
     evicted = [clip for clip in clips if clip not in complete]
     if evicted:
+        budget = status.get("budget_bytes")   # null: no fixed budget (status "budget" "library")
         raise RuntimeError(
             f"the wipe cache does not hold every clip: {', '.join(evicted)} evicted to make room; "
-            f"{status['bytes'] / 1048576:.0f} MiB cached, budget {status['budget_bytes'] / 1048576:.0f} MiB")
+            f"{status['bytes'] / 1048576:.0f} MiB cached, "
+            + (f"budget {budget / 1048576:.0f} MiB" if budget is not None else "no fixed budget"))
     return {}
 
 

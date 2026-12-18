@@ -2940,14 +2940,24 @@ function renderPower(gpus) {
     ["USD / source / hour", price && sources > 0 ? `$${(price.hourly_usd / sources).toFixed(5)}` : "—"]]);
 }
 // mixer.status carries wipe_cache only while the mixer keeps decoded wipe clips in GPU memory.
+// budget "fixed": bytes of budget_bytes. budget "library" (budget_bytes null): no fixed budget, the
+// library takes what it needs while leaving headroom_bytes of the GPU free; with available_bytes (what
+// it could still take) the bar is bytes of bytes + available_bytes, without it there is no fraction.
 function renderWipeCache() {
   const cache = state.status?.wipe_cache, m = $("wipe-cache");
   m.hidden = !cache;
   if (!cache) return;
-  showMeter(m, cache.budget_bytes > 0 ? cache.bytes / cache.budget_bytes * 100 : NaN, gbText(cache.bytes / 2 ** 30, cache.budget_bytes / 2 ** 30));
+  const gb = (bytes) => (bytes / 2 ** 30).toFixed(1);
+  const fixed = cache.budget !== "library" && Number.isFinite(cache.budget_bytes) && cache.budget_bytes > 0;
+  const available = Number.isFinite(cache.available_bytes) ? cache.available_bytes : null;
+  if (fixed) showMeter(m, cache.bytes / cache.budget_bytes * 100, gbText(cache.bytes / 2 ** 30, cache.budget_bytes / 2 ** 30));
+  else if (available !== null) showMeter(m, cache.bytes / (cache.bytes + available) * 100, `${gb(cache.bytes)} GB · ${gb(available)} free`);
+  else showMeter(m, NaN, `${gb(cache.bytes)} GB`);
   const clips = (cache.clips || []).map((c) =>
     [c.path.split("/").pop(), `${c.frames} frames · ${Math.round(c.bytes / 2 ** 20)} MB${c.complete ? "" : " · loading"}`]);
-  setTip(m, "Wipe clips decoded in GPU memory", clips.length ? clips : [["none yet", ""]]);
+  const budget = fixed ? [] : [["No fixed budget", Number.isFinite(cache.headroom_bytes)
+    ? `must leave ${gb(cache.headroom_bytes)} GB of the GPU free` : "the library takes what it needs"]];
+  setTip(m, "Wipe clips decoded in GPU memory", [...budget, ...(clips.length ? clips : [["none yet", ""]])]);
 }
 // /api/state carries host where the backend reads /proc; its thread fields only while a mixer process runs.
 // LOAD is the 1-minute load average over the vCPUs (the bar clamps, the number does not); THREAD is the

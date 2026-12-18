@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -90,7 +91,10 @@ class ClipCache : public InstanceShared<ClipCache> {
     std::mutex mutex_;
     std::map<std::string, Clip> clips_;
     std::map<std::string, Failure> failed_;
-    size_t budget_bytes_ = 1024u * 1024u * 1024u;   // a wipe library, not a video server
+    /// Unset: no fixed budget. The library takes what it needs and only the free
+    /// device memory each new slab must leave (headroom_bytes_) bounds it.
+    std::optional<size_t> budget_bytes_ = size_t(1024u * 1024u * 1024u);   // a wipe library, not a video server
+    size_t headroom_bytes_ = 0;   // vram_headroom_mb of the node filling the cache, for status
     size_t bytes_ = 0;
     std::string requested_ = "raw";
     Fallback fallback_ = Fallback::Raw;
@@ -99,6 +103,9 @@ class ClipCache : public InstanceShared<ClipCache> {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
+
+    /// Caller holds the lock. Without a fixed budget nothing is ever over it.
+    bool overBudget(size_t incoming) const { return budget_bytes_ && bytes_ + incoming > *budget_bytes_; }
 
     /// Caller holds the lock.
     void drop(std::map<std::string, Clip>::iterator it) {
@@ -109,7 +116,7 @@ class ClipCache : public InstanceShared<ClipCache> {
     /// Caller holds the lock. Drops whole clips, least recently used first,
     /// never the one being written.
     void evictFor(size_t incoming, const std::string& keep) {
-        while (bytes_ + incoming > budget_bytes_) {
+        while (overBudget(incoming)) {
             auto oldest = clips_.end();
             for (auto it = clips_.begin(); it != clips_.end(); ++it) {
                 if (it->first == keep || !it->second.complete) continue;
@@ -138,9 +145,16 @@ public:
         fallback_ = fallback;
     }
 
-    void setBudget(size_t bytes) {
+    /// std::nullopt: no fixed budget (clip_cache budget_mb 0, fallback none only).
+    void setBudget(std::optional<size_t> bytes) {
         std::lock_guard<std::mutex> lock(mutex_);
         budget_bytes_ = bytes;
+    }
+
+    /// The free device memory the codec leaves on every allocation; reported, not enforced here.
+    void setHeadroom(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        headroom_bytes_ = bytes;
     }
 
     /// The cached frames for *key*, or an empty vector when it is not cached.
@@ -188,7 +202,7 @@ public:
         auto it = clips_.find(key);
         if (it == clips_.end()) return false;
         if (fallback_ == Fallback::Raw) evictFor(bytes, key);
-        if (bytes_ + bytes > budget_bytes_) {
+        if (overBudget(bytes)) {
             drop(it);
             return false;
         }
@@ -246,7 +260,12 @@ public:
         for (const auto& [key, failure] : failed_)
             failed.push_back(Parameters({{"path", key}, {"frame", failure.frame}, {"error", failure.error}}));
         return Parameters({{"clips", clips}, {"failed_clips", failed}, {"bytes", bytes_},
-                           {"payload_bytes", payload}, {"budget_bytes", budget_bytes_},
+                           {"payload_bytes", payload},
+                           // "fixed": budget_bytes is the cap. "library": no fixed budget, budget_bytes is
+                           // null and the cache may grow while every slab leaves headroom_bytes free.
+                           {"budget", budget_bytes_ ? "fixed" : "library"},
+                           {"budget_bytes", budget_bytes_ ? Parameters(*budget_bytes_) : Parameters(nullptr)},
+                           {"headroom_bytes", headroom_bytes_},
                            {"raw_bytes", raw_bytes}, {"raw_frames", count - packed},
                            {"requested_format", requested_}, {"fallback", fallbackName(fallback_)},
                            {"cache_format", format(count, packed)}, {"decode_errors", decode_errors.load()},

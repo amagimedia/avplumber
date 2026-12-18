@@ -15,7 +15,6 @@ extern "C" {
 }
 
 #include <chrono>
-#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -368,6 +367,7 @@ public:
 #if HAVE_CLIP_NVJPEG
         r->compress_ = format == "nvjpeg";
         r->arena_.headroom_bytes = size_t(params.value("vram_headroom_mb", 0.0) * 1048576.0);
+        if (r->compress_) r->cache_->setHeadroom(r->arena_.headroom_bytes);
 #else
         if (format == "nvjpeg" && r->fallback_ == avp::clipcache::Fallback::None)
             throw Error("clip_cache: fallback none requires a build with nvJPEG support");
@@ -385,8 +385,8 @@ public:
             // allocation must leave vram_headroom_mb of the device free, or its clip fails.
             if (budget_mb == 0 && r->fallback_ != avp::clipcache::Fallback::None)
                 throw Error("clip_cache: budget_mb 0 (the library's own size) requires fallback none");
-            r->cache_->setBudget(budget_mb == 0 ? std::numeric_limits<size_t>::max()
-                                                : size_t(budget_mb * 1024.0 * 1024.0));
+            r->cache_->setBudget(budget_mb == 0 ? std::nullopt
+                                                : std::optional<size_t>(size_t(budget_mb * 1024.0 * 1024.0)));
         }
         // End-of-stream markers from the decode chain are clip boundaries, not this
         // node's end; forwarding one would end the compositor's clip input.
