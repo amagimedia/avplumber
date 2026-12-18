@@ -118,7 +118,7 @@ protected:
         AVTS ahead = 0;
     };
     std::deque<TailBreak> tail_breaks_;      // oldest first, at most kTailBreaksKept: the head may be a delay behind
-    static constexpr size_t kTailBreaksKept = 32;
+    static constexpr size_t kTailBreaksKept = 8;
     AVTS last_tail_look_ = AV_NOPTS_VALUE;   // when watchTail last looked
     // The residual (RealTimeTeam::SourceShift) as measured: the largest in the current 2 s window.
     AVTS residual_window_at_ = AV_NOPTS_VALUE;
@@ -129,11 +129,6 @@ protected:
     AVTS pin_at_create_ = AV_NOPTS_VALUE;    // the team's fixed offset when this node was created
     AVTS adopt_pending_since_ = AV_NOPTS_VALUE; // a follower: the master's new correction seen, not yet taken
     std::atomic<uint64_t> placed_at_arrival_{0};
-    // After a placement at arrival (master): for 1 s the largest excess seen as frames come, then
-    // one correction to the source's residual (its first frame may have come late or early).
-    AVTS settle_until_ = AV_NOPTS_VALUE;
-    AVTS settle_target_ = 0;
-    AVTS settle_max_ = AV_NOPTS_VALUE;
     bool tail_input_wait_ = false;           // the input was empty: the next frame is seen as it comes
     std::atomic<uint64_t> jumps_followed_{0};
     std::atomic<int64_t> source_shift_seen_{0};
@@ -213,13 +208,7 @@ protected:
         const AVTS ahead = (newest - newest_seen_) - idle;
         if (ahead > arrival_jump || ahead < -arrival_jump || stalled) {
             tail_breaks_.push_back({newest_seen_, newest_changed_at_, newest, now_ts, ahead});
-            if (tail_breaks_.size() > kTailBreaksKept) {
-                // Full (an input that comes in clumps, an AI lane): a stall goes before a jump.
-                auto oldest_stall = std::find_if(tail_breaks_.begin(), tail_breaks_.end(), [arrival_jump](const TailBreak &b) {
-                    return b.ahead <= arrival_jump && b.ahead >= -arrival_jump;
-                });
-                tail_breaks_.erase(oldest_stall != tail_breaks_.end() ? oldest_stall : tail_breaks_.begin());
-            }
+            if (tail_breaks_.size() > kTailBreaksKept) tail_breaks_.pop_front();
         }
         if (ahead > arrival_jump || ahead < -arrival_jump) queue_jump_at_ = now_ts;
         newest_seen_ = newest;
@@ -227,11 +216,6 @@ protected:
         // Seen as it came: its release before the delay less its arrival. Not across a break.
         if (!stalled && ahead <= arrival_jump && ahead >= -arrival_jump) {
             const AVTS residual = (newest - (team_->fixedOffset() + shift_)) - now_ts;
-            if (settle_until_ != AV_NOPTS_VALUE) {
-                if (settle_max_ == AV_NOPTS_VALUE || residual > settle_max_) settle_max_ = residual;
-                if (now_ts >= settle_until_) settleAfterPlacement();
-                return;   // not published until settled
-            }
             if (residual_max_ == AV_NOPTS_VALUE || residual > residual_max_) residual_max_ = residual;
             if (residual_window_at_ == AV_NOPTS_VALUE) residual_window_at_ = now_ts;
             if (now_ts - residual_window_at_ >= secondsToTs(2.0f)) {
@@ -240,22 +224,6 @@ protected:
                 residual_max_ = AV_NOPTS_VALUE;
             }
         }
-    }
-
-    /// The second of frames after a placement at arrival is held as the source's frames were
-    /// before (its residual): a first frame that came late (a decoder's start) or early is not
-    /// what the camera keeps. One correction, published for the audio.
-    void settleAfterPlacement() {
-        const AVTS off = settle_max_ - settle_target_;
-        settle_until_ = AV_NOPTS_VALUE;
-        settle_max_ = AV_NOPTS_VALUE;
-        residual_max_ = AV_NOPTS_VALUE;
-        residual_window_at_ = AV_NOPTS_VALUE;
-        if (off <= std::max<AVTS>(nominalStep(), secondsToTs(0.02f)) && off >= -std::max<AVTS>(nominalStep(), secondsToTs(0.02f))) return;
-        shift_ += off;
-        shift_generation_ = team_->publishSourceShift(sync_source_, shift_, true);
-        logstream << "fixed offset: " << sync_source_ << " settled after it came back: held " << printDuration(off)
-                  << (off > 0 ? " longer" : " shorter") << " than before, correction " << printDuration(shift_);
     }
 
     /// The first frame of a node created under a pin set before it (pinned here): the input came
@@ -293,12 +261,7 @@ protected:
         born_into_pin_ = false;
         shift_wait_since_ = AV_NOPTS_VALUE;
         ++placed_at_arrival_;
-        if (is_master_) {
-            shift_generation_ = team_->publishSourceShift(sync_source_, shift_, true);
-            settle_until_ = now_ts + secondsToTs(1.0f);
-            settle_target_ = residual == AV_NOPTS_VALUE ? 0 : residual;
-            settle_max_ = AV_NOPTS_VALUE;
-        }
+        if (is_master_) shift_generation_ = team_->publishSourceShift(sync_source_, shift_, true);
         logstream << "fixed offset: " << sync_source_ << " came back on another timeline (due in " << printDuration(due)
                   << "), placed where it arrived, correction " << printDuration(shift_) << ", residual "
                   << printDuration(residual == AV_NOPTS_VALUE ? 0 : residual);
@@ -320,8 +283,6 @@ protected:
             steps_next_ = 0;
             tail_breaks_.clear();
             adopt_pending_since_ = AV_NOPTS_VALUE;
-            settle_until_ = AV_NOPTS_VALUE;
-            settle_max_ = AV_NOPTS_VALUE;
             // Created under this pin: the source's correction so far still holds for its timeline.
             born_into_pin_ = born && pinnedHere();
             if (born_into_pin_) {
@@ -489,10 +450,6 @@ protected:
             newest_changed_at_ = now_ts;
         }
         if (jump_handled_at_ == pkt_ts) queue_jump_at_ = AV_NOPTS_VALUE;
-        if (settle_until_ != AV_NOPTS_VALUE) {   // settling after a placement at arrival: that corrects it
-            excess_since_ = AV_NOPTS_VALUE;
-            return;
-        }
         if (queue_jump_at_ != AV_NOPTS_VALUE) {
             if (now_ts - queue_jump_at_ < getUserDelay() + secondsToTs(5.0f)) {
                 excess_since_ = AV_NOPTS_VALUE;
