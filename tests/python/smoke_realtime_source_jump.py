@@ -43,14 +43,18 @@ def command(avp, line):
     return run(line)
 
 
-def run(events, *, before=9.0, after=12.0):
+def run(events, *, before=9.0, after=12.0, pin_edge=0.0):
     """Feed one source: *before* s steady (pinned after 1 s; the events come after the pin's
     first wait of the whole delay, as on a show that has been on air), then each event in turn:
     ("gap", seconds, step_ms) is a pause after which the next frame's timestamp is step_ms after
     the last one (one frame plus the time lost for an honest stall, anything for a jump);
     ("to", seconds, pts_ms) the same with the next timestamp given; ("reconnect", seconds, step_ms)
     the same with the group restarted at the start of the pause (the pacers created again, their
-    input emptied, as when the input reconnects); ("run", seconds) steady frames. Returns the frames {pts_key: (arrival, video release,
+    input emptied, as when the input reconnects), a fourth value delays its first frame by that
+    many seconds (a decoder's start) with the next frames in a burst after it; ("run", seconds)
+    steady frames. *pin_edge*: the pin is taken that much before the frames reach the pacer (Jio
+    pins at the packet edge, about 0.2 s before the decoded frames), so they are held the delay
+    less it. Returns the frames {pts_key: (arrival, video release,
     audio release)} keyed by (segment, pts), the segment start arrivals, and the log lines."""
     avp = AVPlumber()
     errors, lines = [], []
@@ -101,16 +105,19 @@ def run(events, *, before=9.0, after=12.0):
     clock = [time.monotonic()]   # when the next frame is due
     marks = []                   # (label, first seq of the segment)
 
+    late_first = [0.0]
+
     def steady(seconds, pin_at=None):
         nonlocal pts
         end = clock[0] + seconds
         pinned = False
         while clock[0] < end:
-            time.sleep(max(0.0, clock[0] - time.monotonic()))
+            time.sleep(max(0.0, clock[0] + late_first[0] - time.monotonic()))
+            late_first[0] = 0.0
             put(pts)
             last[0] = pts
             if pin_at is not None and not pinned and clock[0] - start >= pin_at:
-                offset = round((pts / 1000 - arrival[seq[0] - 1]) * TEAM_TB)
+                offset = round((pts / 1000 - (arrival[seq[0] - 1] - pin_edge)) * TEAM_TB)
                 command(avp, f"realtime.team.set_delay cam {DELAY:.4f}")
                 command(avp, f"realtime.team.set_offset cam {offset}")
                 pinned = True
@@ -122,7 +129,9 @@ def run(events, *, before=9.0, after=12.0):
     marks.append(("before", 0))
     for event in events:
         if event[0] in ("gap", "to", "reconnect"):
-            _, seconds, value = event
+            seconds, value = event[1], event[2]
+            if len(event) > 3:
+                late_first[0] = event[3]
             if event[0] == "reconnect":
                 # stopNodes is asynchronous: empty the input only once both pacers are gone (it has
                 # one consumer), as the group's own start clears an edge it feeds itself.
@@ -202,6 +211,11 @@ SCENARIOS = {
     "reconnect 3 s, back -3600 s": ([("reconnect", 3.0, -3_600_000)], dict(jumps=0, placed=1, reconnect=True)),
     "reconnect 3 s, ahead +300 s": ([("reconnect", 3.0, 300_000)], dict(jumps=0, placed=1, reconnect=True)),
     "reconnect 3 s, same timeline": ([("reconnect", 3.0, STEP_MS + 3000)], dict(jumps=0, placed=0, reconnect=True)),
+    # As on Jio: pinned 0.2 s before the pacer's edge, and the first frame after the reconnect 1 s
+    # late with a burst behind it: the camera ends held as before, not 0.2 s or 1 s off its pair.
+    "reconnect 3 s, back -3600 s, pinned 0.2 s early, first frame 1 s late":
+        ([("reconnect", 3.0, -3_600_000, 1.0)], dict(jumps=0, placed=1, reconnect=True, pin_edge=0.2, late_ok=True)),
+    "restart 3 s, back -3600 s, pinned 0.2 s early": ([("gap", 3.0, -3_600_000)], dict(jumps=1, pin_edge=0.2)),
 }
 
 
@@ -216,7 +230,7 @@ def main(names):
     # Arguments pick the scenarios whose names contain them; none: all.
     for name in [n for n in SCENARIOS if not names or any(a in n for a in names)]:
         events, want = SCENARIOS[name]
-        frames, marks, lines = run(events)
+        frames, marks, lines = run(events, pin_edge=want.get("pin_edge", 0.0))
         r = summarize(frames, marks, lines)
         b = statistics.median(r["before"]) if r["before"] else None
         a = statistics.median(r["after"]) if r["after"] else None
@@ -227,10 +241,11 @@ def main(names):
                  f"placed at arrival {r['placed']}"
         # The hold after the last event, from the delay plus 2 s on, within two frames of the hold
         # before it (the show's limit: 1-2 frames between a camera and its pair).
-        ok = (len(r["jumps"]) == want["jumps"] and r["trims"] == 0 and r["late_lines"] == 0
+        held = DELAY - want.get("pin_edge", 0.0)
+        ok = (len(r["jumps"]) == want["jumps"] and r["trims"] == 0 and (r["late_lines"] == 0 or want.get("late_ok"))
               and (a is not None or not events)
               and (r["lost"] == 0 or want.get("reconnect")) and r["placed"] == want.get("placed", 0)
-              and b is not None and abs(b - DELAY) <= 0.06 and r["av"] <= 0.05)
+              and b is not None and abs(b - held) <= 0.06 and r["av"] <= 0.05)
         if a is not None:
             ok = ok and abs(a - b) <= 2 * STEP_MS / 1000 and max(r["after"]) - min(r["after"]) <= 2 * STEP_MS / 1000
         if "correction" in want:
