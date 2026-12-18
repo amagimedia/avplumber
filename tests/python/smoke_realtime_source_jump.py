@@ -3,7 +3,7 @@ jumps, backward and forward, with and without a gap, without a held picture, a t
 and a steady or merely stalled sender is untouched.
 
 Run in the built avplumber environment:
-    python3 tests/python/smoke_realtime_source_jump.py [scenario ...]
+    python3 tests/python/smoke_realtime_source_jump.py [part of a scenario's name ...]
 
 The values are the Jio show's: 50 fps, a 6.5 s delay, discontinuity_threshold the delay plus
 0.1 s (cricket/playout.py), fixed_max_buffered 0.2 s. On 2026-12-18 a sender's loop wrap (its
@@ -124,7 +124,14 @@ def run(events, *, before=9.0, after=8.0):
         if event[0] in ("gap", "to", "reconnect"):
             _, seconds, value = event
             if event[0] == "reconnect":
+                # stopNodes is asynchronous: empty the input only once both pacers are gone (it has
+                # one consumer), as the group's own start clears an edge it feeds itself.
+                stopped = sum("Stopping node rt_" in line and "done" in line for line in lines)
                 avp.group("g").stopNodes()
+                deadline = time.monotonic() + 5.0
+                while sum("Stopping node rt_" in line and "done" in line for line in lines) < stopped + 2:
+                    assert time.monotonic() < deadline, "the group did not stop"
+                    time.sleep(0.01)
                 for edge in (src_v, src_a):
                     while edge.tryGet(0) is not None:
                         pass
@@ -206,7 +213,8 @@ def main(names):
         if not ok:
             failures.append(label)
 
-    for name in names or SCENARIOS:
+    # Arguments pick the scenarios whose names contain them; none: all.
+    for name in [n for n in SCENARIOS if not names or any(a in n for a in names)]:
         events, want = SCENARIOS[name]
         frames, marks, lines = run(events)
         r = summarize(frames, marks, lines)
