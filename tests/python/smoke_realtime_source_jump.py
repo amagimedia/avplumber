@@ -48,7 +48,9 @@ def run(events, *, before=9.0, after=8.0):
     first wait of the whole delay, as on a show that has been on air), then each event in turn:
     ("gap", seconds, step_ms) is a pause after which the next frame's timestamp is step_ms after
     the last one (one frame plus the time lost for an honest stall, anything for a jump);
-    ("to", seconds, pts_ms) the same with the next timestamp given; ("run", seconds) steady frames. Returns the frames {pts_key: (arrival, video release,
+    ("to", seconds, pts_ms) the same with the next timestamp given; ("reconnect", seconds, step_ms)
+    the same with the group restarted at the start of the pause (the pacers created again, their
+    input emptied, as when the input reconnects); ("run", seconds) steady frames. Returns the frames {pts_key: (arrival, video release,
     audio release)} keyed by (segment, pts), the segment start arrivals, and the log lines."""
     avp = AVPlumber()
     errors, lines = [], []
@@ -119,10 +121,16 @@ def run(events, *, before=9.0, after=8.0):
     steady(before, pin_at=1.0)
     marks.append(("before", 0))
     for event in events:
-        if event[0] in ("gap", "to"):
+        if event[0] in ("gap", "to", "reconnect"):
             _, seconds, value = event
+            if event[0] == "reconnect":
+                avp.group("g").stopNodes()
+                for edge in (src_v, src_a):
+                    while edge.tryGet(0) is not None:
+                        pass
+                avp.group("g").startNodes()
             clock[0] += seconds
-            pts = last[0] + value if event[0] == "gap" else value
+            pts = value if event[0] == "to" else last[0] + value
             marks.append((f"{event[0]} {seconds}s {value:+d}ms", seq[0]))
         else:
             steady(event[1])
@@ -157,9 +165,10 @@ def summarize(frames, marks, lines, settle=DELAY + 2.0):
     lost = sum(1 for k in seqs if frames[k][1] is None and frames[k][0] - start_arrival >= 1.0)
     jumps = [(int(a), int(b)) for a, b in JUMP_LINE.findall("\n".join(lines))]
     trims = sum("timeline moved earlier" in line for line in lines)
-    late = sum("late by" in line for line in lines)
+    placed = sum("came back on another timeline" in line for line in lines)
+    late = sum(bool(re.search(r"late by .*, dropped", line)) for line in lines)
     return dict(before=before, after=after, max_release_gap=max(gaps) if gaps else None, av=max(av) if av else None,
-                lost=lost, jumps=jumps, trims=trims, late_lines=late)
+                lost=lost, jumps=jumps, trims=trims, late_lines=late, placed=placed)
 
 
 def stall(seconds):
@@ -181,6 +190,11 @@ SCENARIOS = {
     "restart 2 s, ahead +300 s": ([("gap", 2.0, 300_000)], dict(jumps=1)),
     "restart 10 s, back -3600 s": ([("gap", 10.0, -3_600_000)], dict(jumps=1)),
     "two restarts to one base": ([("to", 1.0, 500_000_000), ("run", 4.0), ("to", 1.0, 500_000_000)], dict(jumps=2)),
+    # The input reconnects (its group restarts, the delay line's frames are gone): the frames
+    # queued then are lost by design; the new pacer keeps the source's hold.
+    "reconnect 3 s, back -3600 s": ([("reconnect", 3.0, -3_600_000)], dict(jumps=0, placed=1, reconnect=True)),
+    "reconnect 3 s, ahead +300 s": ([("reconnect", 3.0, 300_000)], dict(jumps=0, placed=1, reconnect=True)),
+    "reconnect 3 s, same timeline": ([("reconnect", 3.0, STEP_MS + 3000)], dict(jumps=0, placed=0, reconnect=True)),
 }
 
 
@@ -201,8 +215,10 @@ def main(names):
         detail = (f"hold before {b:.3f} s" if b is not None else "no hold before") + \
                  (f", after {a:.3f} s ({min(r['after']):.3f}..{max(r['after']):.3f})" if a is not None else "") + \
                  f", jumps {r['jumps']}, trims {r['trims']}, late-drop lines {r['late_lines']}, lost {r['lost']}, " \
-                 f"longest release gap {r['max_release_gap']:.3f} s, audio-video up to {r['av'] * 1000:.0f} ms"
-        ok = (len(r["jumps"]) == want["jumps"] and r["trims"] == 0 and r["late_lines"] == 0 and r["lost"] == 0
+                 f"longest release gap {r['max_release_gap']:.3f} s, audio-video up to {r['av'] * 1000:.0f} ms, " \
+                 f"placed at arrival {r['placed']}"
+        ok = (len(r["jumps"]) == want["jumps"] and r["trims"] == 0 and r["late_lines"] == 0
+              and (r["lost"] == 0 or want.get("reconnect")) and r["placed"] == want.get("placed", 0)
               and b is not None and abs(b - DELAY) <= 0.06 and r["av"] <= 0.05)
         if a is not None:
             ok = ok and abs(a - b) <= 0.1 and max(r["after"]) - min(r["after"]) <= 0.1
@@ -212,7 +228,7 @@ def main(names):
             ok = ok and r["max_release_gap"] <= 3 * STEP_MS / 1000
         check(name, ok, detail)
         for line in lines:
-            if "fixed offset" in line:
+            if "fixed offset" in line and "late by" not in line:
                 print("    " + line.strip())
     print("FAILED: " + ", ".join(failures) if failures else "all passed", flush=True)
     return 1 if failures else 0
