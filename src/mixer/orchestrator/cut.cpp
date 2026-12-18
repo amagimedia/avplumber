@@ -221,6 +221,8 @@ void MixerOrchestrator::replacePreset(const std::string& scene_name, bool keep_m
         state_->pending_move = planMove(*state_, state_->pgmScene(), state_->scenes.at(scene_name),
                                         state_->take_move.at("generation").get<uint64_t>(),
                                         state_->take_move.at("unmatched").get<std::string>(), why);
+        if (!state_->pending_move.is_null() && state_->take_move.value("split", false))
+            state_->pending_move["split"] = true;
         if (!why.empty()) state_->last_move = {{"scene", scene_name}, {"result", "preset"}, {"reason", why}};
     }
     try {
@@ -260,6 +262,13 @@ void MixerOrchestrator::runOnFromLever() {
 
 void MixerOrchestrator::toggleTakePause() {
     if (!state_->take_request) return;
+    // A held wipe covers art on the programme it is timed to: a pause would move its release
+    // (and resuming would drop the hold), uncovering that art. It runs on as scheduled.
+    if (state_->transition_mode == MixerState::TransitionMode::Wipe && state_->wipeHold()) {
+        logstream << "mixer: wipe to " << state_->transition_scene_name
+                  << " pressed again ignored: the held wipe on air continues";
+        return;
+    }
     // The held mix never steps back (mixChangeNs()), nor a wipe's clip (a tick its player has not pushed).
     const int64_t at_ns = takeScheduleFromNs();
     FadeRequest request = *state_->take_request;

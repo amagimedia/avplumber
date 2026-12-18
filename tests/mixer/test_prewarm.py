@@ -447,6 +447,7 @@ def test_media_wipe_path_is_registered_without_starting_an_empty_clip(native_bou
     assert engine.nodes["mixer_wipe_rt_fps"]["group"] == "mixer_wipe"
     assert engine.nodes["mixer_wipe_overlay"]["src"] == ["mixer_final_wipe_in", "mixer_wipe_rt_fps_out"]
     assert engine.nodes["mixer_wipe_overlay"]["active_inputs"] == 3
+    assert "same_tick_input" not in engine.nodes["mixer_wipe_overlay"]
     pacer = engine.nodes["mixer_wipe_rt"]   # stamps the clip as it plays; a marker would end the compositor's input
     assert pacer["set_pts"] is True and not pacer.get("forward_eof")
     assert "mixer_wipe" not in engine.started and "mixer_wipe_load" not in engine.started
@@ -476,6 +477,7 @@ def test_cached_wipe_chain_runs_from_startup_parked_and_is_never_stopped(native_
     assert engine.nodes["mixer_wipe_cache"]["group"] == "mixer_wipe"
     assert engine.nodes["mixer_wipe_overlay"]["src"] == ["mixer_final_wipe_in", "mixer_wipe_cached"]
     assert engine.nodes["mixer_wipe_overlay"]["active_inputs"] == 0
+    assert engine.nodes["mixer_wipe_overlay"]["same_tick_input"] == 0
     # Started with the mixer's own groups; the preload only starts the decode chain and
     # tells the running player which clip it delivers.
     player = events.index("start mixer_wipe")
@@ -499,6 +501,22 @@ def test_cached_wipe_chain_runs_from_startup_parked_and_is_never_stopped(native_
     assert engine.nodes["mixer_" + clipcache.CACHE_NODE]["src"] == "mixer_" + clipcache.CACHE_INPUT_EDGE
 
 
+def test_a_held_wipe_request_reaches_the_engine_whole_and_no_hold_sends_none(native_boundary):
+    # mixer.wipe "hold" (src/avplumber.cpp): the plateau's progress and length go as given; without
+    # a hold the command is the one sent before holds existed, byte for byte.
+    app = application(native_boundary, fps=50, wipe_cache_mb=256, wipe_file="/media/wipe.mov")
+    app.start()
+    events = app.avp.events
+    app.mixer.wipe("fullscreen_1", "/media/wipe.mov", duration_sec=1.2, hold={"at": 0.35, "sec": 0.36})
+    app.mixer.wipe("fullscreen_0", "/media/wipe.mov", duration_sec=1.2)
+    held, plain = [e for e in events if e.startswith("mixer.wipe {")][-2:]
+    assert json.loads(held.partition(" ")[2]) == {
+        "mixer": "mixer", "scene": "fullscreen_1", "wipe_file": "/media/wipe.mov", "duration_sec": 1.2,
+        "hold": {"at": 0.35, "sec": 0.36}}
+    assert plain == ('mixer.wipe {"mixer": "mixer", "scene": "fullscreen_0", '
+                     '"wipe_file": "/media/wipe.mov", "duration_sec": 1.2}')
+
+
 @pytest.mark.parametrize("fps, delay_ms", [(25, 40), (30, 1000 / 30), (50, 40), (60, 1000 / 30)])
 def test_a_scrubbed_wipe_clip_is_pushed_one_frame_before_the_overlay_deadline(native_boundary, fps, delay_ms):
     # As late as the overlay can still draw it: a lever wipe follows the T-bar as soon as a mix does.
@@ -514,6 +532,22 @@ def test_a_wipe_evicted_by_a_later_wipe_fails_the_start(native_boundary):
     with pytest.raises(RuntimeError, match=r"/media/wipe\.mov.* 120 MiB.* 200 MiB"):
         app.start()
     assert app.avp.loaded_clips == ["/media/wipe.mov", "/media/second.mov"] and not app.avp.ready
+
+
+def test_a_strict_wipe_cache_starts_without_a_failed_clip_and_names_it(native_boundary):
+    app = application(native_boundary, wipe_cache_mb=256, wipe_file="/media/wipe.mov",
+                      wipe_cache_format="nvjpeg", wipe_cache_fallback="none")
+    node = app.avp.nodes["mixer_wipe_cache"]
+    # The budget is the library's own size, bounded by the free VRAM the cache must leave.
+    assert (node["fallback"], node["budget_mb"], node["vram_headroom_mb"]) == ("none", 0, 1024)
+    app.wipe_files = ("/media/second.mov",)
+    app.avp.wipes.script = [{"decoded": 120, "cached": 120},
+                            {"decoded": 120, "cached": 0,
+                             "failed": {"frame": 7, "error": "nvJPEG rejected the cached bitstream, status 3"}}]
+    app.start()
+    assert app.avp.ready
+    assert app.avp.loaded_clips == ["/media/wipe.mov", "/media/second.mov"]   # never loaded twice
+    assert app.wipe_cache_unavailable == {"/media/second.mov": "frame 7: nvJPEG rejected the cached bitstream, status 3"}
 
 
 @pytest.mark.parametrize("cache_mb, store", [(0, None), (256, "clips")])

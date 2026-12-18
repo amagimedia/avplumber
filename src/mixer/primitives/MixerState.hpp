@@ -271,6 +271,19 @@ struct MixerState : public InstanceShared<MixerState> {
     int64_t take_duration_ns = 0;
     int64_t wipe_first_ns = 0;
     double wipe_switch_at = kWipeSwitchAt;
+    /// The held wipe (mixer.wipe "hold") of take `generation`: its plateau and release are in
+    /// take_schedule and the clip player's schedule from its arm on, nothing applies them later, so
+    /// a take that replaces it (a new generation) never sees them. Read through wipeHold().
+    struct HeldWipe {
+        uint64_t generation = 0;   // 0: none
+        WipeHold hold;
+        int64_t plateau_ns = 0;    // progress reaches hold.at here
+        int64_t release_ns = 0;    // and leaves it here
+    } held_wipe;
+    /// The take on air's hold, or null when it has none (or it was another take's).
+    const HeldWipe* wipeHold() const {
+        return held_wipe.generation != 0 && held_wipe.generation == transition_generation.load() ? &held_wipe : nullptr;
+    }
     bool wipe_switched = false;
     bool destination_ready = false;
     FadeCurve take_curve = FadeCurve::Linear;

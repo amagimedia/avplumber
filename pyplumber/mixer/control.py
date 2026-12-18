@@ -268,9 +268,10 @@ class MixerControl:
         return self._engine("lever", position=position, duration_sec=duration_sec, curve=curve, color=color,
                             wipe_file=wipe_file, span_ms=span_ms, move=move, unmatched=unmatched)
 
-    def wipe(self, scene: str, wipe_file: str, *, duration_sec: float = UNSET) -> None:
-        """Without *duration_sec* the mixer probes the clip's."""
-        return self._engine("wipe", scene=scene, wipe_file=wipe_file, duration_sec=duration_sec)
+    def wipe(self, scene: str, wipe_file: str, *, duration_sec: float = UNSET, hold: dict | None = UNSET) -> None:
+        """Without *duration_sec* the mixer probes the clip's. *hold*: {"at": progress, "sec": seconds},
+        the clip held on that frame and the take ending that much later (src/avplumber.cpp mixer.wipe)."""
+        return self._engine("wipe", scene=scene, wipe_file=wipe_file, duration_sec=duration_sec, hold=hold)
 
     def wipe_warmup(self, wipe_file: str, *, timeout_ms: int = UNSET) -> None:
         return self._engine("wipe.warmup", wipe_file=wipe_file, timeout_ms=timeout_ms)

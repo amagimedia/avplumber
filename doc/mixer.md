@@ -105,6 +105,14 @@ Do not attach a move request to EOF. Once finished, remove the metadata key and
 supply the destination through the ordinary layer metadata. Shot-cut policy,
 layout stabilisation and selection of endpoints belong to the caller.
 
+For a desk take between two stacked, full-width camera shots, send
+`mixer.move` with `"split":true`. Both cameras follow the same horizontal
+divider on each frame. The upper camera can also expand to fill the output
+or shrink from full height. Keep the same input and move ID for each camera.
+The compositor reads each frame's source picture before calculating its crop
+and rounds the shared divider to the output chroma grid. Other layouts and
+commands that omit this option use ordinary MOVE interpolation.
+
 Continuous moves preserve exact source coordinates even at integral odd pixels;
 they never briefly revert to chroma-aligned integer placement. A caller supplying
 its own continuous crop trajectory (for example an L1 viewport node) should set
@@ -938,6 +946,14 @@ The background and associated keys switch together here. The default is 0.5.
 For example, use 0.7 to switch on zero-based frame 42 of a 60-frame clip
 playing at its native rate. This leaves the animation speed and duration unchanged.
 
+`mixer.wipe` with the clip cache also accepts an optional `"hold": {"at": 0.35, "sec": 1.2}`.
+The clip runs at its rate to progress `at` (the held frame's index over the clip's frame count),
+stays on that frame for `sec`, then plays its exit; the take ends `sec` later than without it.
+The clip player and the take follow one schedule, so the exit is never cut short, and the scene
+switches at `switch_at` progress as usual. AUTO pressed again ignores a held wipe on air; a CUT
+still completes it. Absent, null or `sec` 0: no hold. Decoding per take refuses a hold.
+`mixer.status` shows `wipe_hold` while one is on air.
+
 Cut, Fade and transparent media-file Wipe are supported. Fade uses the permanent
 CUDA transition filter. The media wipe graph is predeclared. Decoding per take,
 the orchestrator starts it on the selected clip and stops it after the wipe.
@@ -1052,7 +1068,9 @@ An AUX bus shows each preview change as described in
 and under `playout` each slot’s (`A`, `B`) node name in `compositor` and its
 running `frames`, `repeats` and `missed_deadlines` counters, published every 60 output frames. When `mixer.init`
 names a `wipe_cache_store`, `wipe_cache` holds that clip cache's `bytes`,
-`budget_bytes` and `clips` (`path`, `frames`, `bytes`, `complete`).
+`budget` (`fixed`, or `library`: no fixed budget), `budget_bytes` (null under `library`),
+`headroom_bytes` (the free device memory every new allocation must leave) and `clips`
+(`path`, `frames`, `bytes`, `complete`).
 `mixer.scenes <name>` lists registered scenes.
 
 The application exposes `node.object.get mixer_delivery per_source` for source

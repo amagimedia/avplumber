@@ -68,6 +68,8 @@ def sent(call, reply=None):
     (lambda c: c.fade("s", duration_sec=2, color=None), "mixer.fade", {"mixer": "m", "scene": "s", "duration_sec": 2, "color": None}),
     (lambda c: c.lever(0.5, move=True), "mixer.lever", {"mixer": "m", "position": 0.5, "move": True}),
     (lambda c: c.wipe("s", "/w.mov"), "mixer.wipe", {"mixer": "m", "scene": "s", "wipe_file": "/w.mov"}),
+    (lambda c: c.wipe("s", "/w.mov", duration_sec=1.2, hold={"at": 0.5, "sec": 0.36}), "mixer.wipe",
+     {"mixer": "m", "scene": "s", "wipe_file": "/w.mov", "duration_sec": 1.2, "hold": {"at": 0.5, "sec": 0.36}}),
     (lambda c: c.wipe_warmup("/w.mov"), "mixer.wipe.warmup", {"mixer": "m", "wipe_file": "/w.mov"}),
     (lambda c: c.interrupt(), "mixer.interrupt", {"mixer": "m"}),
     (lambda c: c.prewarm(["a", "b"]), "mixer.prewarm", {"mixer": "m", "scenes": ["a", "b"]}),

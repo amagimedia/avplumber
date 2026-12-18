@@ -29,7 +29,10 @@ public:
     /// source's video node (master) computes it; its audio node adopts it by generation, so the
     /// pair keeps its lip sync. Team units.
     /// `manual`: set by realtime.team.source_shift, applied by every node of the source at once.
-    struct SourceShift { AVTS shift = 0; uint64_t generation = 0; bool manual = false; };
+    /// residual: how much earlier than it arrived the source's newest frame is released before the
+    /// delay, as its running master measures it (pinned here only); a pacer created again for the
+    /// source after it came back on another timeline holds the first frame the same.
+    struct SourceShift { AVTS shift = 0; uint64_t generation = 0; bool manual = false; AVTS residual = AV_NOPTS_VALUE; };
 protected:
     std::mutex shifts_mutex_;
     std::map<std::string, SourceShift> shifts_;
@@ -307,6 +310,10 @@ public:
         entry.shift = shift;
         entry.manual = manual;
         return ++entry.generation;
+    }
+    void setSourceResidual(const std::string &source, AVTS residual) {
+        std::lock_guard<std::mutex> lock(shifts_mutex_);
+        shifts_[source].residual = residual;
     }
     /// Every source's correction in 1/120000 s, as the other host is given it.
     std::map<std::string, AVTS> sourceShiftsShared() {

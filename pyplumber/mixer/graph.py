@@ -117,6 +117,9 @@ class MixerGraphBuilder:
         max_compositor_layers: int = DEFAULT_MAX_COMPOSITOR_LAYERS,
         input_poll_ms: Optional[int] = None,   # None: the program compositors wake for every source frame
         vmm_slots: int = 0,
+        wipe_cache_format: str = "raw",
+        wipe_cache_fallback: str = "raw",
+        wipe_cache_headroom_mb: Optional[float] = None,
     ):
         self.avp = avp
         self.name = name
@@ -133,6 +136,9 @@ class MixerGraphBuilder:
         # When set, wipe clips are held decoded in GPU memory (pyplumber.mixer.clipcache)
         # and a take replays them instead of opening and decoding the file again.
         self.cache_wipes_mb = cache_wipes_mb
+        self.wipe_cache_format = wipe_cache_format
+        self.wipe_cache_fallback = wipe_cache_fallback
+        self.wipe_cache_headroom_mb = wipe_cache_headroom_mb
         self.defer_initial_routes = defer_initial_routes
         self.latency_ms = latency_ms if latency_ms is not None else default_latency_ms(self.fps_num / self.fps_den)
         self.max_compositor_layers = max_compositor_layers
@@ -549,13 +555,20 @@ class MixerGraphBuilder:
         scene: str,
         wipe_file: str,
         duration_sec: Optional[float] = None,
+        hold: Optional[Dict[str, float]] = None,
     ) -> None:
-        """Media wipe to *scene* using *wipe_file* (must have alpha channel)."""
+        """Media wipe to *scene* using *wipe_file* (must have alpha channel).
+
+        *hold* ``{"at": progress, "sec": seconds}`` holds the clip on its frame at progress
+        ``at`` (in (0, 1)) for ``sec`` and ends the take that much later; it needs the clip
+        cache and an explicit duration. None or ``sec`` 0: no hold."""
         if not self.enable_wipe:
             raise RuntimeError("Wipe subgraph not enabled (pass enable_wipe=True)")
         cmd: Dict[str, Any] = {"mixer": self.name, "scene": scene, "wipe_file": wipe_file}
         if duration_sec is not None:
             cmd["duration_sec"] = duration_sec
+        if hold is not None:
+            cmd["hold"] = {"at": float(hold["at"]), "sec": float(hold["sec"])}
         self.avp.executeCommandsFromString(f"mixer.wipe {json.dumps(cmd)}")
         self._current_pgm = scene
 
@@ -1034,7 +1047,11 @@ class MixerGraphBuilder:
             self.avp.addNode(ClipCache(clipcache.cache_node(
                 name=self._n("wipe_cache"), src=self._e("wipe_rt_out"),
                 dst=self._e("wipe_cached"), group=wipe_group, fps=fps_str,
-                budget_mb=self.cache_wipes_mb,
+                # Under fallback "none" the budget is the library's own size, bounded by the
+                # free VRAM the cache must leave (wipe_cache_headroom_mb); nothing is evicted.
+                budget_mb=0 if self.wipe_cache_fallback == "none" else self.cache_wipes_mb,
+                cache_format=self.wipe_cache_format,
+                fallback=self.wipe_cache_fallback, vram_headroom_mb=self.wipe_cache_headroom_mb,
                 scrub_delay_ms=max(0.0, self.latency_ms - 1000 * self.fps_den / self.fps_num))))
             clip_edge = self._e("wipe_cached")
         else:
@@ -1060,6 +1077,9 @@ class MixerGraphBuilder:
             # Resident: parked with no active input, so it composes nothing until a take
             # arms it. Per take: created active, with the group.
             "active_inputs": 0 if cached else 3,
+            # The cached clip is ready early. Program is composed at this
+            # same deadline, so the overlay must allow for its delivery.
+            **({"same_tick_input": 0} if cached else {}),
             "latency_ms": self.latency_ms,
             "group": wipe_group,
         }))

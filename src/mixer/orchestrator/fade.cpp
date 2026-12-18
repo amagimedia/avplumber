@@ -124,12 +124,14 @@ void MixerOrchestrator::leverTo(double position, std::optional<double> span_ms) 
                 beginCrossfade(scene, take.duration_sec, take.curve, take.dip, monotonicNs(), /*manual=*/true);
             } else {
                 // Checked before the take begins: a take that fails clears the Preview.
-                if (!state_->wipeSubgraph() || !state_->wipeChainStaysRunning() ||
-                    !InstanceSharedObjects<avp::clipcache::ClipCache>::get(
-                        nodes_->instanceData(), state_->wipe_cache_store)->cached(take.wipe_file)) {
+                const std::string why = !state_->wipeSubgraph() ? "mixer: wipe requires the wipe subgraph"
+                    : !state_->wipeChainStaysRunning() ? "mixer: the lever wipes only cached clips, not " + take.wipe_file
+                    : InstanceSharedObjects<avp::clipcache::ClipCache>::get(
+                          nodes_->instanceData(), state_->wipe_cache_store)->unavailable(take.wipe_file);
+                if (!why.empty()) {
                     state_->lever.release();   // one error for the gesture, not one per position
-                    throw Error(state_->wipeSubgraph() ? "mixer: the lever wipes only cached clips, not " + take.wipe_file
-                                                       : "mixer: wipe requires the wipe subgraph");
+                    throw Error(why.rfind("mixer: ", 0) == 0 ? why
+                                : "mixer: the lever wipes only cached clips, not " + take.wipe_file + ": " + why);
                 }
                 armWipe(scene, take.wipe_file, std::nullopt);
             }

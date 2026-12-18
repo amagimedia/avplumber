@@ -191,6 +191,65 @@ Recommended options for displaying live video:
 -   negative\_time\_tolerance: 0.001 - 0.02 depending on clock precision of your system
 -   jitter\_margin: 0.1 or some more
 
+### `clip_cache`
+
+Keep short clips on the GPU for replay or scrubbing. Set `cache` to the shared
+store name, `budget_mb` to the payload budget in MiB, and `fps` to the output
+tick rate. Send `load` with the clip path, then feed frames with their original
+PTS followed by an end marker. Send `play` with the same path for a take.
+Both storage formats preserve every tick, including fully transparent frames.
+
+-   `cache_format=raw` (default) retains the decoded frames.
+-   `cache_format=nvjpeg` requires a CUDA RGBA input, a build with
+    `HAVE_CUDA=1 HAVE_NVCC=1 HAVE_NVJPEG=1`, and hardware JPEG decoding.
+    On load the device encodes RGB as lossy quality 95 JPEG with 4:4:4
+    chroma and keeps alpha losslessly. Fully transparent frames need only
+    metadata. An opaque frame needs only JPEG. Each bitstream is retrieved
+    to pinned host memory, checked (SOI first, EOI last, three 4:4:4
+    components of the frame's size) and uploaded on the codec's own
+    stream; the loader then decodes every stored frame once with the
+    playback decoder. A rejection is never retried.
+-   `fallback` says what a clip becomes when a frame cannot be compressed.
+    `raw` (default): a rejected frame alone stays raw, at its index and
+    PTS; any other codec failure leaves the rest of that clip raw;
+    compression resumes with the next clip. `none` (requires
+    `cache_format=nvjpeg`): the clip fails whole at that frame. It holds no
+    frames and no memory, nothing is ever kept raw, no other clip is
+    evicted to make room (a clip over `budget_mb` fails instead), and a
+    take of it is refused before it begins, with the reason: `mixer.wipe`
+    fails with `mixer: wipe clip unavailable: <path>: <reason>`, the lever
+    with `mixer: the lever wipes only cached clips, not <path>: <reason>`.
+    The reason is `failed to cache at frame <n>: <error>`, `not cached` or
+    `still loading`.
+-   `vram_headroom_mb` (default 0): free device memory a new allocation of
+    the cache must leave; a clip that would take it fails (`none`) or is
+    not cached (`raw`).
+-   `budget_mb=0` (only with `fallback=none`): no fixed budget. The library
+    takes what it needs and `vram_headroom_mb` alone bounds it; `status`
+    then reports `budget` `library` and `budget_bytes` null (with a fixed
+    budget: `budget` `fixed` and `budget_bytes` the cap), and always
+    `headroom_bytes`, the `vram_headroom_mb` of an `nvjpeg` cache.
+    pyplumber's mixer builder passes 0 under `--wipe-cache-fallback none` (any `--wipe-cache-mb` other than 0
+    only turns the cache on) with `--wipe-cache-headroom-mb` defaulting to
+    1024 there.
+-   An unrecoverable playback error requests a transparent frame at the
+    original tick and increments `decode_errors`.
+
+Compressed frames are packed into slabs (one granule, 2 MiB, growing to
+8 MiB), separate for bitstreams and alpha planes, that one clip owns; a
+clip's `bytes` is the device memory of its slabs, which is what the
+driver takes for them. A raw frame counts its picture size.
+
+The `status` object shows `requested_format`, `fallback`, actual
+`cache_format` (`raw`, `nvjpeg` or `mixed`), `bytes` (what the budget
+counts), `payload_bytes`, `raw_bytes` (the decoded size of what is held),
+`raw_frames`, `rejections` (frames the playback decoder or the bitstream
+check refused while loading), `decode_errors`, and `failed_clips`: one
+`{"path", "frame", "error"}` per clip that failed under `fallback=none`,
+until it is loaded again or forgotten. Each entry in `clips` reports its
+`format`, `bytes`, `payload_bytes`, `raw_bytes`, `raw_frames`, frame count
+and `complete`. Codec buffers, frame pools and metadata are not counted.
+
 ### `demux`
 
 1 input, many outputs: `av::Packet`
