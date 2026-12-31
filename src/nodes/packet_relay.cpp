@@ -11,14 +11,24 @@ protected:
     av::Codec codec_;
 public:
     virtual void setOutput(av::Stream &stream, av::FormatContext &octx) override {
-        if (codec_.isNull()) {
-            throw Error("codec is null when trying to init packet relay");
-        }
-        if (!octx.outputFormat().codecSupported(codec_)) {
-            throw Error(std::string("Codec ") + codec_.name() + " not supported by container " + octx.outputFormat().name());
+        // A relay copies packets, so it needs no encoder for the codec: this build may have none
+        // (H.264 without libx264), and some codecs never have one (SCTE-35). The container decides.
+        const AVCodecParameters *in = source_stream_.raw()->codecpar;
+        const AVOutputFormat *ofmt = octx.raw()->oformat;
+        if (avformat_query_codec(ofmt, in->codec_id, FF_COMPLIANCE_NORMAL) == 0) {
+            throw Error(std::string("Codec ") + avcodec_get_name(in->codec_id) + " not supported by container " + octx.outputFormat().name());
         }
         stream.setTimeBase(source_stream_.timeBase());
-        avcodec_parameters_copy(stream.raw()->codecpar, source_stream_.raw()->codecpar);
+        AVCodecParameters *out = stream.raw()->codecpar;
+        avcodec_parameters_copy(out, in);
+        // The source container's tag means something else in another container (MPEG-TS stream type
+        // 0x1b is no FLV tag), and a muxer refuses a tag it does not know. Keep it only where the
+        // output container has no tag table, maps it to this codec, or has no tag for the codec.
+        unsigned int own_tag;
+        if (ofmt->codec_tag && av_codec_get_id(ofmt->codec_tag, out->codec_tag) != out->codec_id
+                && av_codec_get_tag2(ofmt->codec_tag, out->codec_id, &own_tag)) {
+            out->codec_tag = 0;
+        }
         //out_coder_.addFlags(octx.outputFormat().isFlags(AVFMT_GLOBALHEADER) ? AV_CODEC_FLAG_GLOBAL_HEADER : 0);
     }
     virtual av::Codec& encodingCodec() override {
