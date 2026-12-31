@@ -16,6 +16,7 @@ protected:
         bool idle = false; // flags that this input was idle in latest iteration of process()
         bool warned = false;
         bool known_to_be_broken = false;
+        bool sparse = false; // packets are rare (SCTE-35, subtitles): never waited for
         av::Timestamp prev_dts = NOTS;
         av::Rational stream_tb {0, 0};
         AVTS shift = 0;
@@ -168,7 +169,7 @@ protected:
                     least_ts_si = &s;
                 }
             } else {
-                if (s.known_to_be_broken) candidates++;
+                if (s.known_to_be_broken || s.sparse) candidates++;
             }
         }
         bool have_all = (candidates == streams_.size());
@@ -187,7 +188,7 @@ protected:
             AVTS ts = least_ts.timestamp(av::Rational(1, 1000));
             AVTS max_wait = -1;
             for (StreamInfo &s: streams_) {
-                if (s.idle) {
+                if (s.idle && !s.sparse) {
                     if (s.idle_since==AV_NOPTS_VALUE) {
                         s.idle_since = ts;
                         if (max_wait > sync_wait_max_ms_) {
@@ -380,6 +381,12 @@ protected:
                 }
                 r->streams_[index].out_metadata = parametersToDict(in_dict);
                 index++;
+            }
+        }
+        if (params.count("sparse")) {
+            for (size_t index: params["sparse"]) {
+                if (index >= r->streams_.size()) throw Error("mux: sparse names a stream that is not in src");
+                r->streams_[index].sparse = true;
             }
         }
         r->prepare();

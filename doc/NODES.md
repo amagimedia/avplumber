@@ -867,6 +867,10 @@ transcoding.
 
 no parameters
 
+It needs no encoder for the codec, so it also passes codecs FFmpeg cannot encode (SCTE-35) or this
+build has no encoder for. A codec tag of the source container is kept only where the output container
+knows it.
+
 ### `bsf`
 
 [BitStream filter](https://ffmpeg.org/ffmpeg-bitstream-filters.html)
@@ -886,6 +890,7 @@ multiple inputs, 1 output: `av::Packet`
     emit packets as soon as they arrive.
 -   `stream_ids` (list of positive integers) - if specified, will set custom stream ids in output container. Useful for `mpegts` format output.
 -   `metadata` (list of dictionaries) - if specified, will set metadata in output container's streams.
+-   `sparse` (list of integers) - positions in `src` of streams whose packets are rare (SCTE-35, subtitles). The muxer never waits for them, so `ts_sort_wait` is not spent after each of their packets.
 
 `mux` runs on a thread of its own. `mux_nb` takes the same parameters and runs on an event loop
 (`event_loop`, as `realtime` does) when an input signals a packet, so many outputs need no thread
@@ -905,11 +910,48 @@ packet only when its output queue has room.
     written, so everything before the output runs (an encoder opens on its first frame) while nothing
     leaves. `node.object.set <name> hold false` releases it; writing then starts at the next key packet,
     so ask the encoder for one. `hold true` holds it again.
+-   `metadata` (dictionary) - the container's own metadata, e.g. `service_name` and `service_provider`
+    for `mpegts`. A stream's metadata is the muxer's `metadata`.
+-   `live_start` (boolean, default `false`) - for a live output: do not write what queued up while the
+    inputs were probed and the URL connected. Packets are dropped while they arrive faster than their
+    timestamps advance (a backlog), and writing starts when they arrive as the source makes them.
+    Without it a receiver keeps that backlog as delay for the whole session.
+-   `live_start_key_stream` (integer) - with `live_start`: once the backlog has ended, keep dropping
+    until a key packet of this stream (its position in the muxer's `src`), usually the video.
 
 `output` runs on a thread of its own. `output_nb` takes the same parameters and runs on an event loop
 (`event_loop`) when the muxer signals a packet. Its write must not block the loop: use it for a URL
 whose protocol queues or drops (UDP), not one that waits for a peer. An event loop only logs a node's
 exception, so `on_error` and `auto_restart` have no effect on `mux_nb` and `output_nb`.
+
+### `output_ts_paced`
+
+1 input: `av::Packet`
+
+An `output` for MPEG-TS that sends on the stream's own clock, for receivers and analyzers that expect
+DVB packet timing. It takes `output`'s parameters; `format` must be `mpegts` and `options.muxrate`
+is mandatory. The muxer's constant-rate stream goes into a queue, and a sender thread writes one
+1316-byte datagram (7 TS packets) to the URL every `1316*8/muxrate` seconds. libavformat alone writes
+the same stream in lumps, a video frame at a time.
+
+-   `standing_delay` (float, seconds, default `0.04`) - what the queue keeps in hand to cover the
+    muxer's lumps. When the queue runs empty, null packets hold the rate and the delay grows by that
+    much; delay that stays above this figure for 5 seconds is taken back by skipping null packets.
+
+More than about a second queued (the URL is not taking packets) drops the oldest, media included.
+PCRs are restamped from the position each packet leaves at, so an inserted or skipped null does not
+cost PCR accuracy; PTS and DTS are not changed. The muxer never waits for the URL, and stopping the
+node interrupts a write to a peer that stopped reading. Packets are written in the order the muxer
+node gives them (`av_write_frame`), so set `ts_sort_wait` there.
+
+The sender thread asks for real-time scheduling (`SCHED_FIFO`), which needs `CAP_SYS_NICE` (docker:
+`--cap-add SYS_NICE --ulimit rtprio=10`). Without it the node works, but on a busy host the thread
+wakes late and each late wake-up leaves as a burst; `window.late_ms` shows it.
+
+`node.object.get <name> pacer` returns the counters: `media_dropped`, `underrun_packets`,
+`shed_packets`, `queue_ms`, `pcr_slip_ms` (how much later than the muxer planned packets leave now:
+that much of `max_delay` is used up), and for the last second `window.floor_ms` (the standing
+delay), `window.max_ms`, `window.late_ms`, `window.gap_ms` and `window.send_ms`.
 
 Format of binary seek table: 16-byte records containing:
 * timestamp of the frame in milliseconds: int64_t
